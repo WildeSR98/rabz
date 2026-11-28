@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Автоматическая установка Windows 10 Enterprise LTSC 2021 Evaluation
-  в виртуальную машину WinDivert-Test (Hyper-V, поколение 2, UEFI).
+  Автоматическая установка Windows Server 2025 Standard Evaluation (Desktop
+  Experience) в виртуальную машину WinDivert-Test (Hyper-V, поколение 2, UEFI).
 
   Что делает:
-    * размечает диск 0 (EFI + MSR + Windows) и ставит первый образ с DVD;
+    * размечает диск 0 (EFI + MSR + Windows) и ставит образ 2 с DVD —
+      Standard с рабочим столом (1 и 3 — варианты без рабочего стола);
+    * задаёт встроенному Administrator временный пароль — серверная установка
+      требует его при первом входе в систему; больше он нигде не нужен;
     * создаёт локальную учётную запись Admin со временным паролем и входит ею автоматически;
     * первой же командой после входа сбрасывает пароль Admin в пустой — напрямую
       пустой пароль задать нельзя: такую учётную запись Windows помечает
@@ -13,7 +16,9 @@
     * разрешает сетевой вход с пустым паролем — иначе RDP и общая папка не работают;
     * расшаривает папку C:\Share, переводит сеть в «частную», отключает спящий режим и гибернацию.
 
-  Язык системы en-US, раскладки en-US и ru-RU, часовой пояс — московский.
+  Оценочная версия работает 180 дней с установки и продлевается командой
+  slmgr /rearm до пяти раз. Язык системы en-US, раскладки en-US и ru-RU,
+  часовой пояс — московский.
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
@@ -70,7 +75,7 @@
           <InstallFrom>
             <MetaData wcm:action="add">
               <Key>/IMAGE/INDEX</Key>
-              <Value>1</Value>
+              <Value>2</Value>
             </MetaData>
           </InstallFrom>
           <InstallTo>
@@ -137,6 +142,11 @@
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
+        <!-- Встроенный Administrator серверной установки: временный пароль из того же места. -->
+        <AdministratorPassword>
+          <Value>__TEMP_PASSWORD__</Value>
+          <PlainText>true</PlainText>
+        </AdministratorPassword>
         <LocalAccounts>
           <LocalAccount wcm:action="add">
             <Name>Admin</Name>
@@ -163,7 +173,8 @@
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Make the Admin password blank and permanent</Description>
-          <CommandLine>cmd.exe /c net user Admin "" &amp; net user Admin /logonpasswordchg:no &amp; wmic useraccount where "name='Admin'" set PasswordExpires=FALSE</CommandLine>
+          <!-- wmic в Windows Server 2025 нет: срок действия пароля снимает PowerShell. -->
+          <CommandLine>cmd.exe /c net user Admin "" &amp; net user Admin /logonpasswordchg:no &amp; powershell.exe -NoProfile -Command "Set-LocalUser -Name Admin -PasswordNeverExpires $true"</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>2</Order>

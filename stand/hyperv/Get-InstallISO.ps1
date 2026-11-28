@@ -1,15 +1,16 @@
-# Get-InstallISO.ps1 - download the Windows 10 Enterprise LTSC 2021 Evaluation ISO to E:\VMs\ISO.
+# Get-InstallISO.ps1 - download the Windows Server 2025 Standard Evaluation ISO to E:\VMs\ISO.
 #
-# The link is the official Microsoft Evaluation Center download. Nothing is
-# downloaded if the file is already there with the expected size.
+# The link is the official Microsoft Evaluation Center download (it redirects to
+# software-static.download.prss.microsoft.com). Nothing is downloaded if the
+# file is already there with the expected size.
 
 $ErrorActionPreference = 'Stop'
 
-$name = '19044.1288.211006-0501.21h2_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_en-us.iso'
+$name = '26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso'
 $dir  = 'E:\VMs\ISO'
 $iso  = Join-Path $dir $name
-$size = 4898582528
-$url  = "https://software-download.microsoft.com/download/db/444969d5-f34g-4e03-ac9d-1f9786c69161/$name"
+$size = 6014152704
+$url  = 'https://go.microsoft.com/fwlink/?linkid=2293312&clcid=0x409&culture=en-us'
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 if ((Test-Path -LiteralPath $iso) -and (Get-Item -LiteralPath $iso).Length -eq $size) {

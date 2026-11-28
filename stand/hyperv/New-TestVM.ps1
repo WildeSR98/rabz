@@ -3,17 +3,29 @@
 # Usage:
 #   powershell -File New-TestVM.ps1      # create and start the installation
 #   powershell -File Remove-TestVM.ps1   # delete the VM and all its files, to start over
+#   powershell -File New-TestVM.ps1 -VmName WinDivert-New -Root E:\VMs\TestWinDivertNew
+#                                        # build under another name while the old VM still works
 #
-# Secure Boot is turned off in the VM: the 2021 boot loader of the LTSC image is
-# signed with the previous certificate and the current host rejects it, and
-# test-signed drivers need Secure Boot off anyway. With Secure Boot off a
-# generation 2 VM asks for a key press before booting the DVD - run
-# Send-VMKey.ps1 right after this script.
+# The image is Windows Server 2025 Standard Evaluation (Desktop Experience): the
+# evaluation runs 180 days and can be rearmed five times. The earlier Windows 10
+# LTSC 2021 Evaluation image expired and shut the VM down every hour.
+#
+# Secure Boot is off: the host's trust base rejects the image's boot loader
+# ("The boot loader failed") - as it did with the LTSC 2021 image before. The
+# driver is signed either way. With Secure Boot off a generation 2 VM asks for
+# a key press before booting the DVD, so the key is sent from here.
 #
 # The VM goes to the LAN bridge by default (New-LanBridge.ps1): bypass checks
 # need it. Pass -SwitchName 'Default Switch' to put the VM behind NAT instead.
 
-param([string]$SwitchName = 'LAN-Bridge')
+param(
+    [string]$VmName = 'WinDivert-Test',
+    [string]$Root = 'E:\VMs\TestWinDivert',
+    [string]$Iso = 'E:\VMs\ISO\26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso',
+    [string]$Answer = 'E:\VMs\ISO\unattend\unattend.iso',
+    [ValidateSet('On', 'Off')][string]$SecureBoot = 'Off',
+    [string]$SwitchName = 'LAN-Bridge'
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -21,17 +33,13 @@ if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
     throw "Switch '$SwitchName' does not exist. Run New-LanBridge.ps1 first."
 }
 
-$vmName = 'WinDivert-Test'
-$root   = 'E:\VMs\TestWinDivert'
-$disk   = "$root\disk.vhdx"
-$iso    = 'E:\VMs\ISO\19044.1288.211006-0501.21h2_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_en-us.iso'
-$answer = 'E:\VMs\ISO\unattend\unattend.iso'
+$disk = "$Root\disk.vhdx"
 
-foreach ($file in @($iso, $answer)) {
+foreach ($file in @($Iso, $Answer)) {
     if (-not (Test-Path -LiteralPath $file)) { throw "Missing $file" }
 }
-if (Get-VM -Name $vmName -ErrorAction SilentlyContinue) {
-    throw "VM '$vmName' already exists. Run Remove-TestVM.ps1 first to start over."
+if (Get-VM -Name $VmName -ErrorAction SilentlyContinue) {
+    throw "VM '$VmName' already exists. Run Remove-TestVM.ps1 first to start over."
 }
 if (Test-Path -LiteralPath $disk) { throw "'$disk' already exists. Run Remove-TestVM.ps1 first." }
 
@@ -40,41 +48,43 @@ $defaults = Get-VMHost
 if ($defaults.VirtualHardDiskPath -ne 'E:\VMs' -or $defaults.VirtualMachinePath -ne 'E:\VMs') {
     Set-VMHost -VirtualHardDiskPath 'E:\VMs' -VirtualMachinePath 'E:\VMs'
 }
-New-Item -ItemType Directory -Force -Path "$root\Snapshots" | Out-Null
+New-Item -ItemType Directory -Force -Path "$Root\Snapshots" | Out-Null
 
 # 2. The VM: generation 2 (UEFI), 4 GB, 4 vCPU, dynamic 40 GB disk, on $SwitchName.
-New-VM -Name $vmName -Generation 2 -Path $root -MemoryStartupBytes 4GB `
+New-VM -Name $VmName -Generation 2 -Path $Root -MemoryStartupBytes 4GB `
     -NewVHDPath $disk -NewVHDSizeBytes 40GB -SwitchName $SwitchName | Out-Null
-Set-VMMemory -VMName $vmName -StartupBytes 4GB -DynamicMemoryEnabled $false
-Set-VMProcessor -VMName $vmName -Count 4
-Set-VM -Name $vmName -SnapshotFileLocation "$root\Snapshots" `
-    -SmartPagingFilePath $root -AutomaticCheckpointsEnabled $false -AutomaticStopAction ShutDown
+Set-VMMemory -VMName $VmName -StartupBytes 4GB -DynamicMemoryEnabled $false
+Set-VMProcessor -VMName $VmName -Count 4
+Set-VM -Name $VmName -SnapshotFileLocation "$Root\Snapshots" `
+    -SmartPagingFilePath $Root -AutomaticCheckpointsEnabled $false -AutomaticStopAction ShutDown
 # Guest Service Interface (host-to-guest file copy). Its name is localized, so by id.
-Get-VMIntegrationService -VMName $vmName |
+Get-VMIntegrationService -VMName $VmName |
     Where-Object { $_.Id -like '*6C09BB55-D683-4DA0-8931-C9BF705F6480*' } | Enable-VMIntegrationService
-Set-VMFirmware -VMName $vmName -EnableSecureBoot Off
+Set-VMFirmware -VMName $VmName -EnableSecureBoot $SecureBoot
 
 # New-VM leaves an empty "Virtual Machines" folder next to the VM folder.
-$stray = "$root\Virtual Machines"
+$stray = "$Root\Virtual Machines"
 if ((Test-Path -LiteralPath $stray) -and
     @(Get-ChildItem -LiteralPath $stray -Recurse -Force -File).Count -eq 0) {
     Remove-Item -LiteralPath $stray -Recurse
 }
 
 # 3. Media and boot order: installation DVD, disk, answer-file DVD. No PXE.
-$install = Add-VMDvdDrive -VMName $vmName -Path $iso -Passthru
-$answers = Add-VMDvdDrive -VMName $vmName -Path $answer -Passthru
-$bootDisk = Get-VMHardDiskDrive -VMName $vmName
-Set-VMFirmware -VMName $vmName -BootOrder @($install, $bootDisk, $answers)
+$install = Add-VMDvdDrive -VMName $VmName -Path $Iso -Passthru
+$answers = Add-VMDvdDrive -VMName $VmName -Path $Answer -Passthru
+$bootDisk = Get-VMHardDiskDrive -VMName $VmName
+Set-VMFirmware -VmName $VmName -BootOrder @($install, $bootDisk, $answers)
 
-# 4. Start the installation. The DVD asks for a key press within a few seconds
-#    after power-on, so the keys are sent from here, without any gap.
-Start-VM -Name $vmName
-"VM:          $vmName  generation 2"
-"Config:      $((Get-VM -Name $vmName).Path)"
+# 4. Start the installation.
+Start-VM -Name $VmName
+"VM:          $VmName  generation 2"
+"Config:      $((Get-VM -Name $VmName).Path)"
 "Disk:        $disk"
-"Snapshots:   $root\Snapshots"
-"Network:     $((Get-VMNetworkAdapter -VMName $vmName).SwitchName)"
-"Secure Boot: $((Get-VMFirmware -VMName $vmName).SecureBoot)"
+"Network:     $((Get-VMNetworkAdapter -VMName $VmName).SwitchName)"
+"Secure Boot: $((Get-VMFirmware -VMName $VmName).SecureBoot)"
 "Started at:  $(Get-Date -Format 'HH:mm:ss')"
-& "$PSScriptRoot\Send-VMKey.ps1" -VmName $vmName -Seconds 60
+if ($SecureBoot -eq 'Off') {
+    # The DVD asks for a key press within a few seconds after power-on; the keys
+    # go without any gap.
+    & "$PSScriptRoot\Send-VMKey.ps1" -VmName $VmName -Seconds 60
+}

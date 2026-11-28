@@ -9,10 +9,16 @@
 # Exit code: 0 - finished, 1 - timed out. ASCII only: Windows PowerShell 5.1
 # reads BOM-less files in the ANSI code page.
 
-$vmName = 'WinDivert-Test'
-$iso    = 'E:\VMs\ISO\19044.1288.211006-0501.21h2_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_en-us.iso'
-$answer = 'E:\VMs\ISO\unattend\unattend.iso'
-$log    = 'E:\VMs\scripts\install-log.txt'
+param(
+    [string]$VmName = 'WinDivert-Test',
+    [string]$Iso = 'E:\VMs\ISO\26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso',
+    [string]$Answer = 'E:\VMs\ISO\unattend\unattend.iso',
+    # The Desktop Experience image installs for about half an hour.
+    [int]$Minutes = 90
+)
+$vmName = $VmName
+$log    = 'E:\VMs\scratch\install-log.txt'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
 
 function Log([string]$message) {
     "$(Get-Date -Format 'HH:mm:ss')  $message" | Tee-Object -FilePath $log -Append
@@ -22,7 +28,7 @@ function Test-Port([string]$address, [int]$port) {
     Test-NetConnection -ComputerName $address -Port $port -InformationLevel Quiet -WarningAction SilentlyContinue
 }
 
-$deadline   = (Get-Date).AddMinutes(60)
+$deadline   = (Get-Date).AddMinutes($Minutes)
 $previous   = $null
 $reboots    = 0
 $ip         = $null
@@ -37,7 +43,7 @@ while ((Get-Date) -lt $deadline) {
     if ($null -ne $previous -and $uptime -lt $previous - 30) {
         $reboots++
         Log "reboot #$reboots (uptime reset)"
-        $drive = Get-VMDvdDrive -VMName $vmName | Where-Object { $_.Path -eq $iso }
+        $drive = Get-VMDvdDrive -VMName $vmName | Where-Object { $_.Path -eq $Iso }
         if ($drive) {
             Set-VMDvdDrive -VMDvdDrive $drive -Path $null
             Log "installation DVD ejected"
@@ -58,7 +64,7 @@ while ((Get-Date) -lt $deadline) {
             Log "RDP port 3389 open on $ip - Windows is installed; waiting for the first-logon commands"
         }
         if ($null -ne $rdpAt -and (Test-Port $ip 445)) {
-            $drive = Get-VMDvdDrive -VMName $vmName | Where-Object { $_.Path -eq $answer }
+            $drive = Get-VMDvdDrive -VMName $vmName | Where-Object { $_.Path -eq $Answer }
             if ($drive) {
                 Set-VMDvdDrive -VMDvdDrive $drive -Path $null
                 Log "answer-file DVD ejected"
