@@ -4,6 +4,8 @@
 //! даёт `None`, а не панику.
 
 pub mod checksum;
+pub mod http;
+pub mod l7;
 pub mod quic;
 pub mod tls;
 

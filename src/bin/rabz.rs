@@ -1,72 +1,121 @@
 //! Утилита командной строки движка rabz.
 //!
 //! ```text
-//! rabz run     --hostlist ФАЙЛ [--ipset ФАЙЛ] [настройки]   запустить движок
-//! rabz filters [настройки]                                 напечатать фильтры шардов
-//! rabz lists  --hostlist ФАЙЛ [--ipset ФАЙЛ]               проверить листы и замерить поиск
+//! rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …] [настройки]   запустить движок
+//! rabz filters  [--strategy ФАЙЛ | --hostlist ФАЙЛ …]               напечатать фильтры шардов
+//! rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]                      проверить листы и замерить поиск
+//! rabz test     --strategy ФАЙЛ [--targets ФАЙЛ]                    таблица «стратегия × цель»
+//! rabz install  --strategy ФАЙЛ                                     зарегистрировать службу Windows
+//! rabz remove                                                      удалить службу
+//! rabz start | stop | status                                       управлять службой
+//! rabz service  --strategy ФАЙЛ [--log ФАЙЛ]                        работа в роли службы
 //! ```
 
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabz::config::{Config, DesyncConfig};
+use rabz::config::{Config, Cutoff, DesyncConfig, PortRange};
 use rabz::desync::IpIdMode;
-use rabz::engine::{Engine, WorkerReport};
-use rabz::lists::{HostList, IpSet, Lists};
+use rabz::lists::{HostList, IpSet};
 use rabz::shard::ShardPlan;
-use rabz::stats::StatsSnapshot;
+use rabz::strategy::{self, Strategy};
 
 const USAGE: &str = "\
 rabz — движок обхода DPI
 
 Использование:
-  rabz run     --hostlist ФАЙЛ [--ipset ФАЙЛ] [настройки]   запустить движок
-  rabz filters [настройки]                                 напечатать фильтры шардов
-  rabz lists  --hostlist ФАЙЛ [--ipset ФАЙЛ]               проверить листы и замерить поиск
+  rabz run      --strategy ФАЙЛ [настройки]      запустить движок по стратегии
+  rabz run      --hostlist ФАЙЛ … [настройки]    запустить движок с одним профилем
+  rabz filters  [как run]                        напечатать фильтры шардов
+  rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]   проверить листы и замерить поиск
+  rabz test     --strategy ФАЙЛ [--targets ФАЙЛ] таблица «стратегия × цель»
+  rabz install  --strategy ФАЙЛ                  зарегистрировать службу Windows
+  rabz remove                                   удалить службу
+  rabz start | stop | status                    управлять службой
+  rabz service  --strategy ФАЙЛ [--log ФАЙЛ]     работа в роли службы (запускает диспетчер)
 
-Листы можно указывать несколько раз — записи объединяются.
-Настройки:
-  --shards N            число шардов (по умолчанию — по числу логических процессоров)
-  --tcp-ports 80,443    порты назначения TCP (по умолчанию 443)
-  --udp-ports 443       порты назначения UDP (по умолчанию 443)
-  --tls-record-only     перехватывать только сегменты с записью рукопожатия TLS
-  --tcp-ipset           применять воздействие к TCP и по адресу назначения
-  --no-udp-ipset        не сверять UDP с ипсетом
-  --batch N             максимальный размер пачки, 1..=255 (по умолчанию 32)
-  --queue-length N      длина очереди хендла, 32..=16384 (по умолчанию 16384)
-  --queue-time N        время жизни пакета в очереди, мс, 100..=16000 (по умолчанию 2000)
-  --queue-size N        объём очереди хендла, байт, 65535..=33554432 (по умолчанию максимум)
-  --fake FILE|original   файл с содержимым фейка (можно несколько) либо копия запроса
-  --repeats N            сколько раз отправить каждый фейк, 0..=16 (по умолчанию 1)
-  --fake-ttl N           TTL фейка, 0 — как у запроса (по умолчанию 7)
-  --fake-seq-offset N    сдвиг номера последовательности фейка (по умолчанию 0)
-  --fake-len N           байт нагрузки во фейке-копии, 0 — весь (по умолчанию 0)
-  --fooling ts           фейк уходит с TSval, сдвинутым назад, и сервер его отбрасывает
-  --split-pos LIST       позиции разреза через запятую, например 1; без — не резать
-  --seqovl N             перекрытие номера последовательности первого сегмента (по умолчанию 0)
-  --seqovl-pattern FILE  шаблон перекрытия; без него — нули
-  --ip-id seq|zero       идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
-  --cache-bits N        логарифм числа ячеек кэша воркера (по умолчанию 12)
-  --priority N          приоритет хендлов WinDivert, −30000..=30000 (по умолчанию 0)
-  --duration N          секунд работы, затем штатная остановка; 0 — до Ctrl+C (по умолчанию 0)
+Стратегия:
+  --strategy FILE          файл стратегии TOML: профили, листы, фейки, автолист
+
+Один профиль без файла (листы можно указывать несколько раз — записи объединяются):
+  --hostlist FILE          хостлист в формате запрета
+  --ipset FILE             ипсет в формате запрета
+  --tcp-ports 80,443       порты назначения TCP (по умолчанию 443)
+  --udp-ports 443          порты назначения UDP (по умолчанию 443; датаграммы отбираются по ипсету)
+  --tcp-ipset              применять воздействие к TCP и по адресу назначения
+  --fake FILE|original     файл с содержимым фейка (можно несколько) либо копия запроса
+  --repeats N              сколько раз отправить каждый фейк, 0..=16 (по умолчанию 1)
+  --fake-ttl N             TTL фейка, 0 — как у запроса (по умолчанию 7)
+  --fake-seq-offset N      сдвиг номера последовательности фейка (по умолчанию 0)
+  --fake-len N             байт нагрузки во фейке-копии, 0 — весь (по умолчанию 0)
+  --fooling ts             фейк уходит с TSval, сдвинутым назад, и сервер его отбрасывает
+  --split-pos LIST         позиции разреза через запятую, например 1; без — не резать
+  --seqovl N               перекрытие номера последовательности первого сегмента (по умолчанию 0)
+  --seqovl-pattern FILE    шаблон перекрытия; без него — нули
+  --ip-id seq|zero         идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
+  --any-protocol           воздействовать и на нераспознанный трафик
+  --cutoff n4|d4|sN        прекратить воздействие после N пакетов (n), пакетов с данными (d) или байтов потока (s)
+  --autolist FILE          вести автолист в файле: хост с серией неудач попадает в хостлист
+
+Движок:
+  --shards N               число шардов (по умолчанию — по числу логических процессоров)
+  --batch N                максимальный размер пачки, 1..=255 (по умолчанию 32)
+  --queue-length N         длина очереди хендла, 32..=16384 (по умолчанию 16384)
+  --queue-time N           время жизни пакета в очереди, мс, 100..=16000 (по умолчанию 2000)
+  --queue-size N           объём очереди хендла, байт, 65535..=33554432 (по умолчанию максимум)
+  --priority N             приоритет хендлов WinDivert, −30000..=30000 (по умолчанию 0)
+  --lan                    перехватывать и трафик локальной сети (по умолчанию он не трогается)
+  --duration N             секунд работы, затем штатная остановка; 0 — до Ctrl+C (по умолчанию 0)
+
+Тестер:
+  --targets FILE           список целей: Имя = \"https://…\" или Имя = \"PING:1.2.3.4\" (по умолчанию targets.txt)
+  --attempts N             проб на цель (по умолчанию 3)
+  --timeout N              секунд на пробу (по умолчанию 10)
+  --curl FILE              путь к curl.exe (по умолчанию системный)
+  --no-baseline            без строки «без движка»
+  --profiles               добавить строку на каждый профиль стратегии
+
+Служба:
+  --name NAME              имя службы (по умолчанию rabz)
+  --log FILE               журнал службы (по умолчанию rabz.log рядом со стратегией)
 ";
 
-/// Настройки и файлы листов, взятые из аргументов командной строки.
+/// Настройки, взятые из аргументов командной строки.
 struct Options {
+    strategy: Option<PathBuf>,
     hostlists: Vec<PathBuf>,
     ipsets: Vec<PathBuf>,
-    cfg: Config,
-    /// Секунд работы до штатной остановки; 0 — до Ctrl+C.
-    duration_secs: u64,
-    /// Фейки берутся из самих запросов (`--fake original`).
-    original_fake: bool,
-    /// Длина перекрытия первого сегмента разреза.
+    tcp_ports: Vec<PortRange>,
+    udp_ports: Vec<PortRange>,
+    tcp_ipset: bool,
+    desync: DesyncConfig,
     seqovl: usize,
-    /// Шаблон перекрытия из файла.
     seqovl_pattern: Option<Vec<u8>>,
+    autolist: Option<PathBuf>,
+    cfg: Config,
+    duration_secs: u64,
+    log: Option<PathBuf>,
+    service_name: String,
+    strategies: Vec<PathBuf>,
+    targets: PathBuf,
+    attempts: usize,
+    timeout: u64,
+    curl: PathBuf,
+    baseline: bool,
+    profiles: bool,
+}
+
+impl Options {
+    /// Есть ли параметры профиля без файла стратегии.
+    fn single_profile(&self) -> bool {
+        !(self.hostlists.is_empty()
+            && self.ipsets.is_empty()
+            && self.desync.fake_blobs.is_empty()
+            && self.seqovl_pattern.is_none())
+    }
 }
 
 fn main() -> ExitCode {
@@ -75,6 +124,13 @@ fn main() -> ExitCode {
         Some("run") => cmd_run(&args[1..]),
         Some("filters") => cmd_filters(&args[1..]),
         Some("lists") => cmd_lists(&args[1..]),
+        Some("test") => cmd_test(&args[1..]),
+        Some("install") => cmd_install(&args[1..]),
+        Some("remove") => cmd_remove(&args[1..]),
+        Some("start") => cmd_service_control(&args[1..], "start"),
+        Some("stop") => cmd_service_control(&args[1..], "stop"),
+        Some("status") => cmd_service_control(&args[1..], "status"),
+        Some("service") => cmd_service(&args[1..]),
         None | Some("help") | Some("--help") | Some("-h") => {
             print!("{USAGE}");
             0
@@ -92,61 +148,67 @@ fn fail(message: &str) -> u8 {
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
+        strategy: None,
         hostlists: Vec::new(),
         ipsets: Vec::new(),
-        cfg: Config::default(),
-        duration_secs: 0,
-        original_fake: false,
+        tcp_ports: vec![PortRange::single(443)],
+        udp_ports: vec![PortRange::single(443)],
+        tcp_ipset: false,
+        desync: DesyncConfig::default(),
         seqovl: 0,
         seqovl_pattern: None,
+        autolist: None,
+        cfg: Config::default(),
+        duration_secs: 0,
+        log: None,
+        service_name: rabz::service::DEFAULT_NAME.to_owned(),
+        strategies: Vec::new(),
+        targets: PathBuf::from("targets.txt"),
+        attempts: 3,
+        timeout: 10,
+        curl: PathBuf::from("curl.exe"),
+        baseline: true,
+        profiles: false,
     };
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
         let cfg = &mut opts.cfg;
+        let d = &mut opts.desync;
         match flag {
-            "--hostlist" => opts
-                .hostlists
-                .push(PathBuf::from(value(args, &mut i, flag)?)),
+            "--strategy" => opts.strategy = Some(PathBuf::from(value(args, &mut i, flag)?)),
+            "--hostlist" => opts.hostlists.push(PathBuf::from(value(args, &mut i, flag)?)),
             "--ipset" => opts.ipsets.push(PathBuf::from(value(args, &mut i, flag)?)),
-            "--shards" => cfg.shards = Some(number(args, &mut i, flag)?),
-            "--tcp-ports" => cfg.tcp_ports = ports(args, &mut i, flag)?,
-            "--udp-ports" => cfg.udp_ports = ports(args, &mut i, flag)?,
-            "--tls-record-only" => cfg.tls_record_only = true,
-            "--tcp-ipset" => cfg.tcp_ipset = true,
-            "--no-udp-ipset" => cfg.udp_ipset = false,
-            "--batch" => cfg.batch = number(args, &mut i, flag)?,
-            "--queue-length" => cfg.queue.length = number(args, &mut i, flag)?,
-            "--queue-time" => cfg.queue.time_ms = number(args, &mut i, flag)?,
-            "--queue-size" => cfg.queue.size_bytes = number(args, &mut i, flag)?,
+            "--tcp-ports" => opts.tcp_ports = ports(args, &mut i, flag)?,
+            "--udp-ports" => opts.udp_ports = ports(args, &mut i, flag)?,
+            "--tcp-ipset" => opts.tcp_ipset = true,
             "--fake" => {
                 let what = value(args, &mut i, flag)?;
-                if what == "original" {
-                    opts.original_fake = true;
-                } else {
+                if what != "original" {
                     let bytes = std::fs::read(what)
                         .map_err(|error| format!("не удалось прочитать фейк {what}: {error}"))?;
-                    cfg.desync.fake_blobs.push(bytes);
+                    d.fake_blobs.push(bytes);
                 }
             }
-            "--repeats" => cfg.desync.fake_repeats = number(args, &mut i, flag)?,
+            "--repeats" => d.fake_repeats = number(args, &mut i, flag)?,
             // Ноль — TTL как у запроса.
             "--fake-ttl" => {
                 let ttl: u8 = number(args, &mut i, flag)?;
-                cfg.desync.fake_ttl = (ttl != 0).then_some(ttl);
+                d.fake_ttl = (ttl != 0).then_some(ttl);
             }
-            "--fake-seq-offset" => {
-                cfg.desync.fake_seq_offset = number(args, &mut i, flag)?;
-            }
-            "--fake-len" => cfg.desync.fake_len = number(args, &mut i, flag)?,
+            "--fake-seq-offset" => d.fake_seq_offset = number(args, &mut i, flag)?,
+            "--fake-len" => d.fake_len = number(args, &mut i, flag)?,
             "--fooling" => {
                 let what = value(args, &mut i, flag)?;
                 if what != "ts" {
                     return Err(format!("неизвестное дурение «{what}»: есть только ts"));
                 }
-                cfg.desync.fooling_ts = true;
+                d.fooling_ts = true;
             }
-            "--split-pos" => cfg.desync.split_positions = numbers(args, &mut i, flag)?,
+            "--split-pos" => {
+                d.split = true;
+                d.split_positions = numbers(args, &mut i, flag)?;
+            }
             "--seqovl" => opts.seqovl = number(args, &mut i, flag)?,
             "--seqovl-pattern" => {
                 let file = value(args, &mut i, flag)?;
@@ -156,28 +218,43 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             }
             "--ip-id" => {
                 let what = value(args, &mut i, flag)?;
-                cfg.desync.ip_id = match what {
+                d.ip_id = match what {
                     "seq" => IpIdMode::Seq,
                     "zero" => IpIdMode::Zero,
                     _ => return Err(format!("неизвестный режим ip_id «{what}»: seq или zero")),
                 };
             }
-            "--cache-bits" => cfg.cache_bits = number(args, &mut i, flag)?,
+            "--any-protocol" => d.any_protocol = true,
+            "--cutoff" => {
+                let what = value(args, &mut i, flag)?;
+                d.cutoff = Some(Cutoff::parse(what).ok_or_else(|| format!("не разобрать предел «{what}»: например n4, d4 или s100"))?);
+            }
+            "--autolist" => opts.autolist = Some(PathBuf::from(value(args, &mut i, flag)?)),
+            "--shards" => cfg.shards = Some(number(args, &mut i, flag)?),
+            "--batch" => cfg.batch = number(args, &mut i, flag)?,
+            "--queue-length" => cfg.queue.length = number(args, &mut i, flag)?,
+            "--queue-time" => cfg.queue.time_ms = number(args, &mut i, flag)?,
+            "--queue-size" => cfg.queue.size_bytes = number(args, &mut i, flag)?,
             "--priority" => cfg.priority = number(args, &mut i, flag)?,
+            "--lan" => cfg.lan = true,
             "--duration" => opts.duration_secs = number(args, &mut i, flag)?,
+            "--log" => opts.log = Some(PathBuf::from(value(args, &mut i, flag)?)),
+            "--name" => opts.service_name = value(args, &mut i, flag)?.to_owned(),
+            "--targets" => opts.targets = PathBuf::from(value(args, &mut i, flag)?),
+            "--attempts" => opts.attempts = number(args, &mut i, flag)?,
+            "--timeout" => opts.timeout = number(args, &mut i, flag)?,
+            "--curl" => opts.curl = PathBuf::from(value(args, &mut i, flag)?),
+            "--no-baseline" => opts.baseline = false,
+            "--profiles" => opts.profiles = true,
             other => return Err(format!("неизвестный параметр «{other}»")),
         }
         i += 1;
     }
-    if opts.original_fake && !opts.cfg.desync.fake_blobs.is_empty() {
-        return Err("--fake original нельзя смешивать с файлами фейков".to_owned());
-    }
-    if opts.seqovl > 0 && opts.cfg.desync.split_positions.is_empty() {
+    if opts.seqovl > 0 && !opts.desync.split {
         return Err("--seqovl задано без --split-pos: перекрытие относится к разрезу".to_owned());
     }
     let pattern = opts.seqovl_pattern.as_deref().unwrap_or(&[]);
-    opts.cfg.desync.split_overlap = DesyncConfig::overlap_from(pattern, opts.seqovl);
-    opts.cfg.validate()?;
+    opts.desync.split_overlap = DesyncConfig::overlap_from(pattern, opts.seqovl);
     Ok(opts)
 }
 
@@ -212,7 +289,7 @@ fn number<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str) -> R
         .map_err(|_| format!("после «{flag}» должно быть число, а идёт «{text}»"))
 }
 
-fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<u16>, String> {
+fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<PortRange>, String> {
     let text = value(args, i, flag)?;
     let mut ports = Vec::new();
     for part in text.split(',') {
@@ -220,86 +297,100 @@ fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<u16>, String>
         if part.is_empty() {
             continue;
         }
-        let port: u16 = part
-            .parse()
-            .map_err(|_| format!("после «{flag}» должен быть порт, а идёт «{part}»"))?;
-        if !ports.contains(&port) {
-            ports.push(port);
+        let range = PortRange::parse(part)
+            .ok_or_else(|| format!("после «{flag}» должен быть порт или диапазон, а идёт «{part}»"))?;
+        if !ports.contains(&range) {
+            ports.push(range);
         }
     }
     Ok(ports)
 }
 
-/// Читает листы и собирает их в [`Lists`].
-fn load_lists(opts: &Options) -> Result<Lists, String> {
-    let hostlist = HostList::from_text(&read_files(&opts.hostlists, "хостлист")?);
-    let ipset = IpSet::from_text(&read_files(&opts.ipsets, "ипсет")?);
-    if hostlist.skipped > 0 {
-        eprintln!(
-            "Пропущено строк хостлиста, которые не удалось разобрать: {}",
-            hostlist.skipped
-        );
+/// Стратегия из файла или из параметров одного профиля.
+fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
+    if let Some(path) = &opts.strategy {
+        if opts.single_profile() {
+            return Err("--strategy нельзя смешивать с параметрами профиля: задайте профили в файле".to_owned());
+        }
+        let strategy = Strategy::load(path)?;
+        let cfg = Config {
+            capture: strategy.capture(),
+            ..opts.cfg.clone()
+        };
+        cfg.validate()?;
+        return Ok((strategy, cfg));
     }
-    if ipset.skipped > 0 {
-        eprintln!(
-            "Пропущено строк ипсета, которые не удалось разобрать: {}",
-            ipset.skipped
-        );
+    if opts.hostlists.is_empty() && opts.ipsets.is_empty() {
+        return Err("не задан ни файл стратегии (--strategy), ни листы (--hostlist, --ipset)".to_owned());
     }
-    Ok(Lists::new(hostlist, ipset))
-}
-
-fn read_files(paths: &[PathBuf], what: &str) -> Result<String, String> {
-    let mut text = String::new();
-    for path in paths {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("не удалось прочитать {what} {}: {error}", path.display()))?;
-        text.push_str(&String::from_utf8_lossy(&bytes));
-        text.push('\n');
+    let text = strategy::read_files(&opts.hostlists, "хостлист")?;
+    let hostlist = (!opts.hostlists.is_empty()).then(|| HostList::from_text(&text));
+    let text = strategy::read_files(&opts.ipsets, "ипсет")?;
+    let ipset = (!opts.ipsets.is_empty()).then(|| IpSet::from_text(&text));
+    opts.desync.validate()?;
+    let tcp_ports = opts.tcp_ports.clone();
+    let udp_ports = if ipset.is_some() { opts.udp_ports.clone() } else { Vec::new() };
+    let mut strategy = Strategy::from_options(
+        "командная строка",
+        hostlist,
+        ipset,
+        tcp_ports,
+        opts.tcp_ipset,
+        udp_ports,
+        opts.desync.clone(),
+    );
+    // Автолист ведёт профиль по хостлисту: ему подходят любые потоки на его портах.
+    if let Some(path) = &opts.autolist {
+        if let Some(profile) = strategy.profiles.iter_mut().find(|profile| profile.hostlist.is_some()) {
+            profile.desync.autolist = true;
+            strategy.autolist_file = Some(path.clone());
+        } else {
+            return Err("--autolist требует --hostlist: автолист ведёт профиль с хостлистом".to_owned());
+        }
     }
-    Ok(text)
-}
-
-fn cmd_filters(args: &[String]) -> u8 {
-    let opts = match parse_options(args) {
-        Ok(opts) => opts,
-        Err(message) => return fail(&message),
+    let cfg = Config {
+        capture: strategy.capture(),
+        ..opts.cfg.clone()
     };
-    let plan = ShardPlan::for_config(&opts.cfg);
-    println!("Шардов (воркеров): {}", plan.count());
-    print!("{plan}");
-    0
+    cfg.validate()?;
+    Ok((strategy, cfg))
 }
 
-/// Время одной операции в наносекундах.
-fn ns_per_op<T>(mut run: impl FnMut() -> T, iterations: u32) -> f64 {
-    let started = Instant::now();
-    for _ in 0..iterations {
-        black_box(run());
-    }
-    started.elapsed().as_nanos() as f64 / f64::from(iterations)
-}
-
+/// Печатает листы: число записей, пропущенные строки, время поиска.
 fn cmd_lists(args: &[String]) -> u8 {
     let opts = match parse_options(args) {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
+    if opts.hostlists.is_empty() && opts.ipsets.is_empty() {
+        return fail("не заданы листы: --hostlist ФАЙЛ [--ipset ФАЙЛ]");
+    }
     let started = Instant::now();
-    let lists = match load_lists(&opts) {
-        Ok(lists) => lists,
+    let host_text = match strategy::read_files(&opts.hostlists, "хостлист") {
+        Ok(text) => text,
         Err(message) => return fail(&message),
     };
+    let ip_text = match strategy::read_files(&opts.ipsets, "ипсет") {
+        Ok(text) => text,
+        Err(message) => return fail(&message),
+    };
+    let hostlist = HostList::from_text(&host_text);
+    let ipset = IpSet::from_text(&ip_text);
     println!(
         "Листы прочитаны за {} мс: хостлист — {} записей, ипсет — {} записей",
         started.elapsed().as_millis(),
-        lists.hostlist.len(),
-        lists.ipset.len()
+        hostlist.len(),
+        ipset.len()
     );
+    if hostlist.skipped > 0 {
+        println!("  хостлист: пропущено {} строк, которые не удалось разобрать", hostlist.skipped);
+    }
+    if ipset.skipped > 0 {
+        println!("  ипсет: пропущено {} строк, которые не удалось разобрать", ipset.skipped);
+    }
 
     // Первые записи хостлиста — это гарантированные попадания; имя с приставкой — промах.
-    let hits: Vec<Vec<u8>> = read_files(&opts.hostlists, "хостлист")
-        .unwrap_or_default()
+    let hits: Vec<Vec<u8>> = host_text
         .lines()
         .map(|line| line.trim_start())
         .filter(|line| !line.is_empty() && !line.starts_with(['#', ';', '/']))
@@ -316,72 +407,45 @@ fn cmd_lists(args: &[String]) -> u8 {
         .map(|name| name.to_ascii_lowercase().into_bytes())
         .take(2000)
         .collect();
-    let misses: Vec<Vec<u8>> = hits
-        .iter()
-        .map(|name| [b"absent-".as_slice(), name].concat())
-        .collect();
     if !hits.is_empty() {
-        // Проверка на всех пробах — отдельно от замера времени: счётчики в замере
-        // не нужны, а случайный u8 переполнился бы молча.
-        let mut failed = Vec::new();
-        let mut unexpected = Vec::new();
-        let mut misses_ok = 0usize;
-        for (hit_probe, miss_probe) in hits.iter().zip(&misses) {
-            if !lists.hostlist.contains_ignore_ascii_case(hit_probe) {
-                failed.push(String::from_utf8_lossy(hit_probe).into_owned());
-            }
-            if lists.hostlist.contains_ignore_ascii_case(miss_probe) {
-                // Проба с приставкой оказалась в списке — обычно попала под запись-суффикс.
-                unexpected.push(String::from_utf8_lossy(miss_probe).into_owned());
+        let (mut found, mut missing) = (0usize, Vec::new());
+        for hit in &hits {
+            if hostlist.contains_ignore_ascii_case(hit) {
+                found += 1;
             } else {
-                misses_ok += 1;
+                missing.push(String::from_utf8_lossy(hit).into_owned());
             }
         }
         let mut k = 0;
         let hit = ns_per_op(
             || {
-                let found = lists
-                    .hostlist
-                    .contains_ignore_ascii_case(black_box(&hits[k]));
+                let found = hostlist.contains_ignore_ascii_case(black_box(&hits[k]));
                 k = (k + 1) % hits.len();
                 found
             },
             200_000,
         );
+        let misses: Vec<Vec<u8>> = hits.iter().map(|name| [b"absent-".as_slice(), name].concat()).collect();
         let mut k = 0;
         let miss = ns_per_op(
             || {
-                let found = lists
-                    .hostlist
-                    .contains_ignore_ascii_case(black_box(&misses[k]));
+                let found = hostlist.contains_ignore_ascii_case(black_box(&misses[k]));
                 k = (k + 1) % misses.len();
                 found
             },
             200_000,
         );
         println!(
-            "Хостлист, {} записей: попадание {hit:.0} нс, промах {miss:.0} нс",
-            lists.hostlist.len()
-        );
-        println!(
-            "  пробы: {} на попадание (не найдено {}), {} на промах (найдено {})",
+            "Хостлист, {} записей: попадание {hit:.0} нс, промах {miss:.0} нс; проб на попадание {} (не найдено {})",
+            hostlist.len(),
             hits.len(),
-            failed.len(),
-            misses.len(),
-            misses.len() - misses_ok
+            hits.len() - found
         );
-        if !failed.is_empty() {
-            println!("  не найдены, хотя взяты из списка: {}", failed.join(", "));
-        }
-        if !unexpected.is_empty() {
-            println!(
-                "  найдены, хотя должны были промахнуться: {}",
-                unexpected.join(", ")
-            );
+        if !missing.is_empty() {
+            println!("  не найдены, хотя взяты из списка: {}", missing.join(", "));
         }
     }
-    let addresses: Vec<std::net::IpAddr> = read_files(&opts.ipsets, "ипсет")
-        .unwrap_or_default()
+    let addresses: Vec<std::net::IpAddr> = ip_text
         .lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|line| !line.is_empty())
@@ -393,17 +457,38 @@ fn cmd_lists(args: &[String]) -> u8 {
         let mut k = 0;
         let hit = ns_per_op(
             || {
-                let found = lists.ipset.contains(black_box(addresses[k]));
+                let found = ipset.contains(black_box(addresses[k]));
                 k = (k + 1) % addresses.len();
                 found
             },
             200_000,
         );
-        println!(
-            "Ипсет, {} записей: попадание {hit:.0} нс",
-            lists.ipset.len()
-        );
+        println!("Ипсет, {} записей: попадание {hit:.0} нс", ipset.len());
     }
+    0
+}
+
+/// Время одной операции в наносекундах.
+fn ns_per_op<T>(mut run: impl FnMut() -> T, iterations: u32) -> f64 {
+    let started = Instant::now();
+    for _ in 0..iterations {
+        black_box(run());
+    }
+    started.elapsed().as_nanos() as f64 / f64::from(iterations)
+}
+
+fn cmd_filters(args: &[String]) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    let (_, cfg) = match load_strategy(&opts) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(&message),
+    };
+    let plan = ShardPlan::for_config(&cfg);
+    println!("Шардов (воркеров): {}", plan.count());
+    print!("{plan}");
     0
 }
 
@@ -412,183 +497,200 @@ fn cmd_run(args: &[String]) -> u8 {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
-    let lists = match load_lists(&opts) {
-        Ok(lists) => lists,
+    let (strategy, cfg) = match load_strategy(&opts) {
+        Ok(loaded) => loaded,
         Err(message) => return fail(&message),
     };
-    let plan = ShardPlan::for_config(&opts.cfg);
-    println!(
-        "Шардов: {}, размер пачки: {}, очередь хендла: {} пакетов / {} МБ",
-        plan.count(),
-        opts.cfg.batch,
-        opts.cfg.queue.length,
-        opts.cfg.queue.size_bytes / 1_048_576
-    );
-    println!(
-        "Хостлист: {} записей, ипсет: {} записей",
-        lists.hostlist.len(),
-        lists.ipset.len()
-    );
-    let d = &opts.cfg.desync;
-    let fakes = if d.fake_blobs.is_empty() {
-        format!("копия запроса ×{}", d.fake_repeats)
-    } else {
-        format!("{} файл(ов) ×{}", d.fake_blobs.len(), d.fake_repeats)
-    };
-    let ttl = match d.fake_ttl {
-        Some(ttl) => ttl.to_string(),
-        None => "как у запроса".to_owned(),
-    };
-    let split = if d.split_positions.is_empty() {
-        "выключен".to_owned()
-    } else {
-        let positions = d
-            .split_positions
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let overlap = if d.split_overlap.is_empty() {
-            String::new()
-        } else {
-            format!(", перекрытие {} байт", d.split_overlap.len())
-        };
-        format!("{positions}{overlap}")
-    };
-    let fooling = if d.fooling_ts { "вкл" } else { "выкл" };
-    println!(
-        "Воздействия: фейки — {fakes}, TTL фейка {ttl}, дурение по таймштампу {fooling}, ip_id {:?}; разрез: {split}",
-        d.ip_id
-    );
-
-    let engine = match Engine::start(opts.cfg, Arc::new(lists)) {
-        Ok(engine) => engine,
-        Err(error) => return fail(&error.to_string()),
+    let strategy = Arc::new(strategy);
+    let autolist = match rabz::app::load_autolist(&strategy) {
+        Ok(autolist) => autolist,
+        Err(message) => return fail(&message),
     };
     let ctrl_c = rabz::console::CtrlCGuard::install();
+    let output = rabz::app::Output::console();
     if !ctrl_c.is_installed() {
-        eprintln!("Ctrl+C не перехватывается: остановка — закрытием окна.");
+        output.line("Ctrl+C не перехватывается: остановка — закрытием окна.");
     }
-    let deadline =
-        (opts.duration_secs > 0).then(|| Instant::now() + Duration::from_secs(opts.duration_secs));
-    if deadline.is_some() {
-        println!(
-            "Движок запущен на {} с, затем остановится сам.",
-            opts.duration_secs
-        );
-    } else {
-        println!("Движок запущен. Для остановки нажмите Ctrl+C.");
+    let duration = (opts.duration_secs > 0).then(|| Duration::from_secs(opts.duration_secs));
+    let stop = Arc::new(rabz::console::stop_requested);
+    match rabz::app::drive(strategy, cfg, autolist, output, duration, stop) {
+        Ok(_) => 0,
+        Err(message) => fail(&message),
     }
+}
 
-    let mut previous: Vec<WorkerReport> = Vec::new();
-    let mut last = Instant::now();
-    let not_yet = |deadline: Option<Instant>| deadline.is_none_or(|at| Instant::now() < at);
-    while !rabz::console::stop_requested() && !engine.is_failed() && not_yet(deadline) {
-        std::thread::sleep(Duration::from_millis(250));
-        if last.elapsed() >= Duration::from_secs(5) {
-            let now = engine.stats();
-            print_rates(&now, &previous, last.elapsed());
-            previous = now;
-            last = Instant::now();
+fn cmd_test(args: &[String]) -> u8 {
+    let mut opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    // Несколько стратегий: --strategy в команде test можно повторять.
+    let mut i = 0;
+    let mut strategies = Vec::new();
+    while i < args.len() {
+        if args[i] == "--strategy" {
+            i += 1;
+            match args.get(i) {
+                Some(path) => strategies.push(PathBuf::from(path)),
+                None => return fail("у параметра «--strategy» нет значения"),
+            }
+        }
+        i += 1;
+    }
+    if strategies.is_empty() {
+        if let Some(path) = opts.strategy.take() {
+            strategies.push(path);
         }
     }
+    if strategies.is_empty() {
+        return fail("не задана стратегия: --strategy ФАЙЛ (можно несколько раз)");
+    }
+    opts.strategies = strategies;
+    if opts.attempts == 0 {
+        return fail("--attempts должен быть больше нуля");
+    }
+    let targets = match std::fs::read_to_string(&opts.targets) {
+        Ok(text) => text,
+        Err(error) => return fail(&format!("не удалось прочитать список целей {}: {error}", opts.targets.display())),
+    };
+    let targets = match rabz::tester::read_targets(&targets) {
+        Ok(targets) => targets,
+        Err(message) => return fail(&message),
+    };
+    let settings = rabz::tester::Settings {
+        strategies: opts.strategies.clone(),
+        cfg: opts.cfg.clone(),
+        attempts: opts.attempts,
+        timeout: opts.timeout,
+        curl: opts.curl.clone(),
+        baseline: opts.baseline,
+        profiles: opts.profiles,
+    };
+    let output = rabz::app::Output::console();
+    match rabz::tester::run(settings, targets, &output) {
+        Ok(()) => 0,
+        Err(message) => fail(&message),
+    }
+}
 
-    let outcome = engine.wait();
-    println!("\nДвижок остановлен.");
-    let totals = outcome.totals();
-    println!(
-        "Всего: принято {} пакетов в {} пачках (в среднем {:.1}), отправлено {}, фейков {}, разрезов {}",
-        totals.recv,
-        totals.batches,
-        ratio(totals.recv, totals.batches),
-        totals.sent,
-        totals.fakes,
-        totals.splits
-    );
-    println!(
-        "Кэш: попаданий {} из {} ({:.1}%), потеряно {}, ошибок {}, фейки без таймштампа {}",
-        totals.cache_hits,
-        totals.cache_hits + totals.cache_misses,
-        100.0 * ratio(totals.cache_hits, totals.cache_hits + totals.cache_misses),
-        totals.dropped,
-        totals.errors,
-        totals.fakes_skipped
-    );
-    let max = outcome
-        .workers
-        .iter()
-        .map(|worker| worker.index)
-        .max()
-        .unwrap_or(0);
-    if max > 0 {
-        let shares: Vec<String> = outcome
-            .workers
-            .iter()
-            .map(|worker| {
-                format!(
-                    "{}: {:.1}%",
-                    worker.index,
-                    100.0 * ratio(worker.stats.recv, totals.recv)
-                )
-            })
-            .collect();
-        println!("Распределение приёма по шардам: {}", shares.join(", "));
+/// Абсолютный путь к файлу: так он верен из любой рабочей папки службы.
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("не определить рабочую папку: {error}"))?
+            .join(path)
+    };
+    full.canonicalize()
+        .map_err(|error| format!("не найден {}: {error}", full.display()))
+}
+
+fn cmd_install(args: &[String]) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    let Some(strategy) = &opts.strategy else {
+        return fail("для службы нужна стратегия: --strategy ФАЙЛ");
+    };
+    let strategy = match absolute(strategy) {
+        Ok(path) => path,
+        Err(message) => return fail(&message),
+    };
+    if let Err(message) = Strategy::load(&strategy) {
+        return fail(&message);
     }
-    if let Some(error) = outcome.error {
-        return fail(&error);
+    let log = match &opts.log {
+        Some(log) => absolute(Path::new(log)),
+        None => Ok(strategy.parent().unwrap_or(Path::new(".")).join("rabz.log")),
+    };
+    let log = match log {
+        Ok(log) => log,
+        Err(message) => return fail(&message),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return fail(&format!("не определить путь к rabz.exe: {error}")),
+    };
+    let arguments = format!("service --strategy \"{}\" --log \"{}\"", strategy.display(), log.display());
+    match rabz::service::install(&opts.service_name, &exe, &arguments) {
+        Ok(()) => {}
+        Err(error) => return fail(&error.to_string()),
     }
-    if outcome.panicked {
-        return fail("воркер завершился паникой");
-    }
+    println!("Служба «{}» зарегистрирована: запуск вместе с системой, журнал {}.", opts.service_name, log.display());
+    println!("Стратегия: {}", strategy.display());
+    println!("Управление: rabz start | stop | status, удалить: rabz remove");
     0
 }
 
-/// `a / b`, а при `b == 0` — ноль.
-fn ratio(a: u64, b: u64) -> f64 {
-    if b == 0 { 0.0 } else { a as f64 / b as f64 }
+fn cmd_remove(args: &[String]) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    match rabz::service::remove(&opts.service_name) {
+        Ok(()) => {
+            println!("Служба «{}» остановлена и помечена на удаление.", opts.service_name);
+            0
+        }
+        Err(error) => fail(&error.to_string()),
+    }
 }
 
-fn print_rates(now: &[WorkerReport], previous: &[WorkerReport], window: Duration) {
-    let sum = |workers: &[WorkerReport]| {
-        workers
-            .iter()
-            .fold(StatsSnapshot::default(), |acc, worker| {
-                acc.plus(worker.stats)
-            })
+fn cmd_service_control(args: &[String], action: &str) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
     };
-    let (total, before) = (sum(now), sum(previous));
-    let per_sec = |field: fn(&StatsSnapshot) -> u64| {
-        (field(&total) - field(&before)) as f64 / window.as_secs_f64().max(0.001)
+    let name = &opts.service_name;
+    let result = match action {
+        "start" => rabz::service::start(name).map(|()| "запущена".to_owned()),
+        "stop" => rabz::service::stop(name).map(|()| "остановлена".to_owned()),
+        _ => rabz::service::state(name).map(|state| format!("{state:?}")),
     };
-    println!(
-        "{:>8.0} пакет/с  {:>8.0} отпр/с  {:>6.0} фейк/с  {:>5.0} разр/с  кэш {:>5.1}% попаданий  потеряно {}  ошибок {}",
-        per_sec(|stats| stats.recv),
-        per_sec(|stats| stats.sent),
-        per_sec(|stats| stats.fakes),
-        per_sec(|stats| stats.splits),
-        100.0 * ratio(total.cache_hits, total.cache_hits + total.cache_misses),
-        total.dropped,
-        total.errors
-    );
-    // По шардам: видно, что ядро раскладывает пакеты по хендлам, а не валит всё в один.
-    if now.len() > 1 {
-        let window_recv = total.recv - before.recv;
-        let shares: Vec<String> = now
-            .iter()
-            .map(|worker| {
-                let got = worker.stats.recv.saturating_sub(
-                    previous
-                        .iter()
-                        .find(|old| old.index == worker.index)
-                        .map_or(0, |old| old.stats.recv),
-                );
-                format!("{}:{}", worker.index, got)
-            })
-            .collect();
-        println!(
-            "         по шардам (пакетов за интервал): {}  всего {}",
-            shares.join("  "),
-            window_recv
-        );
+    match result {
+        Ok(text) => {
+            println!("Служба «{name}»: {text}");
+            0
+        }
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+/// Работа в роли службы: диспетчер служб вызывает этот поток, отчёт — в журнал.
+fn cmd_service(args: &[String]) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    let (strategy, cfg) = match load_strategy(&opts) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(&message),
+    };
+    let strategy = Arc::new(strategy);
+    let autolist = match rabz::app::load_autolist(&strategy) {
+        Ok(autolist) => autolist,
+        Err(message) => return fail(&message),
+    };
+    let log = opts.log.clone().unwrap_or_else(|| PathBuf::from("rabz.log"));
+    let output = match rabz::app::Output::file(&log) {
+        Ok(output) => output,
+        Err(error) => return fail(&format!("не открыть журнал {}: {error}", log.display())),
+    };
+    output.line(format!(
+        "--- служба запущена {} ---",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+    ));
+    let stop = Arc::new(rabz::service::stop_requested);
+    let result = rabz::service::run(move || {
+        rabz::app::drive(strategy, cfg, autolist, output, None, stop)
+            .map(|_| ())
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => fail(&format!(
+            "диспетчер служб не принял программу ({error}): службу запускают через «rabz start»"
+        )),
     }
 }

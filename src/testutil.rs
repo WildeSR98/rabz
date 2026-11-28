@@ -285,6 +285,160 @@ pub fn cidrs_v4(n: usize, seed: u64) -> String {
     text
 }
 
+/// TLS-запись с ClientHello, у которого заполнитель стоит перед именем хоста.
+///
+/// Так устроен ClientHello браузеров: крупный обмен ключами идёт раньше
+/// `server_name`, и при разрезе записи на сегменты имя оказывается в хвосте.
+pub fn client_hello_sni_last(sni: &str, pad_to: usize) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut server_names = Vec::with_capacity(name.len() + 5);
+    server_names.extend_from_slice(&(name.len() as u16 + 3).to_be_bytes());
+    server_names.push(0);
+    server_names.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    server_names.extend_from_slice(name);
+
+    let mut extensions = Vec::new();
+    put_extension(&mut extensions, 10, &[0x00, 0x1d, 0x00, 0x17]);
+    // Заполнитель — как обмен ключами: крупный блок перед именем хоста.
+    let fixed = 5 + 4 + 2 + 32 + 1 + 32 + 2 + 6 + 2 + 2 + 6 + 4 + 4 + server_names.len();
+    let padding = pad_to.saturating_sub(fixed);
+    put_extension(&mut extensions, 21, &vec![0u8; padding]);
+    put_extension(&mut extensions, 0, &server_names);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(32);
+    body.extend_from_slice(&[0x07; 32]);
+    body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+    let mut handshake = vec![0x01];
+    handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+/// Кадр CRYPTO с данными рукопожатия, лежащими по смещению `offset`.
+pub fn crypto_frame(offset: usize, data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![6];
+    put_varint(&mut frame, offset);
+    put_varint(&mut frame, data.len());
+    frame.extend_from_slice(data);
+    frame
+}
+
+/// QUIC-варинт.
+pub fn put_varint(out: &mut Vec<u8>, value: usize) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16384 {
+        out.extend_from_slice(&[0x40 | (value >> 8) as u8, value as u8]);
+    } else {
+        let mut bytes = (value as u32).to_be_bytes();
+        bytes[0] = 0x80 | (bytes[0] & 0x3f);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+/// Пакет IPv4 + TCP с произвольными флагами и подтверждением.
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_ipv4_flags(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(40 + payload.len());
+    push_ipv4(&mut pkt, src, dst, packet::PROTO_TCP, 20 + payload.len());
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ack.to_be_bytes());
+    pkt.extend_from_slice(&[0x50, flags, 0xF0, 0xF0, 0, 0, 0, 0]);
+    pkt.extend_from_slice(payload);
+    fix_checksums(&mut pkt);
+    pkt
+}
+
+/// Простой запрос HTTP/1.1 к хосту `host`.
+pub fn http_request(host: &str) -> Vec<u8> {
+    [
+        &b"GET / HTTP/1.1\r\n"[..],
+        b"Host: ",
+        host.as_bytes(),
+        &b"\r\nUser-Agent: test\r\nAccept: */*\r\n\r\n"[..],
+    ]
+    .concat()
+}
+
+/// Запрос Discord на определение адреса: 74 байта.
+pub fn discord_address_request() -> Vec<u8> {
+    let mut datagram = vec![0u8; 74];
+    datagram[1] = 1;
+    datagram[3] = 70;
+    datagram
+}
+
+/// Запрос STUN Binding Request.
+pub fn stun_request() -> Vec<u8> {
+    let mut datagram = vec![0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42];
+    datagram.extend_from_slice(&[0x33; 12]);
+    datagram
+}
+
+/// Пакет QUIC Initial с кадрами `frames`, защищённый ключами для `dcid`.
+///
+/// Номер пакета — `pn`; кадры дополняются нулями (кадрами заполнения), чтобы
+/// датаграмма заняла `pad_to` байт.
+pub fn quic_initial(version: u32, dcid: &[u8], pn: u64, frames: &[u8], pad_to: usize) -> Vec<u8> {
+    use crate::crypto::{Aes128, gcm_encrypt};
+    let keys = crate::packet::quic::InitialKeys::derive(dcid, version);
+    let v2 = matches!(version, 0x6b33_43cf | 0x709a_50c4);
+    // Заголовок без защиты: длинный заголовок, тип Initial, номер из четырёх байт.
+    let mut header = vec![if v2 { 0xD3 } else { 0xC3 }];
+    header.extend_from_slice(&version.to_be_bytes());
+    header.push(dcid.len() as u8);
+    header.extend_from_slice(dcid);
+    header.push(0); // без SCID
+    header.push(0); // без маркера доступа
+    let fixed = header.len() + 2 + 4 + 16;
+    let mut payload = frames.to_vec();
+    assert!(pad_to >= fixed + 20, "для образца защиты заголовка нужно 16 байт шифртекста");
+    payload.resize(pad_to - fixed, 0);
+    let length = 4 + payload.len() + 16;
+    header.extend_from_slice(&[0x40 | (length >> 8) as u8, length as u8]);
+    // Номер пакета — четыре байта: так заявлено в первом байте заголовка.
+    header.extend_from_slice(&(pn as u32).to_be_bytes());
+
+    // Нонса — IV, сложенный с номером пакета; дополнительные данные — заголовок.
+    let mut nonce = keys.iv;
+    let low = u64::from_be_bytes(nonce[4..].try_into().expect("в IV восемь младших байт")) ^ pn;
+    nonce[4..].copy_from_slice(&low.to_be_bytes());
+    let tag = gcm_encrypt(&Aes128::new(&keys.key), &nonce, &header, &mut payload);
+    let mut datagram = header;
+    let pn_at = datagram.len() - 4;
+    datagram.extend_from_slice(&payload);
+    datagram.extend_from_slice(&tag);
+    // Защита заголовка: маска — зашифрованный образец из первых 16 байт шифртекста.
+    let mut mask = [0u8; 16];
+    mask.copy_from_slice(&datagram[pn_at + 4..pn_at + 20]);
+    Aes128::new(&keys.hp).encrypt_block(&mut mask);
+    datagram[0] ^= mask[0] & 0x0f;
+    for (index, byte) in datagram[pn_at..pn_at + 4].iter_mut().enumerate() {
+        *byte ^= mask[1 + index];
+    }
+    datagram
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +488,30 @@ mod tests {
         // Заполнитель, который уже влезает, не добавляется.
         let small = client_hello("a.b", 20);
         assert!(small.len() > 60);
+    }
+
+    #[test]
+    fn quic_initial_builder_round_trips() {
+        let hello = client_hello("www.youtube.com", 0);
+        let frames = crypto_frame(0, &hello[5..]);
+        let datagram = quic_initial(1, &[0x11; 8], 0, &frames, 1200);
+        assert_eq!(datagram.len(), 1200);
+        assert!(packet::quic::is_initial(&datagram));
+        let mut clean = [0u8; packet::quic::BUFFER_LEN];
+        let mut crypto = [0u8; packet::quic::BUFFER_LEN];
+        assert_eq!(
+            packet::quic::initial_sni(&datagram, &mut clean, &mut crypto),
+            Some(b"www.youtube.com".as_slice())
+        );
+        // Вторая версия QUIC — с другими солью, метками и типом пакета.
+        let datagram = quic_initial(0x6b33_43cf, &[0x11; 8], 7, &frames, 1200);
+        assert!(packet::quic::is_initial(&datagram));
+        assert_eq!(
+            packet::quic::initial_sni(&datagram, &mut clean, &mut crypto),
+            Some(b"www.youtube.com".as_slice())
+        );
+        assert_eq!(crypto_frame(300, b"abc"), vec![6, 0x41, 0x2c, 3, b'a', b'b', b'c']);
+        assert_eq!(crypto_frame(0, b"ab"), vec![6, 0, 2, b'a', b'b']);
     }
 
     #[test]

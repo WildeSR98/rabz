@@ -1,4 +1,4 @@
-# Install-EngineInGuest.ps1 - put the engine and the reference files into the guest.
+# Install-EngineInGuest.ps1 - put the engine, the strategy and the reference files into the guest.
 #
 # * rabz.exe comes from the host build (target\release) over the shared folder.
 # * Lists, fake blobs and the WinDivert files come from the zapret bundle that is
@@ -8,6 +8,9 @@
 #   so and exits with code 1. The library is taken from the same folder and is
 #   only reported against the plan: bundle versions ship different builds of it
 #   (1.10.4 differs from the hash in the plan).
+# * The strategy of the repo (strategies\*.toml) is copied with its base pointed
+#   to C:\rabz; a second copy additionally switches the autolist on in the
+#   profile "domain" - for the detector check.
 # * TCP timestamps are switched on in the guest: the original's installer does
 #   the same on the host, and fooling by timestamp does not work without them.
 #
@@ -19,8 +22,11 @@ param(
     [string]$VmName = 'WinDivert-Test',
     [string]$EngineExe = '',
     [string]$Bundle = '',
+    [string]$Strategy = '',
     [string]$DriverSha256 = '8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2',
-    [string]$LibrarySha256 = '16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0'
+    [string]$LibrarySha256 = '16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0',
+    # Folder with test datagrams for the guest (made by `cargo run --features testutil --example fixtures -- DIR`).
+    [string]$FixturesDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +39,8 @@ if (-not $EngineExe) {
     $EngineExe = Join-Path $repo 'target\release\rabz.exe'
 }
 if (-not (Test-Path -LiteralPath $EngineExe)) { throw "Engine not found: $EngineExe (run 'cargo build --release')" }
+if (-not $Strategy) { $Strategy = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'strategies\zapret-discord-youtube-1.10.4.toml' }
+if (-not (Test-Path -LiteralPath $Strategy)) { throw "Strategy not found: $Strategy" }
 
 # Where the original is installed: by the running process, or anywhere on E:.
 if (-not $Bundle) {
@@ -45,15 +53,21 @@ if (-not $Bundle -or -not (Test-Path -LiteralPath (Join-Path $Bundle 'bin\WinDiv
 }
 "bundle: $Bundle"
 
-$files = [ordered]@{
-    'WinDivert.dll'                    = 'driver'
-    'WinDivert64.sys'                  = 'driver'
-    'tls_clienthello_www_google_com.bin' = 'blobs'
-    'tls_clienthello_www_sferum_ru.bin'  = 'blobs'
-    'stun2.bin'                        = 'blobs'
-    'quic_initial_www_google_com.bin'  = 'blobs'
-}
-$lists = @('list-general.txt', 'list-general-user.txt', 'list-google.txt', 'ipset-all.txt')
+$blobs = @(
+    'quic_initial_www_google_com.bin', 'tls_clienthello_www_google_com.bin', 'tls_clienthello_www_sferum_ru.bin',
+    'stun2.bin', 'ACTIVE_DISCORD_UDP.bin', 'ACTIVE_GAME_UDP.bin'
+)
+$lists = @(
+    'list-general.txt', 'list-general-user.txt', 'list-google.txt',
+    'list-exclude.txt', 'list-exclude-user.txt', 'ipset-all.txt', 'ipset-exclude.txt', 'ipset-exclude-user.txt'
+)
+$fixtureCount = 0
+
+# The guest copy of the strategy: files are looked up from C:\rabz.
+$strategyText = [IO.File]::ReadAllText($Strategy) -replace '(?m)^base\s*=.*$', "base = 'C:\rabz'"
+$autolistText = $strategyText -replace '(?m)^(name\s*=\s*"domain"\s*)$', "`$1`nautolist = true"
+$autolistText += "`n[detector]`nautolist = `"lists/list-auto.txt`"`n"
+if ($autolistText -notmatch 'autolist = true') { throw 'The strategy has no profile named "domain": the autolist copy is not made' }
 
 # 1. Everything goes through the shared folder.
 $ip = @(Get-VMNetworkAdapter -VMName $VmName).IPAddresses |
@@ -63,39 +77,63 @@ $remote = "\\$ip\Share"
 net use $remote '' /user:Admin | Out-Null
 try {
     $stage = "$remote\rabz"
-    New-Item -ItemType Directory -Force -Path $stage, "$stage\lists" | Out-Null
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($sub in 'lists', 'bin', 'strategies', 'fixtures') { New-Item -ItemType Directory -Force -Path "$stage\$sub" | Out-Null }
     Copy-Item -LiteralPath $EngineExe -Destination "$stage\rabz.exe" -Force
-    foreach ($name in $files.Keys) {
+    foreach ($name in 'WinDivert.dll', 'WinDivert64.sys') {
         Copy-Item -LiteralPath (Join-Path $Bundle "bin\$name") -Destination "$stage\$name" -Force
+    }
+    foreach ($name in $blobs) {
+        Copy-Item -LiteralPath (Join-Path $Bundle "bin\$name") -Destination "$stage\bin\$name" -Force
     }
     foreach ($name in $lists) {
         Copy-Item -LiteralPath (Join-Path $Bundle "lists\$name") -Destination "$stage\lists\$name" -Force
     }
+    [IO.File]::WriteAllText("$stage\strategies\nine.toml", $strategyText, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText("$stage\strategies\autolist.toml", $autolistText, (New-Object Text.UTF8Encoding $false))
+    # The probe sender for Compare-Probes.ps1.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Send-Probe.ps1') -Destination "$stage\send-probe.ps1" -Force
+    $targets = Join-Path $Bundle 'utils\targets.txt'
+    if (Test-Path -LiteralPath $targets) { Copy-Item -LiteralPath $targets -Destination "$stage\targets.txt" -Force }
+    # Test datagrams (QUIC Initial with a ClientHello): every file of the folder.
+    if ($FixturesDir) {
+        $fixtureCount = @(Get-ChildItem -LiteralPath $FixturesDir -File).Count
+        Get-ChildItem -LiteralPath $FixturesDir -File | Copy-Item -Destination "$stage\fixtures\" -Force
+    }
 } finally {
     net use $remote /delete | Out-Null
 }
-"copied: engine $((Get-Item -LiteralPath $EngineExe).Length) bytes, $($files.Count) files and $($lists.Count) lists from the bundle"
+"copied: engine $((Get-Item -LiteralPath $EngineExe).Length) bytes, $($blobs.Count) blobs, $($lists.Count) lists, strategy $(Split-Path -Leaf $Strategy) (+ autolist copy), $fixtureCount fixtures"
 
 # 2. Inside the guest: put the files in place, check the driver, switch on timestamps.
 $place = {
     param($a)
     $ErrorActionPreference = 'Stop'
-    $expectedDriver = $a.driver
-    $expectedLibrary = $a.library
     $dir = 'C:\rabz'
-    New-Item -ItemType Directory -Force -Path "$dir\lists", "$dir\blobs" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$dir\lists", "$dir\bin", "$dir\strategies", "$dir\fixtures" | Out-Null
     $stage = 'C:\Share\rabz'
     Move-Item -LiteralPath "$stage\rabz.exe" -Destination "$dir\rabz.exe" -Force
+    Move-Item -LiteralPath "$stage\send-probe.ps1" -Destination "$dir\send-probe.ps1" -Force
+    # The driver file is locked while the WinDivert driver stays loaded after a run.
+    & sc.exe stop WinDivert | Out-Null
     foreach ($name in 'WinDivert.dll', 'WinDivert64.sys') {
-        Move-Item -LiteralPath "$stage\$name" -Destination "$dir\$name" -Force
+        $same = (Test-Path -LiteralPath "$dir\$name") -and
+            ((Get-FileHash -LiteralPath "$dir\$name").Hash -eq (Get-FileHash -LiteralPath "$stage\$name").Hash)
+        if ($same) {
+            Remove-Item -LiteralPath "$stage\$name" -Force
+        } else {
+            Move-Item -LiteralPath "$stage\$name" -Destination "$dir\$name" -Force
+        }
     }
-    foreach ($name in 'tls_clienthello_www_google_com.bin', 'tls_clienthello_www_sferum_ru.bin', 'stun2.bin', 'quic_initial_www_google_com.bin') {
-        Move-Item -LiteralPath "$stage\$name" -Destination "$dir\blobs\$name" -Force
+    foreach ($sub in 'bin', 'lists', 'strategies', 'fixtures') {
+        Get-ChildItem -LiteralPath "$stage\$sub" -File | ForEach-Object {
+            Move-Item -LiteralPath $_.FullName -Destination "$dir\$sub\$($_.Name)" -Force
+        }
     }
-    Get-ChildItem -LiteralPath "$stage\lists" -File | ForEach-Object {
-        Move-Item -LiteralPath $_.FullName -Destination "$dir\lists\$($_.Name)" -Force
+    if (Test-Path -LiteralPath "$stage\targets.txt") {
+        Move-Item -LiteralPath "$stage\targets.txt" -Destination "$dir\targets.txt" -Force
     }
-    Remove-Item -LiteralPath 'C:\Share\rabz' -Recurse -Force
+    Remove-Item -LiteralPath $stage -Recurse -Force
     # An empty hostlist: nothing matches, every packet is passed through untouched.
     Set-Content -LiteralPath "$dir\lists\empty.txt" -Value '' -Encoding ASCII
 
@@ -107,13 +145,14 @@ $place = {
     [pscustomobject]@{
         Driver       = (Get-FileHash -LiteralPath "$dir\WinDivert64.sys" -Algorithm SHA256).Hash.ToLower()
         Library      = (Get-FileHash -LiteralPath "$dir\WinDivert.dll" -Algorithm SHA256).Hash.ToLower()
-        DriverOk     = ((Get-FileHash -LiteralPath "$dir\WinDivert64.sys" -Algorithm SHA256).Hash.ToLower() -eq $expectedDriver)
-        LibraryOk    = ((Get-FileHash -LiteralPath "$dir\WinDivert.dll" -Algorithm SHA256).Hash.ToLower() -eq $expectedLibrary)
+        DriverOk     = ((Get-FileHash -LiteralPath "$dir\WinDivert64.sys" -Algorithm SHA256).Hash.ToLower() -eq $a.driver)
+        LibraryOk    = ((Get-FileHash -LiteralPath "$dir\WinDivert.dll" -Algorithm SHA256).Hash.ToLower() -eq $a.library)
         Timestamps   = $timestamps
         Defender     = if ($defender) { "enabled=$($defender.RealTimeProtectionEnabled)" } else { 'not available' }
         Detections   = @((Get-MpThreatDetection -ErrorAction SilentlyContinue).Resources | ForEach-Object { $_ }) -join '; '
         Files        = @(Get-ChildItem -LiteralPath $dir -Recurse -File |
             ForEach-Object { "{0}  {1}" -f $_.FullName.Substring($dir.Length + 1), $_.Length }) -join "`n"
+        Autolist     = (Select-String -LiteralPath "$dir\strategies\autolist.toml" -Pattern 'autolist').Line -join ' | '
     }
 }
 $report = Invoke-Command -VMName $VmName -Credential $GuestCredential -ScriptBlock $place `
@@ -123,6 +162,7 @@ $report.Files -split "`n" | ForEach-Object { "  guest file: $_" }
 "driver SHA-256   : $($report.Driver)  match: $($report.DriverOk)"
 "library SHA-256  : $($report.Library)  match: $($report.LibraryOk)"
 "TCP timestamps   : $($report.Timestamps)"
+"autolist copy    : $($report.Autolist)"
 "Defender in guest: $($report.Defender)  detections: [$($report.Detections)]"
 if (-not $report.DriverOk) {
     'STOP: the driver differs from the one recorded in docs/plan.md - nothing is started.'

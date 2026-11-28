@@ -1,0 +1,159 @@
+# Стратегия «zapret-discord-youtube 1.10.4» — девять профилей сборки запрета в
+# том порядке, в каком их запускает служба zapret на машине разработки
+# (снимок командной строки winws.exe от 28.11.2026, ядро zapret v72.9).
+#
+# Файл кладётся рядом с папками сборки `lists\` и `bin\` — или задайте их
+# расположение в секции [files]. Пути ниже считаются от этой папки.
+
+name = "zapret-discord-youtube-1.10.4"
+
+[files]
+base = "."
+
+# 1. QUIC по хостлисту: общие домены и домены пользователя, минус исключения.
+[[profile]]
+name = "quic-hostlist"
+proto = "udp"
+ports = [443]
+hostlist = ["lists/list-general.txt", "lists/list-general-user.txt"]
+hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 11
+fake-quic = ["bin/quic_initial_www_google_com.bin"]
+
+# 2. Голос Discord: обнаружение адреса и STUN на портах голоса.
+[[profile]]
+name = "discord-voice"
+proto = "udp"
+ports = ["19294-19344", "50000-50100"]
+l7 = ["discord", "stun"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 6
+fake-discord = ["bin/ACTIVE_DISCORD_UDP.bin"]
+fake-stun = ["bin/ACTIVE_DISCORD_UDP.bin"]
+
+# 3. Медиа Discord на запасных портах TLS.
+[[profile]]
+name = "discord-media"
+proto = "tcp"
+ports = [2053, 2083, 2087, 2096, 8443]
+hostlist-domains = ["discord.media"]
+
+[profile.desync]
+mode = ["fake", "multisplit"]
+repeats = 8
+fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
+split-pos = [1]
+seqovl = 681
+seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"
+fooling = ["ts"]
+
+# 4. YouTube и сервисы Google: свой хостлист и обнуление ip_id.
+[[profile]]
+name = "youtube"
+proto = "tcp"
+ports = [443]
+hostlist = ["lists/list-google.txt"]
+
+[profile.desync]
+mode = ["fake", "multisplit"]
+repeats = 8
+fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
+split-pos = [1]
+seqovl = 681
+seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"
+fooling = ["ts"]
+ip-id = "zero"
+
+# 5. Остальные домены из общих листов: порты 80 и 443, два фейка, перекрытие 664.
+[[profile]]
+name = "domain"
+proto = "tcp"
+ports = [80, 443]
+hostlist = ["lists/list-general.txt", "lists/list-general-user.txt"]
+hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake", "multisplit"]
+repeats = 8
+fake-tls = ["bin/stun2.bin", "bin/tls_clienthello_www_sferum_ru.bin"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+split-pos = [1]
+seqovl = 664
+seqovl-pattern = "bin/tls_clienthello_www_sferum_ru.bin"
+fooling = ["ts"]
+
+# 6. QUIC по ипсету: всё, что разрешается в адреса из списка.
+[[profile]]
+name = "quic-ipset"
+proto = "udp"
+ports = [443]
+ipset = ["lists/ipset-all.txt"]
+hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 11
+fake-quic = ["bin/quic_initial_www_google_com.bin"]
+
+# 7. TLS и HTTP по ипсету на обычных портах.
+[[profile]]
+name = "web-ipset"
+proto = "tcp"
+ports = [80, 443, 8443]
+ipset = ["lists/ipset-all.txt"]
+hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake", "multisplit"]
+repeats = 8
+fake-tls = ["bin/stun2.bin", "bin/tls_clienthello_www_sferum_ru.bin"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+split-pos = [1]
+seqovl = 664
+seqovl-pattern = "bin/tls_clienthello_www_sferum_ru.bin"
+fooling = ["ts"]
+
+# 8. Любой протокол по ипсету на остальных портах — только первые пакеты потока.
+[[profile]]
+name = "tcp-any"
+proto = "tcp"
+ports = ["1024-65535"]
+ipset = ["lists/ipset-all.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake", "multisplit"]
+repeats = 8
+any-protocol = true
+cutoff = "n4"
+fake-tls = ["bin/stun2.bin", "bin/tls_clienthello_www_sferum_ru.bin"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+fake-unknown = ["bin/stun2.bin", "bin/tls_clienthello_www_sferum_ru.bin"]
+split-pos = [1]
+seqovl = 664
+seqovl-pattern = "bin/tls_clienthello_www_sferum_ru.bin"
+fooling = ["ts"]
+
+# 9. Игровой трафик по ипсету на остальных портах UDP.
+[[profile]]
+name = "udp-any"
+proto = "udp"
+ports = ["1024-65535"]
+ipset = ["lists/ipset-all.txt"]
+ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 10
+any-protocol = true
+cutoff = "n4"
+fake-unknown-udp = ["bin/ACTIVE_GAME_UDP.bin"]

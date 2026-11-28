@@ -33,6 +33,17 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
 
     fn FreeLibrary(module: *mut c_void) -> BOOL;
+
+    fn CreateEventW(attributes: *mut c_void, manual_reset: BOOL, initial: BOOL, name: *const u16) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn GetOverlappedResult(
+        handle: *mut c_void,
+        overlapped: *mut Overlapped,
+        transferred: *mut UINT,
+        wait: BOOL,
+    ) -> BOOL;
+    fn CancelIoEx(handle: *mut c_void, overlapped: *mut Overlapped) -> BOOL;
+    fn CloseHandle(handle: *mut c_void) -> BOOL;
 }
 
 /// `ERROR_INSUFFICIENT_BUFFER`
@@ -43,6 +54,11 @@ pub const ERROR_NO_DATA: u32 = 232;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
 /// `ERROR_HOST_UNREACHABLE`: у пакета-импостора TTL дошёл до нуля.
 pub const ERROR_HOST_UNREACHABLE: u32 = 1232;
+/// `ERROR_IO_PENDING`: асинхронная операция началась и ещё не завершена.
+pub const ERROR_IO_PENDING: u32 = 997;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+const INFINITE: u32 = u32::MAX;
 
 /// Ошибка вызова WinDivert: какая операция и какой код Win32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +73,10 @@ impl Error {
             operation,
             code: GetLastError(),
         }
+    }
+
+    fn with_code(operation: &'static str, code: u32) -> Self {
+        Self { operation, code }
     }
 
     /// Приём закрыт и очередь пуста — воркер заканчивает работу.
@@ -118,6 +138,9 @@ pub struct Address {
 
 const _: () = assert!(size_of::<Address>() == 80);
 
+/// Длина адреса в байтах.
+pub const ADDR_LEN: usize = 80;
+
 const OUTBOUND: u32 = 1 << 17;
 const LOOPBACK: u32 = 1 << 18;
 const IMPOSTOR: u32 = 1 << 19;
@@ -145,6 +168,31 @@ impl Address {
     /// Пакет несёт IPv6 (иначе IPv4).
     pub fn is_ipv6(&self) -> bool {
         self.flags & IPV6 != 0
+    }
+
+    /// Адрес в виде байтов — чтобы хранить его вместе с задержанным пакетом.
+    pub fn as_bytes(&self) -> [u8; ADDR_LEN] {
+        let mut out = [0u8; ADDR_LEN];
+        out[..8].copy_from_slice(&self.timestamp.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.reserved2.to_ne_bytes());
+        for (chunk, word) in out[16..].chunks_exact_mut(8).zip(self.data) {
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        out
+    }
+
+    /// Адрес из байтов, полученных [`Self::as_bytes`].
+    pub fn from_bytes(bytes: [u8; ADDR_LEN]) -> Self {
+        let word = |at: usize| {
+            u64::from_ne_bytes(bytes[at..at + 8].try_into().expect("ровно восемь байт"))
+        };
+        Self {
+            timestamp: i64::from_ne_bytes(bytes[..8].try_into().expect("ровно восемь байт")),
+            flags: u32::from_ne_bytes(bytes[8..12].try_into().expect("ровно четыре байта")),
+            reserved2: u32::from_ne_bytes(bytes[12..16].try_into().expect("ровно четыре байта")),
+            data: [word(16), word(24), word(32), word(40), word(48), word(56), word(64), word(72)],
+        }
     }
 
     /// Отмечает пересчитанные контрольные суммы как верные.
@@ -181,6 +229,71 @@ impl<'a> Received<'a> {
     /// Адреса пакетов; их число — размер пачки.
     pub fn addr(&self) -> &'a [Address] {
         self.addr
+    }
+}
+
+/// Структура `OVERLAPPED` для асинхронного приёма: используется только её событие.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: *mut c_void,
+}
+
+impl Overlapped {
+    fn with_event(event: *mut c_void) -> Self {
+        Self {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event,
+        }
+    }
+}
+
+/// Состояние асинхронного приёма: событие завершения и счётчики результата.
+pub struct RecvOp {
+    overlapped: Overlapped,
+    event: NonNull<c_void>,
+    recv_len: UINT,
+    addr_len: UINT,
+    /// Приём запущен и ещё не завершён.
+    pending: bool,
+}
+
+impl RecvOp {
+    /// Создаёт событие завершения.
+    pub fn new() -> std::io::Result<Self> {
+        // Событие с автосбросом: после пробуждения оно гаснет само.
+        // SAFETY: без атрибутов, без имени.
+        let event = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+        let Some(event) = NonNull::new(event) else {
+            return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
+        };
+        Ok(Self {
+            overlapped: Overlapped::with_event(event.as_ptr()),
+            event,
+            recv_len: 0,
+            addr_len: 0,
+            pending: false,
+        })
+    }
+
+    /// Приём запущен и ещё не завершён.
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
+impl Drop for RecvOp {
+    fn drop(&mut self) {
+        // Незавершённый приём отменяет и дожидается `Handle::recv_cancel`; здесь
+        // остаётся закрыть событие.
+        // SAFETY: событие создано в `new` и закрывается один раз.
+        unsafe { CloseHandle(self.event.as_ptr()) };
     }
 }
 
@@ -454,45 +567,97 @@ impl Handle {
         }
     }
 
-    /// Принимает пачку пакетов одним системным вызовом.
+    /// Запускает асинхронный приём пачки пакетов.
     ///
     /// `buf` принимает байты пакетов, `addr` — их адреса; длина `addr` задаёт
-    /// максимальный размер пачки. Блокируется, пока не появится хотя бы один пакет.
-    /// `buf` должен быть не меньше [`sys::MTU_MAX`], иначе пакет, не влезший
-    /// в буфер, теряется.
-    pub fn recv_ex<'a>(
-        &self,
-        buf: &'a mut [u8],
-        addr: &'a mut [Address],
-    ) -> Result<Received<'a>, Error> {
+    /// максимальный размер пачки. Оба буфера должны оставаться на месте и
+    /// неизменными до [`Self::recv_take`]. Завершение ждут в [`Self::recv_wait`].
+    pub fn recv_start(&self, op: &mut RecvOp, buf: &mut [u8], addr: &mut [Address]) -> Result<(), Error> {
         debug_assert!(!addr.is_empty() && addr.len() <= BATCH_MAX);
         debug_assert!(buf.len() >= sys::MTU_MAX);
-        let mut addr_len = std::mem::size_of_val(addr) as UINT;
-        let mut recv_len: UINT = 0;
-        // SAFETY: буферы живы до возврата из вызова и не пересекаются; `addr_len`
-        // на входе — ёмкость массива адресов в байтах, на выходе — число записанных байт.
+        if op.pending {
+            // Повторный запуск поверх незавершённого запрещён: сначала заберите результат.
+            return Err(Error::with_code("WinDivertRecvEx", ERROR_IO_PENDING));
+        }
+        op.overlapped = Overlapped::with_event(op.event.as_ptr());
+        op.addr_len = std::mem::size_of_val(addr) as UINT;
+        op.recv_len = 0;
+        // SAFETY: буферы живы до `recv_take`; смещения внутри OVERLAPPED не используются
+        // WinDivert; `addr_len` на входе — ёмкость массива адресов в байтах.
         let ok = unsafe {
             (self.lib.fns.recv_ex)(
                 self.raw.as_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len() as UINT,
-                &mut recv_len,
+                &mut op.recv_len,
                 0,
                 addr.as_mut_ptr(),
-                &mut addr_len,
-                ptr::null_mut(),
+                &mut op.addr_len,
+                (&mut op.overlapped as *mut Overlapped).cast(),
             )
         };
+        // ERROR_IO_PENDING — норма: приём идёт, результат придёт позже.
+        op.pending = true;
+        if ok != 0 || GetLastError() == ERROR_IO_PENDING {
+            Ok(())
+        } else {
+            op.pending = false;
+            Err(Error::last("WinDivertRecvEx"))
+        }
+    }
+
+    /// Ждёт завершения приёма: `true` — пачка готова, `false` — истёк `timeout_ms`.
+    ///
+    /// `None` — ждать сколько угодно. Ошибка с признаком [`Error::is_shutdown`]
+    /// означает, что приём закрыт и очередь пуста.
+    pub fn recv_wait(&self, op: &mut RecvOp, timeout_ms: Option<u32>) -> Result<bool, Error> {
+        debug_assert!(op.pending);
+        // SAFETY: событие создано в `RecvOp::new` и живёт вместе с ним.
+        let waited = unsafe { WaitForSingleObject(op.event.as_ptr(), timeout_ms.unwrap_or(INFINITE)) };
+        if waited == WAIT_TIMEOUT {
+            return Ok(false);
+        }
+        if waited != WAIT_OBJECT_0 {
+            return Err(Error::last("WaitForSingleObject"));
+        }
+        op.pending = false;
+        // SAFETY: операция завершена — событие сигнализировано; все указатели живы.
+        let mut transferred: UINT = 0;
+        let ok = unsafe { GetOverlappedResult(self.raw.as_ptr(), &mut op.overlapped, &mut transferred, 1) };
         if ok == 0 {
             return Err(Error::last("WinDivertRecvEx"));
         }
-        let count = (addr_len as usize / size_of::<Address>()).min(addr.len());
-        let received = (recv_len as usize).min(buf.len());
-        debug_assert!(addr_len as usize % size_of::<Address>() == 0);
-        Ok(Received {
+        op.recv_len = transferred;
+        Ok(true)
+    }
+
+    /// Отдаёт принятую пачку после успешного [`Self::recv_wait`].
+    ///
+    /// Буферы — те же, что передавались в [`Self::recv_start`].
+    pub fn recv_take<'a>(&self, op: &RecvOp, buf: &'a [u8], addr: &'a [Address]) -> Received<'a> {
+        debug_assert!(!op.pending);
+        let count = (op.addr_len as usize / size_of::<Address>()).min(addr.len());
+        let received = (op.recv_len as usize).min(buf.len());
+        debug_assert!(op.addr_len as usize % size_of::<Address>() == 0);
+        Received {
             buf: &buf[..received],
             addr: &addr[..count],
-        })
+        }
+    }
+
+    /// Отменяет незавершённый приём и дожидается его завершения: после возврата
+    /// драйвер больше не пишет в буферы.
+    pub fn recv_cancel(&self, op: &mut RecvOp) {
+        if !op.pending {
+            return;
+        }
+        // SAFETY: отмена допустима из любого потока; после неё операция завершается
+        // с ошибкой, и буферы можно освобождать.
+        unsafe {
+            CancelIoEx(self.raw.as_ptr(), &mut op.overlapped);
+            WaitForSingleObject(op.event.as_ptr(), INFINITE);
+        }
+        op.pending = false;
     }
 
     /// Отправляет пачку пакетов одним системным вызовом, сохраняя их порядок.
@@ -600,24 +765,19 @@ mod tests {
 
     #[test]
     fn shutdown_is_recognised_by_code() {
-        assert!(Error::last_for_test(ERROR_NO_DATA).is_shutdown());
-        assert!(Error::last_for_test(ERROR_OPERATION_ABORTED).is_shutdown());
-        assert!(!Error::last_for_test(87).is_shutdown());
+        assert!(error_with_code(ERROR_NO_DATA).is_shutdown());
+        assert!(error_with_code(ERROR_OPERATION_ABORTED).is_shutdown());
+        assert!(!error_with_code(87).is_shutdown());
     }
 
     #[test]
     fn known_codes_have_explanation() {
-        assert!(Error::last_for_test(1275).description().is_some());
-        assert!(Error::last_for_test(5).description().is_some());
-        assert!(Error::last_for_test(0x7FFF_FFFF).description().is_none());
+        assert!(error_with_code(1275).description().is_some());
+        assert!(error_with_code(5).description().is_some());
+        assert!(error_with_code(0x7FFF_FFFF).description().is_none());
     }
 
-    impl Error {
-        fn last_for_test(code: u32) -> Self {
-            Self {
-                operation: "тест",
-                code,
-            }
-        }
+    fn error_with_code(code: u32) -> Error {
+        Error::with_code("тест", code)
     }
 }

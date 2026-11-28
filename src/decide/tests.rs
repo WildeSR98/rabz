@@ -1,0 +1,520 @@
+use super::*;
+use crate::config::{Cutoff, CutoffKind, DesyncConfig, PortRange};
+use crate::lists::{AutoList, HostList, IpSet};
+use crate::strategy::{L7Filter, Profile, Proto, Strategy};
+use crate::testutil;
+use std::sync::Arc;
+
+const CLIENT: [u8; 4] = [10, 0, 0, 2];
+const GOOGLE: [u8; 4] = [142, 251, 1, 1];
+const ELSEWHERE: [u8; 4] = [5, 6, 7, 8];
+const ADDR: [u8; ADDR_LEN] = [0; ADDR_LEN];
+
+fn profile(
+    name: &str,
+    proto: Proto,
+    ports: &[u16],
+    hostlist: Option<&str>,
+    ipset: Option<&str>,
+    desync: DesyncConfig,
+) -> Profile {
+    Profile {
+        name: name.to_owned(),
+        proto,
+        ports: ports.iter().map(|port| PortRange::single(*port)).collect(),
+        l7: Vec::new(),
+        hostlist: hostlist.map(|text| Arc::new(HostList::from_text(text))),
+        hostlist_exclude: None,
+        ipset: ipset.map(|text| Arc::new(IpSet::from_text(text))),
+        ipset_exclude: None,
+        desync,
+    }
+}
+
+fn strategy(profiles: Vec<Profile>) -> Strategy {
+    Strategy {
+        name: "тест".to_owned(),
+        profiles,
+        autolist_file: None,
+        detector: crate::strategy::DetectorConfig::default(),
+    }
+}
+
+fn harness<'a>(strategy: &'a Strategy, autolist: Option<&'a AutoList>) -> (Decider<'a>, FlowTable) {
+    (Decider::new(strategy, autolist), FlowTable::new(8))
+}
+
+fn send(decider: &mut Decider<'_>, flows: &mut FlowTable, bytes: &[u8], outbound: bool, now: u64) -> Step {
+    let pkt = Packet::parse(bytes).expect("корректный пакет");
+    decider.handle(flows, &pkt, ADDR, outbound, false, now)
+}
+
+fn hit(step: &Step) -> Option<(usize, L7)> {
+    match step.action {
+        Action::Desync { profile, kind, .. } => Some((profile, kind)),
+        _ => None,
+    }
+}
+
+fn tcp(sport: u16, dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    testutil::tcp_ipv4(CLIENT, GOOGLE, sport, dport, seq, true, payload)
+}
+
+fn tcp_to(server: [u8; 4], sport: u16, dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    testutil::tcp_ipv4(CLIENT, server, sport, dport, seq, true, payload)
+}
+
+fn client_hello(sni: &str) -> Vec<u8> {
+    testutil::client_hello(sni, 0)
+}
+
+#[test]
+fn first_matching_profile_in_order_wins() {
+    let strategy = strategy(vec![
+        profile("quic", Proto::Udp, &[443], Some("youtube.com\n"), None, DesyncConfig::default()),
+        profile("youtube", Proto::Tcp, &[443], Some("youtube.com\n"), None, DesyncConfig::default()),
+        profile("other", Proto::Tcp, &[443], Some("other.com\n"), None, DesyncConfig::default()),
+        profile("by address", Proto::Tcp, &[443], None, Some("142.250.0.0/15\n"), DesyncConfig::default()),
+    ]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1, &client_hello("www.youtube.com")), true, 0);
+    assert_eq!(hit(&step), Some((1, L7::Tls)));
+    let step = send(&mut decider, &mut flows, &tcp(1001, 443, 1, &client_hello("other.com")), true, 0);
+    assert_eq!(hit(&step), Some((2, L7::Tls)));
+    // Имени нет ни в одном хостлисте — работает профиль по адресу.
+    let step = send(&mut decider, &mut flows, &tcp(1002, 443, 1, &client_hello("unknown.net")), true, 0);
+    assert_eq!(hit(&step), Some((3, L7::Tls)));
+    // Адрес вне ипсета и имя вне хостлистов — профиля нет.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp_to(ELSEWHERE, 1003, 443, 1, &client_hello("unknown.net")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), None);
+    // Другой порт: TCP-профили на 443 не подходят.
+    let step = send(&mut decider, &mut flows, &tcp(1004, 8443, 1, &client_hello("www.youtube.com")), true, 0);
+    assert_eq!(hit(&step), None);
+
+    // QUIC на 443 — UDP-профиль.
+    let datagram = quic_datagram(&client_hello("www.youtube.com")[5..], 0, 1200);
+    let step = send(&mut decider, &mut flows, &datagram, true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Quic)));
+}
+
+fn quic_datagram(handshake: &[u8], pn: u64, pad_to: usize) -> Vec<u8> {
+    let frames = testutil::crypto_frame(0, handshake);
+    testutil::udp_ipv4(CLIENT, GOOGLE, 5000, 443, &testutil::quic_initial(1, &[0x11; 8], pn, &frames, pad_to))
+}
+
+#[test]
+fn exclusion_lists_win_over_inclusion() {
+    let mut p = profile("tls", Proto::Tcp, &[443], Some("example.com\n"), None, DesyncConfig::default());
+    p.hostlist_exclude = Some(Arc::new(HostList::from_text("bad.example.com\n")));
+    p.ipset_exclude = Some(Arc::new(IpSet::from_text("1.2.3.0/24\n")));
+    let strategy = strategy(vec![p]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1, &client_hello("www.example.com")), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+    // Хост в исключениях.
+    let step = send(&mut decider, &mut flows, &tcp(1001, 443, 1, &client_hello("bad.example.com")), true, 0);
+    assert_eq!(hit(&step), None);
+    // Адрес в исключениях — даже с подходящим хостом.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp_to([1, 2, 3, 4], 1002, 443, 1, &client_hello("www.example.com")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn requests_without_a_host_are_never_touched() {
+    let desync = DesyncConfig {
+        any_protocol: true,
+        ..DesyncConfig::default()
+    };
+    let strategy = strategy(vec![profile("ports", Proto::Tcp, &[80, 443], None, None, desync)]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+
+    // HTTP без заголовка Host.
+    let step = send(&mut decider, &mut flows, &tcp(1000, 80, 1, b"GET / HTTP/1.1\r\nX: y\r\n\r\n"), true, 0);
+    assert_eq!(hit(&step), None);
+    // TLS без SNI.
+    let mut hello = client_hello("x");
+    // Расширение server_name с именем «x»: тип 0, длина 6, список из 4 байт с одним именем.
+    let extension = [0x00, 0x00, 0x00, 0x06, 0x00, 0x04, 0x00, 0x00, 0x01, b'x'];
+    let at = hello.windows(extension.len()).position(|part| part == extension).expect("extension");
+    hello[at] = 0x12;
+    hello[at + 1] = 0x34;
+    assert_eq!(tls::client_hello_sni(&hello), None);
+    let step = send(&mut decider, &mut flows, &tcp(1001, 443, 1, &hello), true, 0);
+    assert_eq!(hit(&step), None, "ClientHello без SNI не трогается даже с любым протоколом");
+    // Нераспознанный трафик — только из-за «любого протокола».
+    let step = send(&mut decider, &mut flows, &tcp(1002, 443, 1, &[0x55; 40]), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Unknown)));
+    // Обычный запрос — с воздействием.
+    let step = send(&mut decider, &mut flows, &tcp(1003, 80, 1, &testutil::http_request("example.com")), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Http)));
+    let step = send(&mut decider, &mut flows, &tcp(1004, 443, 1, &client_hello("www.example.com")), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+}
+
+#[test]
+fn unknown_traffic_needs_any_protocol() {
+    let strategy = strategy(vec![profile("ports", Proto::Tcp, &[443], None, None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1, &[0x55; 40]), true, 0);
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn l7_filter_selects_discord_and_stun_datagrams() {
+    let mut p = profile("voice", Proto::Udp, &[], None, None, DesyncConfig::default());
+    p.ports = vec![PortRange { first: 50000, last: 50100 }];
+    p.l7 = vec![L7Filter::Discord, L7Filter::Stun];
+    let strategy = strategy(vec![p]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let discord = testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 50001, &testutil::discord_address_request());
+    let step = send(&mut decider, &mut flows, &discord, true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Discord)));
+    let stun = testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 50002, &testutil::stun_request());
+    let step = send(&mut decider, &mut flows, &stun, true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Stun)));
+    // Голосовой трафик без опознанного протокола и QUIC под фильтр не подходят.
+    let voice = testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 50003, &[0x80, 0x78, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let step = send(&mut decider, &mut flows, &voice, true, 0);
+    assert_eq!(hit(&step), None);
+    // QUIC Initial под фильтр «discord, stun» не подходит.
+    let hello = client_hello("www.youtube.com");
+    let frames = testutil::crypto_frame(0, &hello[5..]);
+    let payload = testutil::quic_initial(1, &[0x11; 8], 0, &frames, 1200);
+    let quic = testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 50004, &payload);
+    let step = send(&mut decider, &mut flows, &quic, true, 0);
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn wireguard_and_dht_are_untouched_even_with_any_protocol() {
+    let desync = DesyncConfig {
+        any_protocol: true,
+        ..DesyncConfig::default()
+    };
+    let strategy = strategy(vec![profile("udp", Proto::Udp, &[], None, None, desync)]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let mut wireguard = vec![0u8; 148];
+    wireguard[0] = 1;
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 51820, &wireguard),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), None);
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &testutil::udp_ipv4(CLIENT, ELSEWHERE, 40000, 6881, b"d1xxxxxe"),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn cutoff_stops_the_effect_after_the_limit() {
+    // SYN считается первым пакетом — как в zapret с перехватом SYN.
+    for (cutoff, expected) in [
+        (Cutoff { kind: CutoffKind::Packets, value: 3 }, vec![true, false]),
+        (Cutoff { kind: CutoffKind::Data, value: 2 }, vec![true, false]),
+        (Cutoff { kind: CutoffKind::Sequence, value: 1 }, vec![false, false]),
+    ] {
+        let desync = DesyncConfig {
+            any_protocol: true,
+            cutoff: Some(cutoff),
+            ..DesyncConfig::default()
+        };
+        let strategy = strategy(vec![profile("ports", Proto::Tcp, &[443], None, None, desync)]);
+        let (mut decider, mut flows) = harness(&strategy, None);
+        let syn = testutil::tcp_ipv4_flags(CLIENT, GOOGLE, 1000, 443, 100, 0, TCP_SYN, &[]);
+        assert_eq!(send(&mut decider, &mut flows, &syn, true, 0).action, Action::Pass);
+        for (index, &wanted) in expected.iter().enumerate() {
+            let step = send(&mut decider, &mut flows, &tcp(1000, 443, 101 + index as u32 * 10, &[0x55; 40]), true, 0);
+            assert_eq!(hit(&step).is_some(), wanted, "{cutoff:?}, пакет {}", index + 1);
+        }
+    }
+}
+
+#[test]
+fn later_segments_of_a_flow_pass_untouched() {
+    let tls_strategy = strategy(vec![profile("tls", Proto::Tcp, &[443], Some("youtube.com\n"), None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&tls_strategy, None);
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1, &client_hello("www.youtube.com")), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+    // Зашифрованные данные приложения — не запрос, проходят как есть.
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 462, &[0x17, 0x03, 0x03, 0x00, 0x10, 0xAA, 0xBB]), true, 1);
+    assert_eq!(hit(&step), None);
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 480, &[0x17, 0x03, 0x03, 0x00, 0x10, 0xAA]), true, 2);
+    assert_eq!(hit(&step), None);
+
+    // В HTTP каждый запрос — начало запроса.
+    let mut p = profile("http", Proto::Tcp, &[80], Some("example.com\n"), None, DesyncConfig::default());
+    p.name = "http".to_owned();
+    let strategy = strategy(vec![p]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let request = testutil::http_request("example.com");
+    let step = send(&mut decider, &mut flows, &tcp(2000, 80, 1, &request), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Http)));
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(2000, 80, 1 + request.len() as u32, &request),
+        true,
+        1,
+    );
+    assert_eq!(hit(&step), Some((0, L7::Http)));
+}
+
+#[test]
+fn large_clienthello_is_assembled_from_two_segments() {
+    let strategy = strategy(vec![profile("youtube", Proto::Tcp, &[443], Some("youtube.com\n"), None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let hello = testutil::client_hello_sni_last("www.youtube.com", 1800);
+    assert_eq!(tls::client_hello_sni(&hello[..1200]), None, "в первом сегменте имени ещё нет");
+
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 100, &hello[..1200]), true, 0);
+    assert_eq!(step.action, Action::Hold);
+    assert!(step.release.is_empty());
+    assert_eq!(decider.holds(), 1);
+
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1300, &hello[1200..]), true, 1);
+    assert_eq!(step.action, Action::Hold, "текущий пакет ушёл в составе серии");
+    assert_eq!(step.release.len(), 2);
+    assert_eq!(step.release[0].1, Action::Desync { profile: 0, kind: L7::Tls, udp: false });
+    assert_eq!(step.release[0].0.bytes, tcp(1000, 443, 100, &hello[..1200]));
+    assert_eq!(step.release[1].1, Action::Pass);
+    assert_eq!(step.release[1].0.bytes, tcp(1000, 443, 1300, &hello[1200..]));
+    assert_eq!(decider.holds(), 0);
+    assert!(decider.expire(&mut flows, 10_000).is_empty());
+    // Дальнейшие данные потока не трогаются.
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1900, &[0x17, 0x03, 0x03, 0x00, 0x01, 0xAA]), true, 2);
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn delayed_parts_are_released_when_the_rest_does_not_come() {
+    let strategy = strategy(vec![profile("youtube", Proto::Tcp, &[443], Some("youtube.com\n"), None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let hello = testutil::client_hello_sni_last("www.youtube.com", 1800);
+    send(&mut decider, &mut flows, &tcp(1000, 443, 100, &hello[..1200]), true, 0);
+    assert!(decider.expire(&mut flows, HOLD_MS - 1).is_empty());
+    let expired = decider.expire(&mut flows, HOLD_MS);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].0.bytes, tcp(1000, 443, 100, &hello[..1200]));
+    assert_eq!(expired[0].1, Action::Pass);
+    assert_eq!(decider.holds(), 0);
+    // Опоздавший хвост уже ничего не соберёт: поток не трогается.
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1300, &hello[1200..]), true, HOLD_MS + 1);
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn unexpected_segment_releases_the_delayed_one() {
+    let strategy = strategy(vec![profile("youtube", Proto::Tcp, &[443], Some("youtube.com\n"), None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let hello = testutil::client_hello_sni_last("www.youtube.com", 1800);
+    send(&mut decider, &mut flows, &tcp(1000, 443, 100, &hello[..1200]), true, 0);
+    // Повтор первого сегмента вместо продолжения.
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 100, &hello[..1200]), true, 1);
+    assert_eq!(step.action, Action::Pass);
+    assert_eq!(step.release.len(), 1);
+    assert_eq!(step.release[0].1, Action::Pass);
+    assert_eq!(decider.holds(), 0);
+}
+
+#[test]
+fn quic_clienthello_across_two_packets_is_assembled() {
+    let strategy = strategy(vec![profile("quic", Proto::Udp, &[443], Some("youtube.com\n"), None, DesyncConfig::default())]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let hello = testutil::client_hello_sni_last("www.youtube.com", 1800);
+    let handshake = &hello[5..];
+    let first = testutil::crypto_frame(0, &handshake[..1000]);
+    let second = testutil::crypto_frame(1000, &handshake[1000..]);
+    let packet = |frames: &[u8], pn: u64, port: u16| {
+        testutil::udp_ipv4(CLIENT, GOOGLE, port, 443, &testutil::quic_initial(1, &[0x11; 8], pn, frames, 1200))
+    };
+
+    let step = send(&mut decider, &mut flows, &packet(&first, 0, 5000), true, 0);
+    assert_eq!(step.action, Action::Hold);
+    let step = send(&mut decider, &mut flows, &packet(&second, 1, 5000), true, 1);
+    assert_eq!(step.release.len(), 2);
+    assert_eq!(step.release[0].1, Action::Desync { profile: 0, kind: L7::Quic, udp: true });
+    assert_eq!(step.release[1].1, Action::Pass);
+    assert_eq!(decider.holds(), 0);
+
+    // Целиком в одном пакете — без задержки.
+    let small = client_hello("www.youtube.com");
+    let whole = testutil::crypto_frame(0, &small[5..]);
+    let step = send(&mut decider, &mut flows, &packet(&whole, 0, 5001), true, 2);
+    assert_eq!(hit(&step), Some((0, L7::Quic)));
+
+    // Initial без ClientHello (не читается) проходит мимо хостлиста.
+    let garbage = testutil::crypto_frame(0, &[0x02, 0, 0, 3, 1, 2, 3]);
+    let step = send(&mut decider, &mut flows, &packet(&garbage, 0, 5002), true, 3);
+    assert_eq!(hit(&step), None);
+}
+
+#[test]
+fn autolist_profile_passes_unlisted_hosts_until_they_fail_three_times() {
+    let mut p = profile("trap", Proto::Tcp, &[443], Some("listed.com\n"), None, DesyncConfig::default());
+    p.desync.autolist = true;
+    let strategy = strategy(vec![p]);
+    let autolist = AutoList::empty();
+    let (mut decider, mut flows) = harness(&strategy, Some(&autolist));
+
+    let step = send(&mut decider, &mut flows, &tcp(1000, 443, 1, &client_hello("www.listed.com")), true, 0);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+    // Хоста нет в листе: проходит, но поток под наблюдением.
+    let step = send(&mut decider, &mut flows, &tcp(1001, 443, 1, &client_hello("new.example")), true, 0);
+    assert_eq!(hit(&step), None);
+    assert!(flows.get(&FlowKey::new(&Packet::parse(&tcp(1001, 443, 1, &[])).unwrap(), true)).unwrap().watch);
+    assert!(!flows.get(&FlowKey::new(&Packet::parse(&tcp(1000, 443, 1, &[])).unwrap(), true)).unwrap().watch);
+
+    // Две неудачи — рано.
+    send(&mut decider, &mut flows, &tcp(1002, 443, 1, &client_hello("new.example")), true, 1000);
+    for (port, now) in [(1001u16, 0u64), (1002, 1000)] {
+        let rst = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 443, port, 1, 1, TCP_RST, &[]);
+        let step = send(&mut decider, &mut flows, &rst, false, now);
+        assert!(step.event.is_none());
+    }
+    assert!(!autolist.contains(b"new.example"));
+    // Третья — хост в автолисте.
+    let rst = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 443, 1003, 1, 1, TCP_RST, &[]);
+    // Порт 1003 ещё не видел запроса: сначала он должен его отправить.
+    send(&mut decider, &mut flows, &tcp(1003, 443, 1, &client_hello("new.example")), true, 2000);
+    let step = send(&mut decider, &mut flows, &rst, false, 2000);
+    assert_eq!(step.event, Some(Event::AutolistAdded("new.example".to_owned())));
+    assert!(autolist.contains(b"new.example"));
+    // Следующее соединение уже с воздействием.
+    let step = send(&mut decider, &mut flows, &tcp(1004, 443, 1, &client_hello("new.example")), true, 3000);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+}
+
+#[test]
+fn success_or_a_long_pause_resets_the_failure_series() {
+    let mut p = profile("trap", Proto::Tcp, &[443], None, None, DesyncConfig::default());
+    p.desync.autolist = true;
+    let strategy = strategy(vec![p]);
+    let autolist = AutoList::empty();
+    let (mut decider, mut flows) = harness(&strategy, Some(&autolist));
+    let mut port = 1000u16;
+    let mut now = 0u64;
+
+    // Неудача, успех, затем две неудачи — серии из трёх нет.
+    /// Неудачный поток: запрос и RST в ответ.
+    fn fail(
+        decider: &mut Decider<'_>,
+        flows: &mut FlowTable,
+        host: &str,
+        port: &mut u16,
+        now: &mut u64,
+    ) -> Step {
+        *port += 1;
+        *now += 1000;
+        send(decider, flows, &tcp(*port, 443, 1, &client_hello(host)), true, *now);
+        let rst = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 443, *port, 1, 1, TCP_RST, &[]);
+        send(decider, flows, &rst, false, *now)
+    }    let first = fail(&mut decider, &mut flows, "c.example", &mut port, &mut now);
+    assert!(first.event.is_none());
+    // Успех: клиент шлёт данные за пределами первого запроса.
+    port += 1;
+    now += 1000;
+    send(&mut decider, &mut flows, &tcp(port, 443, 1, &client_hello("c.example")), true, now);
+    send(
+        &mut decider,
+        &mut flows,
+        &tcp(port, 443, 600, &[0x17, 0x03, 0x03, 0x00, 0x01, 0xAA]),
+        true,
+        now,
+    );
+    let second = fail(&mut decider, &mut flows, "c.example", &mut port, &mut now);
+    assert!(second.event.is_none(), "после успеха серия началась заново");
+    let third = fail(&mut decider, &mut flows, "c.example", &mut port, &mut now);
+    assert!(third.event.is_none());
+    let fourth = fail(&mut decider, &mut flows, "c.example", &mut port, &mut now);
+    assert_eq!(fourth.event, Some(Event::AutolistAdded("c.example".to_owned())));
+    // Пауза дольше окна тоже сбрасывает серию.
+    port += 1;
+    now += 70_000;
+    send(&mut decider, &mut flows, &tcp(port, 443, 1, &client_hello("d.example")), true, now);
+    let rst = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 443, port, 1, 1, TCP_RST, &[]);
+    let step = send(&mut decider, &mut flows, &rst, false, now);
+    assert!(step.event.is_none());
+    port += 1;
+    now += 1000;
+    send(&mut decider, &mut flows, &tcp(port, 443, 1, &client_hello("d.example")), true, now);
+    let rst = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 443, port, 1, 1, TCP_RST, &[]);
+    let step = send(&mut decider, &mut flows, &rst, false, now);
+    assert!(step.event.is_none());
+}
+
+#[test]
+fn retransmissions_redirects_and_silent_udp_count_as_failures() {
+    let mut p = profile("trap", Proto::Tcp, &[80, 443], None, None, DesyncConfig::default());
+    p.desync.autolist = true;
+    let mut q = profile("trap udp", Proto::Udp, &[443], None, None, DesyncConfig::default());
+    q.desync.autolist = true;
+    let strategy = strategy(vec![p, q]);
+    let autolist = AutoList::empty();
+    let (mut decider, mut flows) = harness(&strategy, Some(&autolist));
+    let verdict = |flows: &FlowTable, bytes: &[u8]| {
+        flows
+            .get(&FlowKey::new(&Packet::parse(bytes).unwrap(), true))
+            .map(|flow| flow.verdict)
+    };
+
+    // Три повтора запроса — неудача; четвёртый счётчика не удваивает.
+    for _ in 0..4 {
+        send(&mut decider, &mut flows, &tcp(2000, 443, 1, &client_hello("x.example")), true, 0);
+    }
+    assert_eq!(verdict(&flows, &tcp(2000, 443, 1, &[])), Some(Verdict::Failed));
+    // Ответ HTTP с редиректом на чужой домен.
+    let request = testutil::http_request("y.example");
+    send(&mut decider, &mut flows, &tcp(2001, 80, 1, &request), true, 0);
+    assert_eq!(verdict(&flows, &tcp(2001, 80, 1, &[])), Some(Verdict::Open));
+    let reply = b"HTTP/1.1 302 Found\r\nLocation: http://warning.example.net/\r\n\r\n";
+    let reply = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 80, 2001, 1, 1 + request.len() as u32, TCP_ACK, reply);
+    send(&mut decider, &mut flows, &reply, false, 5);
+    assert_eq!(verdict(&flows, &tcp(2001, 80, 1, &[])), Some(Verdict::Failed));
+    // Редирект на свой домен — не неудача.
+    let request = testutil::http_request("z.example");
+    send(&mut decider, &mut flows, &tcp(2002, 80, 1, &request), true, 0);
+    let reply = b"HTTP/1.1 302 Found\r\nLocation: https://www.z.example/login\r\n\r\n";
+    let reply = testutil::tcp_ipv4_flags(GOOGLE, CLIENT, 80, 2002, 1, 1 + request.len() as u32, TCP_ACK, reply);
+    send(&mut decider, &mut flows, &reply, false, 5);
+    assert_eq!(verdict(&flows, &tcp(2002, 80, 1, &[])), Some(Verdict::Open));
+
+    // UDP: три Initial без ответа — неудача; другой пакет — успех.
+    let handshake = &client_hello("q.example")[5..];
+    let frames = testutil::crypto_frame(0, handshake);
+    for pn in 0..4u64 {
+        let datagram = testutil::udp_ipv4(CLIENT, GOOGLE, 6000, 443, &testutil::quic_initial(1, &[0x11; 8], pn, &frames, 1200));
+        send(&mut decider, &mut flows, &datagram, true, 0);
+    }
+    assert_eq!(verdict(&flows, &testutil::udp_ipv4(CLIENT, GOOGLE, 6000, 443, &[])), Some(Verdict::Failed));
+    let other = testutil::udp_ipv4(CLIENT, GOOGLE, 6001, 443, &[0x40, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let first = testutil::udp_ipv4(CLIENT, GOOGLE, 6001, 443, &testutil::quic_initial(1, &[0x11; 8], 0, &frames, 1200));
+    send(&mut decider, &mut flows, &first, true, 0);
+    send(&mut decider, &mut flows, &other, true, 1);
+    assert_eq!(verdict(&flows, &testutil::udp_ipv4(CLIENT, GOOGLE, 6001, 443, &[])), Some(Verdict::Success));
+}
+
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_ACK: u8 = 0x10;

@@ -16,8 +16,8 @@ param(
     [string]$VmName = 'WinDivert-Test',
     [string[]]$Listed = @('https://www.youtube.com', 'https://discord.com'),
     [string[]]$Settings = @(
-        '--hostlist C:\rabz\lists\list-google.txt --fake C:\rabz\blobs\tls_clienthello_www_google_com.bin --repeats 8 --fake-ttl 0 --fooling ts --split-pos 1 --seqovl 681 --seqovl-pattern C:\rabz\blobs\tls_clienthello_www_google_com.bin --ip-id zero',
-        '--hostlist C:\rabz\lists\list-general.txt --hostlist C:\rabz\lists\list-general-user.txt --fake C:\rabz\blobs\stun2.bin --fake C:\rabz\blobs\tls_clienthello_www_sferum_ru.bin --repeats 8 --fake-ttl 0 --fooling ts --split-pos 1 --seqovl 664 --seqovl-pattern C:\rabz\blobs\tls_clienthello_www_sferum_ru.bin'
+        '--hostlist C:\rabz\lists\list-google.txt --fake C:\rabz\bin\tls_clienthello_www_google_com.bin --repeats 8 --fake-ttl 0 --fooling ts --split-pos 1 --seqovl 681 --seqovl-pattern C:\rabz\bin\tls_clienthello_www_google_com.bin --ip-id zero',
+        '--hostlist C:\rabz\lists\list-general.txt --hostlist C:\rabz\lists\list-general-user.txt --fake C:\rabz\bin\stun2.bin --fake C:\rabz\bin\tls_clienthello_www_sferum_ru.bin --repeats 8 --fake-ttl 0 --fooling ts --split-pos 1 --seqovl 664 --seqovl-pattern C:\rabz\bin\tls_clienthello_www_sferum_ru.bin'
     ),
     [int]$Rounds = 3,
     [string]$Out = 'E:\VMs\wire'

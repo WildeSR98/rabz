@@ -1,5 +1,5 @@
 //! Бенчмарки горячего пути: разбор пакета, извлечение SNI, поиск по листам и
-//! решение по пакету — с кэшем вердиктов и без.
+//! решение по пакету — первым пакетом потока.
 //!
 //! Запуск: `cargo bench --bench lookup`.
 
@@ -8,9 +8,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use rabz::config::{DesyncConfig, PortRange};
 use rabz::decide::{Action, Decider};
-use rabz::lists::{HostList, IpSet, Lists};
+use rabz::flow::{ADDR_LEN, FlowTable, L7};
+use rabz::lists::{HostList, IpSet};
 use rabz::packet::{Packet, tls};
+use rabz::strategy::Strategy;
 use rabz::testutil;
 
 /// Размер хостлиста из технического задания.
@@ -101,72 +104,77 @@ fn bench(c: &mut Criterion) {
     group.finish();
 
     // --- Решение по пакету целиком ---
-    let lists = Lists::new(
-        HostList::from_text(&listed.join("\n")),
-        IpSet::from_text(&text),
-    );
+    let hostlist = HostList::from_text(&listed.join("\n"));
     let hellos: Vec<Vec<u8>> = exact
         .iter()
         .take(500)
         .map(|name| testutil::client_hello(name, 512))
         .collect();
+    // У каждого пакета свой порт источника: так каждое решение — первое для потока.
     let packets: Vec<Vec<u8>> = hellos
         .iter()
-        .map(|hello| testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, hello))
+        .enumerate()
+        .map(|(i, hello)| {
+            testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000 + i as u16, 443, 7, true, hello)
+        })
         .collect();
     assert!(packets.iter().all(|pkt| testutil::checksums_valid(pkt)));
+    let strategy = Strategy::from_options(
+        "bench",
+        Some(HostList::from_text(&listed.join("\n"))),
+        Some(IpSet::from_text(&text)),
+        vec![PortRange::single(443)],
+        false,
+        vec![PortRange::single(443)],
+        DesyncConfig::default(),
+    );
 
     let mut group = c.benchmark_group("decide");
-    // Без кэша: разбор + SNI + поиск по листу — то, что платит первый пакет имени.
-    group.bench_function("clienthello_uncached", |b| {
+    // Только поиск: разбор + SNI + хостлист.
+    group.bench_function("clienthello_lookup", |b| {
         let mut k = 0;
         b.iter(|| {
             let pkt = Packet::parse(black_box(&packets[k])).expect("корректный пакет");
             let sni = tls::client_hello_sni(pkt.payload()).expect("есть SNI");
-            let hit = lists.hostlist.contains_ignore_ascii_case(sni);
+            let hit = hostlist.contains_ignore_ascii_case(sni);
             k = (k + 1) % packets.len();
             hit
         })
     });
-    // С прогретым локальным кэшем: повторные соединения к тому же имени.
-    group.bench_function("clienthello_cache_hit", |b| {
-        let mut decider = Decider::new(&lists, false, false, 12);
-        for pkt in &packets {
-            decider.decide(&Packet::parse(pkt).unwrap(), false);
-        }
-        assert_eq!(decider.cache.hits_misses().1, packets.len() as u64);
+    // Полное решение: разбор, поток, SNI, отбор профиля — цена первого пакета соединения.
+    group.bench_function("clienthello_first_packet", |b| {
+        let mut decider = Decider::new(&strategy, None);
+        let mut flows = FlowTable::new(12);
         let mut k = 0;
         b.iter(|| {
             let pkt = Packet::parse(black_box(&packets[k])).expect("корректный пакет");
-            let hit = decider.decide(&pkt, false) == (Action::Desync { quic: false });
+            let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % packets.len();
-            hit
+            step.action == (Action::Desync { profile: 0, kind: L7::Tls, udp: false })
         })
     });
-    // Ипсет через решение: QUIC Initial на адрес из списка, с прогретым кэшем.
-    group.bench_function("quic_initial_ipset_cache_hit", |b| {
-        let mut datagram = vec![0xC0, 0, 0, 0, 1];
-        datagram.extend_from_slice(&[0x11; 40]);
+    // Решение по датаграмме QUIC Initial: расшифровка, сборка кадров, SNI, ипсет.
+    group.bench_function("quic_initial_first_packet", |b| {
+        let dcid = [0x11u8; 8];
+        let hello = testutil::client_hello("www.example.com", 0);
+        let frames = testutil::crypto_frame(0, &hello[5..]);
+        let datagram = testutil::quic_initial(1, &dcid, 0, &frames, 1200);
         let quic: Vec<Vec<u8>> = inside
             .iter()
             .take(500)
             .map(|ip| match ip {
-                IpAddr::V4(a) => {
-                    testutil::udp_ipv4([10, 0, 0, 2], a.octets(), 5000, 443, &datagram)
-                }
+                IpAddr::V4(a) => testutil::udp_ipv4([10, 0, 0, 2], a.octets(), 5000, 443, &datagram),
                 IpAddr::V6(_) => unreachable!(),
             })
             .collect();
-        let mut decider = Decider::new(&lists, false, true, 12);
-        for pkt in &quic {
-            decider.decide(&Packet::parse(pkt).unwrap(), false);
-        }
+        let mut decider = Decider::new(&strategy, None);
+        let mut flows = FlowTable::new(12);
         let mut k = 0;
         b.iter(|| {
-            let pkt = Packet::parse(black_box(&quic[k])).expect("корректный пакет");
-            let hit = decider.decide(&pkt, false) == (Action::Desync { quic: true });
+            let pkt = Packet::parse(black_box(&quic[k])).expect("корректная датаграмма");
+            let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % quic.len();
-            hit
+            step.action == (Action::Desync { profile: 1, kind: L7::Quic, udp: true })
         })
     });
     group.finish();

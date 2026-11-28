@@ -1,25 +1,26 @@
-//! Воркер: поток с собственным хендлом WinDivert и циклом
+//! Воркер: поток с собственным хендлом WinDivert и цикл
 //! «принял пачку — решил — отправил пачку».
 //!
-//! Всё состояние воркера — буферы, кэш вердиктов, счётчики — принадлежит одному
-//! потоку и выделяется один раз до входа в цикл. В цикле нет ни аллокаций, ни
-//! блокировок: пакеты, которые не нужно менять, возвращаются в ядро прямо из
-//! буфера приёма, без копирования.
+//! Всё состояние воркера — буферы, таблица потоков, счётчики — принадлежит
+//! одному потоку и выделяется один раз до входа в цикл. Пачка, где менять ничего
+//! не нужно, возвращается в ядро прямо из буфера приёма, без копирования.
 //!
-//! Запрос из листа превращается в серию пакетов: фейки (каждый — `fake_repeats`
-//! раз), затем части разреза с перекрытием у первой. Так же раскладывает
-//! запрос классический zapret.
+//! Запрос профиля превращается в серию пакетов: фейки (каждый — `fake_repeats`
+//! раз), затем части разреза с перекрытием у первой, либо сам запрос без
+//! изменений. Так же раскладывает запрос классический zapret.
 
-use crate::config::{
-    BATCH_MAX, Config, DesyncConfig, MAX_FAKE_FILES, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP,
-    MAX_SPLIT_POSITIONS,
-};
-use crate::decide::{Action, Decider};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use crate::config::{BATCH_MAX, Config, DesyncConfig, MAX_FAKES, MAX_FAKE_LEN, MAX_OVERLAP};
+use crate::decide::{Action, Decider, Event, Step};
 use crate::desync::{self, MAX_SPLIT_PARTS};
-use crate::lists::Lists;
+use crate::flow::{FlowTable, L7};
+use crate::lists::AutoList;
 use crate::packet::{self, Packet};
 use crate::stats::Stats;
-use crate::windivert::{Address, Error, Handle, MTU_MAX, Received};
+use crate::strategy::Strategy;
+use crate::windivert::{Address, Error, Handle, MTU_MAX, Received, RecvOp};
 
 /// Бюджет на типичный пакет при расчёте размеров буферов; более крупные пакеты
 /// просто отправляются раньше.
@@ -29,36 +30,119 @@ const HEADER_CELL: usize = 60;
 
 /// Столько ошибок приёма подряд считаем неисправимыми.
 const MAX_RECV_ERRORS: u32 = 64;
-/// Столько неудач возврата подряд считаем неисправимыми.
+/// Столько неудач отправки в одной пачке считаем неисправимыми.
 const MAX_SEND_FAILURES: u32 = 8;
 
-/// Сколько пакетов может породить один входящий в худшем случае: фейки,
-/// части разреза и сам пакет.
-fn max_outputs_per_packet(cfg: &Config) -> usize {
-    let d = &cfg.desync;
-    let sources = d.fake_blobs.len().clamp(1, MAX_FAKE_FILES);
-    let fakes = usize::from(d.fake_repeats).clamp(0, MAX_FAKES) * sources;
-    1 + fakes + (d.split_positions.len().min(MAX_SPLIT_POSITIONS) + 1)
+/// Источник фейков для запроса.
+enum Fakes<'a> {
+    /// Файлы из профиля или заданные параметрами командной строки.
+    Files(&'a [Vec<u8>]),
+    /// Умолчание zapret, когда файлы не заданы.
+    Default(&'static [u8]),
+    /// Копия самого запроса — умолчание для TLS и HTTP.
+    Original,
 }
 
-/// Сколько байт займёт вывод одного пакета в худшем случае.
-fn worst_output_bytes(cfg: &Config) -> usize {
-    let d = &cfg.desync;
-    let sources = d.fake_blobs.len().clamp(1, MAX_FAKE_FILES);
-    let fakes = usize::from(d.fake_repeats).clamp(0, MAX_FAKES) * sources;
-    fakes * (HEADER_CELL + MAX_FAKE_LEN)
-        + MAX_SPLIT_PARTS * HEADER_CELL
-        + d.split_overlap.len().min(MAX_OVERLAP)
-        + MTU_MAX
+impl Fakes<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Files(files) => files.len(),
+            Self::Default(_) | Self::Original => 1,
+        }
+    }
+
+    fn blob(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Files(files) => Some(files[index].as_slice()),
+            Self::Default(blob) => Some(blob),
+            Self::Original => None,
+        }
+    }
+}
+
+/// Умолчания zapret для фейков без файла.
+fn default_fake(kind: L7, udp: bool) -> Option<&'static [u8]> {
+    const ZEROS_256: [u8; 256] = [0; 256];
+    const ZEROS_64: [u8; 64] = [0; 64];
+    static QUIC: OnceLock<Vec<u8>> = OnceLock::new();
+    match (kind, udp) {
+        (L7::Quic, _) => Some(QUIC.get_or_init(|| {
+            let mut blob = vec![0u8; 620];
+            blob[0] = 0x40;
+            blob
+        })),
+        (L7::Unknown, false) => Some(&ZEROS_256),
+        (L7::Unknown, true) | (L7::Discord, _) | (L7::Stun, _) => Some(&ZEROS_64),
+        // Для TLS, HTTP и известных нетронутых протоколов умолчания нет.
+        _ => None,
+    }
+}
+
+/// Откуда брать фейки для запроса этого вида.
+fn fakes_for<'a>(desync: &'a DesyncConfig, kind: L7, udp: bool) -> Fakes<'a> {
+    let files = match (kind, udp) {
+        (L7::Tls, _) => &desync.fake_tls,
+        (L7::Http, _) => &desync.fake_http,
+        (L7::Quic, _) => &desync.fake_quic,
+        (L7::Discord, _) => &desync.fake_discord,
+        (L7::Stun, _) => &desync.fake_stun,
+        (L7::Unknown, true) => &desync.fake_unknown_udp,
+        (L7::Unknown, false) => &desync.fake_unknown,
+        _ => &desync.fake_unknown_udp,
+    };
+    if !files.is_empty() {
+        return Fakes::Files(files);
+    }
+    if !desync.fake_blobs.is_empty() {
+        return Fakes::Files(&desync.fake_blobs);
+    }
+    match default_fake(kind, udp) {
+        Some(blob) => Fakes::Default(blob),
+        None => Fakes::Original,
+    }
+}
+
+/// Сколько байт займёт вывод одного пакета в худшем случае — по всем профилям.
+fn worst_output_bytes(strategy: &Strategy) -> usize {
+    strategy
+        .profiles
+        .iter()
+        .map(|profile| {
+            let d = &profile.desync;
+            let files = [
+                &d.fake_blobs, &d.fake_tls, &d.fake_http, &d.fake_unknown, &d.fake_quic,
+                &d.fake_discord, &d.fake_stun, &d.fake_unknown_udp,
+            ];
+            let biggest = files
+                .iter()
+                .map(|files| {
+                    usize::from(d.fake_repeats).clamp(0, MAX_FAKES)
+                        * files
+                            .iter()
+                            .map(Vec::len)
+                            .max()
+                            .unwrap_or(MAX_FAKE_LEN)
+                })
+                .max()
+                .unwrap_or(0);
+            biggest + MAX_SPLIT_PARTS * HEADER_CELL + d.split_overlap.len().min(MAX_OVERLAP) + MTU_MAX
+        })
+        .max()
+        .unwrap_or(MTU_MAX)
 }
 
 /// Состояние одного воркера.
 pub(crate) struct Worker<'a> {
     handle: &'a Handle,
     cfg: &'a Config,
+    strategy: &'a Strategy,
     stats: &'a Stats,
+    /// Сообщения для журнала.
+    on_event: &'a Arc<dyn Fn(String) + Send + Sync>,
+    started: Instant,
     recv_buf: Box<[u8]>,
     recv_addr: Box<[Address]>,
+    recv_op: RecvOp,
     /// Меняющаяся часть — отдельно от буферов приёма: пока пачка обрабатывается,
     /// буферы приёма заняты только для чтения.
     hot: Hot<'a>,
@@ -67,106 +151,178 @@ pub(crate) struct Worker<'a> {
 
 /// Меняющаяся при обработке часть воркера.
 struct Hot<'a> {
+    flows: FlowTable,
     decider: Decider<'a>,
+    /// Решения по пакетам текущей пачки.
+    steps: Vec<Step>,
     send_buf: Box<[u8]>,
     send_addr: Box<[Address]>,
     /// Сюда пишется очередная изменённая копия пакета.
     scratch: Box<[u8]>,
-    /// Отметки счётчиков кэша, до которых они уже учтены в [`Stats`].
-    cache_marks: (u64, u64),
 }
 
 impl<'a> Worker<'a> {
     /// Готовит воркера: буферы выделяются здесь и живут до остановки.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         handle: &'a Handle,
-        lists: &'a Lists,
+        strategy: &'a Strategy,
+        autolist: Option<&'a AutoList>,
         cfg: &'a Config,
         stats: &'a Stats,
-    ) -> Self {
-        let batch = cfg.batch;
+        on_event: &'a Arc<dyn Fn(String) + Send + Sync>,
+    ) -> std::io::Result<Self> {
         // Меньше MTU_MAX буфер делать нельзя: пакет, не влезший в буфер, теряется.
-        let recv_len = MTU_MAX.max(batch * PACKET_CELL);
-        // Пачка отправки вмещает весь вывод любого одного пакета, поэтому
-        // отправка никогда не разрывается посреди пакета.
-        let send_len = worst_output_bytes(cfg)
-            .max(batch * max_outputs_per_packet(cfg) * PACKET_CELL)
+        let recv_len = MTU_MAX.max(cfg.batch * PACKET_CELL);
+        // Пачка отправки вмещает весь вывод любого одного запроса, поэтому
+        // отправка никогда не разрывается посреди запроса.
+        let send_len = worst_output_bytes(strategy)
+            .max(cfg.batch * PACKET_CELL)
             .max(MTU_MAX);
         // С запасом на приставку перекрытия и заголовки.
         let scratch_len = MTU_MAX + HEADER_CELL + MAX_OVERLAP;
-        Self {
+        Ok(Self {
             handle,
             cfg,
+            strategy,
             stats,
+            on_event,
+            started: Instant::now(),
             recv_buf: vec![0; recv_len].into_boxed_slice(),
-            recv_addr: vec![Address::default(); batch].into_boxed_slice(),
+            recv_addr: vec![Address::default(); cfg.batch].into_boxed_slice(),
+            recv_op: RecvOp::new()?,
             hot: Hot {
-                decider: Decider::new(lists, cfg.tcp_ipset, cfg.udp_ipset, cfg.cache_bits),
+                flows: FlowTable::new(cfg.flow_bits),
+                decider: Decider::new(strategy, autolist),
+                steps: Vec::with_capacity(cfg.batch),
                 send_buf: vec![0; send_len].into_boxed_slice(),
                 send_addr: vec![Address::default(); BATCH_MAX].into_boxed_slice(),
                 scratch: vec![0; scratch_len].into_boxed_slice(),
-                cache_marks: (0, 0),
             },
             recv_errors: 0,
-        }
+        })
     }
 
     /// Работает до закрытия приёма; `Err` — ошибка, с которой воркер останавливается.
     pub(crate) fn run(&mut self) -> Result<(), Error> {
-        let batch = self.cfg.batch;
+        let result = self.cycle();
+        // На любом выходе отменяем незавершённый приём: буферы освобождаются вместе с воркером.
+        self.handle.recv_cancel(&mut self.recv_op);
+        result
+    }
+
+    fn cycle(&mut self) -> Result<(), Error> {
         let mut ends = [0usize; BATCH_MAX];
-        let mut actions = [Action::PASS; BATCH_MAX];
         loop {
-            let received = match self
-                .handle
-                .recv_ex(&mut self.recv_buf, &mut self.recv_addr[..batch])
-            {
-                Ok(received) => received,
+            let now = self.clock_ms();
+            self.drain_deadlines(now)?;
+            // Пока есть задержанные пакеты, приём ждёт не дольше ближайшего срока.
+            let timeout = if self.hot.decider.holds() > 0 {
+                self.hot
+                    .flows
+                    .next_deadline()
+                    .map(|deadline| deadline.saturating_sub(now).clamp(1, u64::from(u32::MAX)) as u32)
+            } else {
+                None
+            };
+            let ready = match self.receive(timeout) {
+                Ok(ready) => ready,
                 // Приём закрыт и очередь пуста: штатный выход.
-                Err(error) if error.is_shutdown() => return Ok(()),
+                Err(error) if error.is_shutdown() => break,
                 Err(error) => {
                     Stats::add(&self.stats.errors, 1);
                     self.recv_errors += 1;
                     // Пока приём не работает, подходящие пакеты копятся в ядре и теряются.
                     if self.recv_errors >= MAX_RECV_ERRORS {
+                        self.handle.recv_cancel(&mut self.recv_op);
                         return Err(error);
                     }
                     continue;
                 }
             };
+            if !ready {
+                continue;
+            }
             self.recv_errors = 0;
+            let received = self
+                .handle
+                .recv_take(&self.recv_op, &self.recv_buf, &self.recv_addr);
+            // Буферы приёма заняты чтением до конца обработки: воркер передаётся по частям.
             Self::process(
                 self.handle,
-                self.cfg,
+                self.strategy,
                 self.stats,
+                self.on_event.as_ref(),
                 &mut self.hot,
                 received,
                 &mut ends,
-                &mut actions,
+                now,
             )?;
         }
+        Ok(())
     }
 
+    /// Миллисекунды с запуска воркера.
+    fn clock_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Запускает приём, если он не запущен, и ждёт пачку; `false` — истёк срок.
+    fn receive(&mut self, timeout: Option<u32>) -> Result<bool, Error> {
+        if !self.recv_op.is_pending() {
+            let batch = self.cfg.batch;
+            self.handle
+                .recv_start(&mut self.recv_op, &mut self.recv_buf, &mut self.recv_addr[..batch])?;
+        }
+        self.handle.recv_wait(&mut self.recv_op, timeout)
+    }
+
+    /// Отпускает задержанные пакеты, для которых продолжение не пришло вовремя.
+    fn drain_deadlines(&mut self, now: u64) -> Result<(), Error> {
+        if self.hot.decider.holds() == 0 {
+            return Ok(());
+        }
+        let expired = self.hot.decider.expire(&mut self.hot.flows, now);
+        if expired.is_empty() {
+            return Ok(());
+        }
+        Stats::add(&self.stats.expired, expired.len() as u64);
+        let hot = &mut self.hot;
+        let mut sender = Sender::new(
+            self.handle,
+            self.strategy,
+            self.stats,
+            &mut hot.send_buf,
+            &mut hot.send_addr,
+            &mut hot.scratch,
+        );
+        for (held, action) in expired {
+            let addr = Address::from_bytes(held.addr);
+            sender.emit(action, &held.bytes, &addr)?;
+        }
+        sender.flush()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn process(
         handle: &Handle,
-        cfg: &Config,
+        strategy: &Strategy,
         stats: &Stats,
+        on_event: &(dyn Fn(String) + Send + Sync),
         hot: &mut Hot<'_>,
         received: Received<'_>,
         ends: &mut [usize; BATCH_MAX],
-        actions: &mut [Action; BATCH_MAX],
+        now: u64,
     ) -> Result<(), Error> {
         let buf = received.bytes();
         let addr = received.addr();
-        let count = addr.len();
         Stats::add(&stats.batches, 1);
-        Stats::add(&stats.recv, count as u64);
 
         // Границы пакетов — по полю длины IP-заголовка: драйвер отдаёт только пакеты,
         // у которых оно совпадает с длиной данных.
         let mut offset = 0;
         let mut parsed = 0;
-        while parsed < count {
+        while parsed < addr.len() {
             let fits = |len: &usize| *len <= buf.len() - offset;
             match packet::ip_total_len(&buf[offset..]).filter(fits) {
                 Some(len) => {
@@ -177,58 +333,71 @@ impl<'a> Worker<'a> {
                 None => break,
             }
         }
+        for address in &addr[..parsed] {
+            Stats::add(if address.is_outbound() { &stats.recv } else { &stats.inbound }, 1);
+        }
 
         // Решения по пакетам.
-        let mut modified = false;
+        let mut untouched = parsed == addr.len();
+        hot.steps.clear();
         for i in 0..parsed {
             let start = start_of(i, ends);
-            let action = Packet::parse(&buf[start..ends[i]]).map_or(Action::PASS, |pkt| {
-                hot.decider.decide(&pkt, addr[i].is_impostor())
-            });
-            actions[i] = action;
-            modified |= action != Action::PASS;
+            let step = Packet::parse(&buf[start..ends[i]])
+                .map(|pkt| {
+                    hot.decider.handle(
+                        &mut hot.flows,
+                        &pkt,
+                        addr[i].as_bytes(),
+                        addr[i].is_outbound(),
+                        addr[i].is_impostor(),
+                        now,
+                    )
+                })
+                .unwrap_or_default();
+            untouched &= step.release.is_empty() && step.action == Action::Pass;
+            hot.steps.push(step);
         }
-        let (hits, misses) = hot.decider.cache.hits_misses();
-        Stats::add(&stats.cache_hits, hits - hot.cache_marks.0);
-        Stats::add(&stats.cache_misses, misses - hot.cache_marks.1);
-        hot.cache_marks = (hits, misses);
 
         let mut sender = Sender::new(
             handle,
-            &cfg.desync,
-            max_outputs_per_packet(cfg),
+            strategy,
             stats,
             &mut hot.send_buf,
             &mut hot.send_addr,
             &mut hot.scratch,
         );
-
         // Быстрый путь: менять ничего не нужно — возвращаем прямо из буфера приёма.
-        if !modified && parsed == count {
+        if untouched {
             return sender.pass_through(buf, addr);
         }
-
-        // Медленный путь: собираем изменённую пачку отправки.
-        let mut first = 0;
-        for i in 0..parsed {
-            let bytes = &buf[start_of(i, ends)..ends[i]];
-            let need = sender.output_size(actions[i], bytes);
-            if !sender.is_empty() && sender.must_flush_before(need) {
-                // Пачка отправки заполнена: отправляем её, не разрывая пакет.
-                sender.flush((
-                    &buf[start_of(first, ends)..start_of(i, ends)],
-                    &addr[first..i],
-                ))?;
-                first = i;
+        // Медленный путь: каждый пакет обрабатываем вслед за задержанными до него.
+        for (i, step) in hot.steps.iter().enumerate() {
+            for (held, action) in &step.release {
+                let held_addr = Address::from_bytes(held.addr);
+                sender.emit(*action, &held.bytes, &held_addr)?;
             }
-            sender.emit(actions[i], bytes, &addr[i])?;
+            if let Some(event) = &step.event {
+                on_event(describe(event));
+            }
+            let bytes = &buf[start_of(i, ends)..ends[i]];
+            sender.emit(step.action, bytes, &addr[i])?;
+            if step.action == Action::Hold {
+                Stats::add(&stats.held, 1);
+            }
         }
-        sender.flush((&buf[start_of(first, ends)..offset], &addr[first..parsed]))?;
+        sender.flush()?;
         // Хвост, который не разобрался, возвращаем как есть.
-        if parsed < count {
+        if parsed < addr.len() {
             return sender.pass_through(&buf[offset..], &addr[parsed..]);
         }
         Ok(())
+    }
+}
+
+fn describe(event: &Event) -> String {
+    match event {
+        Event::AutolistAdded(host) => format!("автолист: добавлен {host}"),
+        Event::AutolistError(host) => format!("автолист: {host} — не удалось записать в файл"),
     }
 }
 
@@ -245,53 +414,23 @@ struct SendBatch<'a> {
     count: usize,
 }
 
-impl SendBatch<'_> {
-    /// Кладёт пакет в конец пачки.
-    ///
-    /// Вызывающий следит, чтобы всему выводу одного пакета было место заранее;
-    /// внутренняя отправка здесь — лишь страховка от разрыва пакета.
-    fn push(&mut self, handle: &Handle, bytes: &[u8], addr: &Address) -> Result<(), Error> {
-        if self.len + bytes.len() > self.buf.len() || self.count == self.addr.len() {
-            self.send(handle)?;
-        }
-        // Не влезает даже в пустой буфер — отправляем напрямую, не копируя.
-        if bytes.len() > self.buf.len() {
-            return handle.send_ex(bytes, std::slice::from_ref(addr));
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.addr[self.count] = *addr;
-        self.len += bytes.len();
-        self.count += 1;
-        Ok(())
-    }
-
-    fn send(&mut self, handle: &Handle) -> Result<(), Error> {
-        if self.count == 0 {
-            return Ok(());
-        }
-        let result = handle.send_ex(&self.buf[..self.len], &self.addr[..self.count]);
-        self.len = 0;
-        self.count = 0;
-        result
-    }
-}
-
-/// Отправка для одной принятой пачки: следит, что и чем возвращать в ядро.
+/// Отправка для одной пачки приёма: следит, что и чем возвращать в ядро.
 struct Sender<'a> {
     handle: &'a Handle,
-    desync: &'a DesyncConfig,
-    max_outputs: usize,
+    strategy: &'a Strategy,
     stats: &'a Stats,
     out: SendBatch<'a>,
     scratch: &'a mut [u8],
     send_failures: u32,
+    /// Последняя отправка провалилась (учтена в счётчиках).
+    last_send_failed: bool,
 }
 
 impl<'a> Sender<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         handle: &'a Handle,
-        desync: &'a DesyncConfig,
-        max_outputs: usize,
+        strategy: &'a Strategy,
         stats: &'a Stats,
         send_buf: &'a mut [u8],
         send_addr: &'a mut [Address],
@@ -299,8 +438,7 @@ impl<'a> Sender<'a> {
     ) -> Self {
         Self {
             handle,
-            desync,
-            max_outputs,
+            strategy,
             stats,
             out: SendBatch {
                 buf: send_buf,
@@ -310,163 +448,167 @@ impl<'a> Sender<'a> {
             },
             scratch,
             send_failures: 0,
+            last_send_failed: false,
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.out.count == 0
-    }
-
-    /// Нужно ли отправить накопленное, прежде чем писать вывод пакета размером `need`.
-    fn must_flush_before(&self, need: usize) -> bool {
-        let bytes = self.out.buf.len() - self.out.len < need;
-        // Ядро принимает не больше BATCH_MAX адресов за вызов.
-        let packets = self.out.count + self.max_outputs > BATCH_MAX;
-        bytes || packets
     }
 
     /// Возвращает пакеты в ядро как есть.
     fn pass_through(&mut self, packets: &[u8], addr: &[Address]) -> Result<(), Error> {
-        debug_assert!(self.is_empty());
-        Stats::add(&self.stats.sent, addr.len() as u64);
+        self.send(packets, addr)
+    }
+
+    /// Отправляет пачку. Провал считает потерянные пакеты и ставит признак
+    /// [`Self::last_send_failed`]; `Err` — только если возвращать пакеты
+    /// больше некуда: ошибки отправки идут серией.
+    fn send(&mut self, packets: &[u8], addr: &[Address]) -> Result<(), Error> {
+        self.last_send_failed = false;
         match self.handle.send_ex(packets, addr) {
             Ok(()) => {
+                Stats::add(&self.stats.sent, addr.len() as u64);
                 self.send_failures = 0;
                 Ok(())
             }
-            // Ядро отбросило пакет с исчерпанным TTL; остальные из пачки отправлены.
-            Err(error) if error.is_ttl_expired() => Ok(()),
+            Err(error) if error.is_ttl_expired() => {
+                Stats::add(&self.stats.sent, addr.len() as u64);
+                Ok(())
+            }
             Err(error) => {
                 Stats::add(&self.stats.dropped, addr.len() as u64);
                 Stats::add(&self.stats.errors, 1);
                 self.send_failures += 1;
                 // Если возврат не работает, теряется каждый перехваченный пакет.
+                self.last_send_failed = true;
                 if self.send_failures >= MAX_SEND_FAILURES {
-                    Err(error)
-                } else {
-                    Ok(())
+                    return Err(error);
                 }
+                Ok(())
             }
         }
     }
 
-    /// Сколько байт займёт вывод для пакета в худшем случае: фейки, части
-    /// разреза с перекрытием, повторённые в каждой копии заголовки.
-    fn output_size(&self, action: Action, pkt_bytes: &[u8]) -> usize {
-        let Action::Desync { quic } = action else {
-            return pkt_bytes.len();
-        };
-        let Some(header) = Packet::parse(pkt_bytes).map(|pkt| pkt.payload) else {
-            return pkt_bytes.len();
-        };
-        let payload = pkt_bytes.len() - header;
-        let d = self.desync;
-        let fakes = usize::from(d.fake_repeats);
-        let fakes_bytes = if d.fake_blobs.is_empty() {
-            let cut = if d.fake_len == 0 {
-                payload
-            } else {
-                d.fake_len.min(payload)
-            };
-            fakes * (header + cut)
-        } else {
-            fakes
-                * d.fake_blobs
-                    .iter()
-                    .map(|blob| header + blob.len())
-                    .sum::<usize>()
-        };
-        let real = if !quic && !d.split_positions.is_empty() {
-            // Каждая часть повторяет заголовки; первая несёт ещё перекрытие.
-            (d.split_positions.len() + 1) * header + d.split_overlap.len() + payload
-        } else {
-            pkt_bytes.len()
-        };
-        fakes_bytes + real
+    /// Отправляет накопленное.
+    fn flush(&mut self) -> Result<(), Error> {
+        if self.out.count == 0 {
+            return Ok(());
+        }
+        let packets: Vec<u8> = self.out.buf[..self.out.len].to_vec();
+        let addr: Vec<Address> = self.out.addr[..self.out.count].to_vec();
+        self.out.len = 0;
+        self.out.count = 0;
+        self.send(&packets, &addr)
     }
 
-    /// Пишет в пачку отправки всё, что нужно для пакета: фейки, разрез, сам пакет.
-    fn emit(&mut self, action: Action, pkt_bytes: &[u8], addr: &Address) -> Result<(), Error> {
+    /// Ставит пакет в очередь как есть; заполненную пачку отправляет.
+    fn queue(&mut self, bytes: &[u8], addr: &Address) -> Result<(), Error> {
+        if self.out.len + bytes.len() > self.out.buf.len() || self.out.count == self.out.addr.len() {
+            self.flush()?;
+        }
+        // Не влезает даже в пустой буфер — отправляем напрямую, не копируя.
+        if bytes.len() > self.out.buf.len() {
+            return self.send(bytes, std::slice::from_ref(addr));
+        }
+        self.out.buf[self.out.len..self.out.len + bytes.len()].copy_from_slice(bytes);
+        self.out.addr[self.out.count] = *addr;
+        self.out.len += bytes.len();
+        self.out.count += 1;
+        Ok(())
+    }
+
+    /// Обрабатывает один пакет по решению: как есть, с воздействием или не трогает.
+    fn emit(&mut self, action: Action, bytes: &[u8], addr: &Address) -> Result<(), Error> {
+        match action {
+            Action::Pass => self.queue(bytes, addr),
+            Action::Hold => Ok(()),
+            Action::Desync { profile, kind, udp } => self.desync(profile, kind, udp, bytes, addr),
+        }
+    }
+
+    /// Пишет в пачку отправки всё для запроса: фейки, разрез, сам запрос.
+    ///
+    /// Запрос с воздействием уходит своей пачкой: если ядро её не приняло, запрос
+    /// отправляется ещё раз без воздействия — связь важнее воздействия.
+    #[allow(clippy::too_many_arguments)]
+    fn desync(
+        &mut self,
+        profile: usize,
+        kind: L7,
+        udp: bool,
+        pkt_bytes: &[u8],
+        addr: &Address,
+    ) -> Result<(), Error> {
+        self.flush()?;
+        if profile >= self.strategy.profiles.len() {
+            return self.queue(pkt_bytes, addr);
+        }
+        Stats::add(&self.stats.profile_hits[profile], 1);
         let Some(pkt) = Packet::parse(pkt_bytes) else {
-            return self.out.push(self.handle, pkt_bytes, addr);
+            return self.queue(pkt_bytes, addr);
         };
-        let Action::Desync { quic } = action else {
-            return self.out.push(self.handle, pkt_bytes, addr);
-        };
-        let d = self.desync;
+        let d = &self.strategy.profiles[profile].desync;
         // Счётчик сгенерированных пакетов серии: по нему назначается ip_id.
         let mut generated = 0u32;
+        let repeats = usize::from(d.fake_repeats);
 
-        let fakes = usize::from(d.fake_repeats);
-        if fakes > 0 {
+        if d.fake && repeats > 0 {
             // Дурение по таймштампу — только для TCP и только при опции Timestamps.
-            if quic || desync::fakes_possible(d, &pkt) {
-                for blob in desync::fake_sources(d) {
-                    for _ in 0..fakes {
-                        let ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
-                        self.push_copy(&pkt, desync::fake(&pkt, d, blob, ip_id), addr)?;
-                        Stats::add(&self.stats.fakes, 1);
-                        generated += 1;
+            if udp || desync::fakes_possible(d, &pkt) {
+                let fakes = fakes_for(d, kind, udp);
+                for index in 0..fakes.len() {
+                    let ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
+                    let rewrite = desync::fake(&pkt, d, fakes.blob(index), ip_id);
+                    if let Some(result) = desync::rewrite(&pkt, self.scratch, rewrite) {
+                        // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
+                        let fake: Vec<u8> = self.scratch[..result.len].to_vec();
+                        for _ in 0..repeats {
+                            self.queue(&fake, addr)?;
+                        }
+                        Stats::add(&self.stats.fakes, repeats as u64);
+                    } else {
+                        // Буфера не хватило — фейк пропускается, запрос не страдает.
+                        Stats::add(&self.stats.errors, 1);
                     }
+                    generated += 1;
                 }
             } else {
                 Stats::add(&self.stats.fakes_skipped, 1);
             }
         }
 
-        if !quic {
+        let mut split_ok = false;
+        if !udp && d.split {
             let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
             if let Some(count) = desync::multisplit(&pkt, d, &mut parts) {
+                let mut parts_bytes: Vec<Vec<u8>> = Vec::with_capacity(count);
+                let mut complete = true;
                 for part in &mut parts[..count] {
                     part.ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
-                    self.push_copy(&pkt, *part, addr)?;
+                    match desync::rewrite(&pkt, self.scratch, *part) {
+                        Some(result) => parts_bytes.push(self.scratch[..result.len].to_vec()),
+                        None => {
+                            Stats::add(&self.stats.errors, 1);
+                            complete = false;
+                            break;
+                        }
+                    }
                     generated += 1;
                 }
-                Stats::add(&self.stats.splits, 1);
-                return Ok(());
+                if complete {
+                    split_ok = true;
+                    Stats::add(&self.stats.splits, 1);
+                    for part in &parts_bytes {
+                        self.queue(part, addr)?;
+                    }
+                }
             }
         }
-        self.out.push(self.handle, pkt_bytes, addr)
-    }
-
-    /// Пишет изменённую копию пакета через промежуточный буфер.
-    fn push_copy(
-        &mut self,
-        pkt: &Packet<'_>,
-        rewrite: desync::Rewrite<'_>,
-        addr: &Address,
-    ) -> Result<(), Error> {
-        let Some(result) = desync::rewrite(pkt, self.scratch, rewrite) else {
-            // Буфера не хватило — возвращаем оригинал: связь важнее воздействия.
-            Stats::add(&self.stats.errors, 1);
-            return self.out.push(self.handle, pkt.buf, addr);
-        };
-        let mut copy_addr = *addr;
-        copy_addr.mark_checksums(&result.checksums);
-        self.out
-            .push(self.handle, &self.scratch[..result.len], &copy_addr)
-    }
-
-    /// Отправляет накопленную пачку. Если ядро её не приняло, возвращает оригиналы
-    /// из `fallback` — без воздействия, зато без разрыва трафика.
-    fn flush(&mut self, fallback: (&[u8], &[Address])) -> Result<(), Error> {
-        let count = self.out.count as u64;
-        match self.out.send(self.handle) {
-            Ok(()) => {
-                Stats::add(&self.stats.sent, count);
-                self.send_failures = 0;
-                Ok(())
-            }
-            // Ядро отбросило пакет с исчерпанным TTL; остальные из пачки отправлены.
-            Err(error) if error.is_ttl_expired() => {
-                Stats::add(&self.stats.sent, count);
-                Ok(())
-            }
-            Err(error) => {
-                Stats::add(&self.stats.errors, 1);
-                self.send_failures += 1;
-                self.pass_through(fallback.0, fallback.1).map_err(|_| error)
-            }
+        if !split_ok {
+            self.queue(pkt_bytes, addr)?;
         }
+        self.flush()?;
+        if !self.last_send_failed {
+            return Ok(());
+        }
+        // Ядро не приняло серию — запрос уходит без воздействия.
+        self.send(pkt_bytes, std::slice::from_ref(addr))
     }
 }

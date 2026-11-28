@@ -3,11 +3,13 @@
 //! Оба листа неизменяемы после загрузки и читаются из всех потоков без
 //! блокировок: движок хранит их в одном `Arc<Lists>`.
 
+pub mod autolist;
 pub mod hostlist;
 pub mod ipset;
 
 use std::sync::Arc;
 
+pub use autolist::AutoList;
 pub use hostlist::HostList;
 pub use ipset::IpSet;
 

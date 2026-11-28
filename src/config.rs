@@ -1,4 +1,5 @@
-//! Настройки движка: порты, шардирование, очереди, воздействия.
+//! Настройки движка: перехват, шардирование, очереди; воздействия — их параметры
+//! задаются профилями стратегии, а структура общая.
 
 use crate::desync::{IpIdMode, MAX_SPLIT_PARTS};
 
@@ -21,8 +22,95 @@ pub const MAX_OVERLAP: usize = 1500;
 /// Наименьший MTU, при котором перекрытие имеет смысл.
 pub const MTU_MIN: usize = 576;
 
+/// Диапазон портов назначения, включительно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl PortRange {
+    /// Один порт.
+    pub const fn single(port: u16) -> Self {
+        Self {
+            first: port,
+            last: port,
+        }
+    }
+
+    /// Попадает ли порт в диапазон.
+    pub fn contains(&self, port: u16) -> bool {
+        self.first <= port && port <= self.last
+    }
+
+    /// Разбирает `443` или `1024-65535`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (first, last) = match text.split_once('-') {
+            Some((first, last)) => (first.trim().parse().ok()?, last.trim().parse().ok()?),
+            None => {
+                let port = text.trim().parse().ok()?;
+                (port, port)
+            }
+        };
+        (first <= last).then_some(Self { first, last })
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// Что считается пределом в `cutoff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutoffKind {
+    /// Число перехваченных пакетов потока в сторону сервера, с SYN включительно.
+    Packets,
+    /// Число пакетов с данными в сторону сервера.
+    Data,
+    /// Номер последовательности первого байта пакета относительно начала данных.
+    Sequence,
+}
+
+/// Воздействие прекращается, когда счётчик потока достигает `value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cutoff {
+    pub kind: CutoffKind,
+    pub value: u32,
+}
+
+impl Cutoff {
+    /// Разбирает `n4`, `d4`, `s100`; без буквы считается `n`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (kind, digits) = match text.as_bytes().first()? {
+            b'n' => (CutoffKind::Packets, &text[1..]),
+            b'd' => (CutoffKind::Data, &text[1..]),
+            b's' => (CutoffKind::Sequence, &text[1..]),
+            _ => (CutoffKind::Packets, text),
+        };
+        let value = digits.parse().ok()?;
+        (value > 0).then_some(Self { kind, value })
+    }
+}
+
 /// Параметры очереди одного хендла в ядре.
 ///
+impl std::fmt::Display for Cutoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            CutoffKind::Packets => 'n',
+            CutoffKind::Data => 'd',
+            CutoffKind::Sequence => 's',
+        };
+        write!(f, "{kind}{}", self.value)
+    }
+}
+
 /// Границы значений — из `windivert.h`; очередь занимает память только тогда,
 /// когда пакеты реально копятся.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,13 +142,27 @@ impl QueueConfig {
     pub const SIZE_MAX: u32 = 33_554_432;
 }
 
-/// Воздействие на запрос из листа: фейки перед ним и разрез.
+/// Воздействие профиля: фейки перед запросом и разрез.
 ///
 /// По умолчанию — один фейк-копия запроса с TTL 7 без разреза.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesyncConfig {
-    /// Файлы с содержимым фейков; пусто — фейк из самого запроса.
+    /// Отправлять фейки.
+    pub fake: bool,
+    /// Разрезать запрос.
+    pub split: bool,
+    /// Файлы с содержимым фейков — общие для любых запросов; пусто — фейк из
+    /// самого запроса. Параметрами командной строки задаётся только этот список.
     pub fake_blobs: Vec<Vec<u8>>,
+    /// Фейки по виду запроса; пусто — берётся `fake_blobs`, а если и его нет —
+    /// умолчание zapret для этого вида.
+    pub fake_tls: Vec<Vec<u8>>,
+    pub fake_http: Vec<Vec<u8>>,
+    pub fake_unknown: Vec<Vec<u8>>,
+    pub fake_quic: Vec<Vec<u8>>,
+    pub fake_discord: Vec<Vec<u8>>,
+    pub fake_stun: Vec<Vec<u8>>,
+    pub fake_unknown_udp: Vec<Vec<u8>>,
     /// Сколько раз отправить каждый фейк; 0 — без фейков.
     pub fake_repeats: u8,
     /// TTL фейка; `None` — как у запроса.
@@ -83,12 +185,28 @@ pub struct DesyncConfig {
     pub mtu: usize,
     /// Как назначать `ip_id` сгенерированным пакетам.
     pub ip_id: IpIdMode,
+    /// Воздействовать и на трафик, который не удалось распознать.
+    pub any_protocol: bool,
+    /// Прекратить воздействие, когда счётчик потока достигнет предела.
+    pub cutoff: Option<Cutoff>,
+    /// Профиль ведёт автолист: подходит любому потоку на своих портах, а
+    /// воздействие получает поток, чей хост есть в листе или в автолисте.
+    pub autolist: bool,
 }
 
 impl Default for DesyncConfig {
     fn default() -> Self {
         Self {
+            fake: true,
+            split: false,
             fake_blobs: Vec::new(),
+            fake_tls: Vec::new(),
+            fake_http: Vec::new(),
+            fake_unknown: Vec::new(),
+            fake_quic: Vec::new(),
+            fake_discord: Vec::new(),
+            fake_stun: Vec::new(),
+            fake_unknown_udp: Vec::new(),
             fake_repeats: 1,
             fake_ttl: Some(7),
             fake_seq_offset: 0,
@@ -99,6 +217,9 @@ impl Default for DesyncConfig {
             split_overlap: Vec::new(),
             mtu: 1500,
             ip_id: IpIdMode::Seq,
+            any_protocol: false,
+            cutoff: None,
+            autolist: false,
         }
     }
 }
@@ -112,6 +233,47 @@ impl DesyncConfig {
         }
         (0..overlap).map(|i| pattern[i % pattern.len()]).collect()
     }
+
+    /// Все списки фейков профиля.
+    fn blob_lists(&self) -> Vec<(&'static str, &Vec<Vec<u8>>)> {
+        vec![
+            ("фейки", &self.fake_blobs),
+            ("фейки TLS", &self.fake_tls),
+            ("фейки HTTP", &self.fake_http),
+            ("фейки неизвестного протокола", &self.fake_unknown),
+            ("фейки QUIC", &self.fake_quic),
+            ("фейки Discord", &self.fake_discord),
+            ("фейки STUN", &self.fake_stun),
+            ("фейки неизвестного UDP", &self.fake_unknown_udp),
+        ]
+    }
+}
+
+/// Что перехватывается фильтром в ядре: объединение портов профилей стратегии.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// Порты назначения TCP.
+    pub tcp: Vec<PortRange>,
+    /// Порты назначения UDP.
+    pub udp: Vec<PortRange>,
+    /// Перехватывать SYN: так счётчик пакетов потока начинается с единицы, как в zapret.
+    pub syn: bool,
+    /// Перехватывать входящие RST и ответы HTTP с редиректом — для детектора.
+    pub inbound: bool,
+}
+
+impl Capture {
+    /// Добавляет диапазон, если его ещё нет.
+    pub fn add(ports: &mut Vec<PortRange>, range: PortRange) {
+        if !ports.contains(&range) {
+            ports.push(range);
+        }
+    }
+
+    /// Перехватывается ли хоть что-то.
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
 }
 
 /// Настройки движка.
@@ -119,40 +281,28 @@ impl DesyncConfig {
 pub struct Config {
     /// Число шардов; `None` — по числу логических процессоров.
     pub shards: Option<usize>,
-    /// Порты назначения TCP, трафик на которые перехватывается.
-    pub tcp_ports: Vec<u16>,
-    /// Порты назначения UDP, трафик на которые перехватывается.
-    pub udp_ports: Vec<u16>,
-    /// Перехватывать только сегменты, начинающиеся с записи рукопожатия TLS.
-    pub tls_record_only: bool,
-    /// Применять воздействие к TCP-сегментам, чей адрес назначения есть в ипсете.
-    pub tcp_ipset: bool,
-    /// Применять воздействие к датаграммам QUIC Initial, чей адрес назначения есть в ипсете.
-    pub udp_ipset: bool,
+    pub capture: Capture,
     /// Максимальный размер пачки приёма и отправки.
     pub batch: usize,
     pub queue: QueueConfig,
-    pub desync: DesyncConfig,
-    /// Логарифм числа ячеек кэша вердиктов у каждого воркера.
-    pub cache_bits: u8,
     /// Приоритет хендлов WinDivert: меньшие числа забирают пакет раньше.
     pub priority: i16,
+    /// Логарифм числа ячеек таблицы потоков у каждого воркера.
+    pub flow_bits: u8,
+    /// Перехватывать и трафик локальной сети; по умолчанию он не трогается, как в zapret.
+    pub lan: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             shards: None,
-            tcp_ports: vec![443],
-            udp_ports: vec![443],
-            tls_record_only: false,
-            tcp_ipset: false,
-            udp_ipset: true,
+            capture: Capture::default(),
             batch: 32,
             queue: QueueConfig::default(),
-            desync: DesyncConfig::default(),
-            cache_bits: 12,
             priority: 0,
+            flow_bits: 12,
+            lan: false,
         }
     }
 }
@@ -160,7 +310,7 @@ impl Default for Config {
 impl Config {
     /// Проверяет настройки; `Err` — сообщение о первой найденной ошибке.
     pub fn validate(&self) -> Result<(), String> {
-        if self.tcp_ports.is_empty() && self.udp_ports.is_empty() {
+        if self.capture.is_empty() {
             return Err("не задано ни одного порта: перехватывать нечего".to_owned());
         }
         if let Some(shards) = self.shards {
@@ -192,47 +342,11 @@ impl Config {
                 q.size_bytes
             ));
         }
-        let d = &self.desync;
-        if usize::from(d.fake_repeats) > MAX_FAKES {
+        if !(8..=18).contains(&self.flow_bits) {
             return Err(format!(
-                "число повторов фейка {} больше {MAX_FAKES}",
-                d.fake_repeats
+                "логарифм таблицы потоков {} вне диапазона 8..=18",
+                self.flow_bits
             ));
-        }
-        if d.fake_blobs.len() > MAX_FAKE_FILES {
-            return Err(format!(
-                "число файлов фейков {} больше {MAX_FAKE_FILES}",
-                d.fake_blobs.len()
-            ));
-        }
-        if let Some(len) = d.fake_blobs.iter().map(Vec::len).max() {
-            if len > MAX_FAKE_LEN {
-                return Err(format!("фейк длиной {len} байт больше {MAX_FAKE_LEN}"));
-            }
-        }
-        if d.fake_len > MAX_FAKE_LEN {
-            return Err(format!("длина фейка {} больше {MAX_FAKE_LEN}", d.fake_len));
-        }
-        if d.fake_ttl == Some(0) {
-            return Err("TTL фейка должен быть не меньше 1".to_owned());
-        }
-        if d.split_positions.len() > MAX_SPLIT_POSITIONS {
-            return Err(format!(
-                "число позиций разреза {} больше {MAX_SPLIT_POSITIONS}",
-                d.split_positions.len()
-            ));
-        }
-        if d.split_positions.contains(&0) {
-            return Err("позиция разреза должна быть не меньше 1".to_owned());
-        }
-        if d.split_overlap.len() > MAX_OVERLAP {
-            return Err(format!(
-                "перекрытие {} байт больше {MAX_OVERLAP}",
-                d.split_overlap.len()
-            ));
-        }
-        if !(MTU_MIN..=u16::MAX as usize).contains(&d.mtu) {
-            return Err(format!("MTU {} вне диапазона {MTU_MIN}..=65535", d.mtu));
         }
         if !(-30000..=30000).contains(&self.priority) {
             return Err(format!(
@@ -244,23 +358,95 @@ impl Config {
     }
 }
 
+impl DesyncConfig {
+    /// Проверяет параметры воздействия; `Err` — сообщение о первой ошибке.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.fake && !self.split {
+            return Err("воздействие не задано: нет ни фейков, ни разреза".to_owned());
+        }
+        if usize::from(self.fake_repeats) > MAX_FAKES {
+            return Err(format!(
+                "число повторов фейка {} больше {MAX_FAKES}",
+                self.fake_repeats
+            ));
+        }
+        for (what, blobs) in self.blob_lists() {
+            if blobs.len() > MAX_FAKE_FILES {
+                return Err(format!(
+                    "число файлов фейков {} больше {MAX_FAKE_FILES} ({what})",
+                    blobs.len()
+                ));
+            }
+            if let Some(len) = blobs.iter().map(Vec::len).max() {
+                if len > MAX_FAKE_LEN {
+                    return Err(format!(
+                        "фейк длиной {len} байт больше {MAX_FAKE_LEN} ({what})"
+                    ));
+                }
+            }
+        }
+        if self.fake_len > MAX_FAKE_LEN {
+            return Err(format!("длина фейка {} больше {MAX_FAKE_LEN}", self.fake_len));
+        }
+        if self.fake_ttl == Some(0) {
+            return Err("TTL фейка должен быть не меньше 1".to_owned());
+        }
+        if self.split_positions.len() > MAX_SPLIT_POSITIONS {
+            return Err(format!(
+                "число позиций разреза {} больше {MAX_SPLIT_POSITIONS}",
+                self.split_positions.len()
+            ));
+        }
+        if self.split_positions.contains(&0) {
+            return Err("позиция разреза должна быть не меньше 1".to_owned());
+        }
+        if self.split_overlap.len() > MAX_OVERLAP {
+            return Err(format!(
+                "перекрытие {} байт больше {MAX_OVERLAP}",
+                self.split_overlap.len()
+            ));
+        }
+        if self.split_overlap.len() >= self.mtu {
+            return Err(format!(
+                "перекрытие {} байт не влезает в MTU {}",
+                self.split_overlap.len(),
+                self.mtu
+            ));
+        }
+        if !(MTU_MIN..=u16::MAX as usize).contains(&self.mtu) {
+            return Err(format!("MTU {} вне диапазона {MTU_MIN}..=65535", self.mtu));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn defaults_are_valid() {
-        Config::default().validate().unwrap();
+        Config::default().validate().unwrap_err();
+        Config {
+            capture: Capture {
+                tcp: vec![PortRange::single(443)],
+                ..Capture::default()
+            },
+            ..Config::default()
+        }
+        .validate()
+        .unwrap();
+        DesyncConfig::default().validate().unwrap();
     }
 
     #[test]
     fn invalid_values_are_reported() {
+        let capture = Capture {
+            tcp: vec![PortRange::single(443)],
+            ..Capture::default()
+        };
         let cases: Vec<Config> = vec![
-            Config {
-                tcp_ports: vec![],
-                udp_ports: vec![],
-                ..Config::default()
-            },
+            Config::default(),
             Config {
                 shards: Some(65),
                 ..Config::default()
@@ -291,38 +477,7 @@ mod tests {
                 ..Config::default()
             },
             Config {
-                desync: DesyncConfig {
-                    fake_ttl: Some(0),
-                    ..DesyncConfig::default()
-                },
-                ..Config::default()
-            },
-            Config {
-                desync: DesyncConfig {
-                    fake_repeats: 17,
-                    ..DesyncConfig::default()
-                },
-                ..Config::default()
-            },
-            Config {
-                desync: DesyncConfig {
-                    fake_blobs: vec![vec![0; 1501]],
-                    ..DesyncConfig::default()
-                },
-                ..Config::default()
-            },
-            Config {
-                desync: DesyncConfig {
-                    split_positions: vec![0],
-                    ..DesyncConfig::default()
-                },
-                ..Config::default()
-            },
-            Config {
-                desync: DesyncConfig {
-                    split_overlap: vec![0; 1501],
-                    ..DesyncConfig::default()
-                },
+                flow_bits: 19,
                 ..Config::default()
             },
             Config {
@@ -333,25 +488,71 @@ mod tests {
         for cfg in &cases {
             assert!(cfg.validate().is_err(), "приняты настройки {cfg:?}");
         }
+        let _ = capture;
     }
 
     #[test]
     fn boundary_values_pass() {
         Config {
+            capture: Capture {
+                tcp: vec![PortRange::single(443)],
+                ..Capture::default()
+            },
             batch: BATCH_MAX,
             shards: Some(MAX_SHARDS),
-            desync: DesyncConfig {
-                fake_repeats: 16,
-                fake_blobs: vec![vec![0; 1500]; 8],
-                split_positions: vec![1; 1],
-                split_overlap: vec![0; 1500],
-                ..DesyncConfig::default()
-            },
+            flow_bits: 18,
             priority: -30000,
             ..Config::default()
         }
         .validate()
         .unwrap();
+        DesyncConfig {
+            fake_repeats: 16,
+            fake_blobs: vec![vec![0; 1500]; 8],
+            split_positions: vec![1; 1],
+            split_overlap: vec![0; 1499],
+            ..DesyncConfig::default()
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_desync_values_are_reported() {
+        let cases = vec![
+            DesyncConfig {
+                fake_ttl: Some(0),
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                fake_repeats: 17,
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                fake_blobs: vec![vec![0; 1501]],
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                fake_quic: vec![vec![0]; 9],
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                split_positions: vec![0],
+                split: true,
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                split_overlap: vec![0; 1501],
+                ..DesyncConfig::default()
+            },
+            DesyncConfig {
+                fake: false,
+                ..DesyncConfig::default()
+            },
+        ];
+        for cfg in &cases {
+            assert!(cfg.validate().is_err(), "приняты настройки {cfg:?}");
+        }
     }
 
     #[test]
@@ -364,5 +565,25 @@ mod tests {
         assert_eq!(&overlap[661..], &pattern[..3]);
         assert_eq!(DesyncConfig::overlap_from(&[], 4), vec![0; 4]);
         assert!(DesyncConfig::overlap_from(&pattern, 0).is_empty());
+    }
+
+    #[test]
+    fn ports_and_cutoff_are_parsed() {
+        assert_eq!(PortRange::parse("443"), Some(PortRange::single(443)));
+        assert_eq!(PortRange::parse(" 1024-65535 "), Some(PortRange { first: 1024, last: 65535 }));
+        assert_eq!(PortRange::parse("20-10"), None);
+        assert_eq!(PortRange::parse("70000"), None);
+        assert!(PortRange { first: 1024, last: 65535 }.contains(4430));
+        assert!(!PortRange { first: 1024, last: 65535 }.contains(443));
+        assert_eq!(PortRange::parse("1-3").unwrap().to_string(), "1-3");
+        assert_eq!(PortRange::single(80).to_string(), "80");
+
+        assert_eq!(Cutoff::parse("n4"), Some(Cutoff { kind: CutoffKind::Packets, value: 4 }));
+        assert_eq!(Cutoff::parse("d4"), Some(Cutoff { kind: CutoffKind::Data, value: 4 }));
+        assert_eq!(Cutoff::parse("s100"), Some(Cutoff { kind: CutoffKind::Sequence, value: 100 }));
+        assert_eq!(Cutoff::parse("4"), Some(Cutoff { kind: CutoffKind::Packets, value: 4 }));
+        assert_eq!(Cutoff::parse("n0"), None);
+        assert_eq!(Cutoff::parse("x4"), None);
+        assert_eq!(Cutoff::parse("n"), None);
     }
 }

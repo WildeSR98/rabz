@@ -11,10 +11,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::config::Config;
-use crate::lists::Lists;
+use crate::lists::AutoList;
 use crate::shard::ShardPlan;
 use crate::stats::{Stats, StatsSnapshot};
+use crate::strategy::Strategy;
 use crate::windivert::{Error, Handle, Library, LoadError, Param};
+
+/// Принимает строки журнала от воркеров.
+pub type EventSink = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Запущенный движок. Пока значение живо, воркеры работают.
 ///
@@ -27,7 +31,9 @@ pub struct Engine {
 
 struct Shared {
     cfg: Config,
-    lists: Arc<Lists>,
+    strategy: Arc<Strategy>,
+    autolist: Option<Arc<AutoList>>,
+    on_event: EventSink,
     workers: Vec<Arc<WorkerSlot>>,
     failed: AtomicBool,
     first_error: Mutex<Option<String>>,
@@ -54,6 +60,8 @@ pub enum StartError {
     Filter(crate::windivert::FilterError),
     /// Вызов WinDivert завершился ошибкой.
     WinDivert(Error),
+    /// Не удалось подготовить воркера.
+    Setup(std::io::Error),
     /// Драйвер старше 2.2 — без пакетного приёма и отправки.
     OldDriver { major: u64, minor: u64 },
     /// Не удалось создать поток воркера.
@@ -67,6 +75,7 @@ impl fmt::Display for StartError {
             Self::Library(error) => write!(f, "{error}"),
             Self::Filter(error) => write!(f, "{error}"),
             Self::WinDivert(error) => write!(f, "{error}"),
+            Self::Setup(error) => write!(f, "не удалось подготовить воркера: {error}"),
             Self::OldDriver { major, minor } => write!(
                 f,
                 "загружен драйвер WinDivert {major}.{minor}: нужен 2.2 или новее"
@@ -108,7 +117,7 @@ impl Outcome {
         self.workers
             .iter()
             .fold(StatsSnapshot::default(), |sum, worker| {
-                sum.plus(worker.stats)
+                sum.plus(worker.stats.clone())
             })
     }
 }
@@ -117,8 +126,17 @@ impl Engine {
     /// Открывает хендлы и запускает воркеров.
     ///
     /// Требует прав администратора: первый вызов ставит драйвер в систему.
-    pub fn start(cfg: Config, lists: Arc<Lists>) -> Result<Self, StartError> {
+    /// `autolist` — общий автолист; события детектора уходят в `on_event`.
+    pub fn start(
+        cfg: Config,
+        strategy: Arc<Strategy>,
+        autolist: Option<Arc<AutoList>>,
+        on_event: EventSink,
+    ) -> Result<Self, StartError> {
         cfg.validate().map_err(StartError::Config)?;
+        for profile in &strategy.profiles {
+            profile.desync.validate().map_err(StartError::Config)?;
+        }
         let lib = Library::load().map_err(StartError::Library)?;
         let plan = ShardPlan::for_config(&cfg);
 
@@ -137,14 +155,16 @@ impl Engine {
                 index,
                 filter,
                 handle,
-                stats: Stats::default(),
+                stats: Stats::new(strategy.profiles.len()),
             }));
         }
 
         // Хендлы держат собственные ссылки на библиотеку, пока живы.
         let shared = Arc::new(Shared {
             cfg,
-            lists,
+            strategy,
+            autolist,
+            on_event,
             workers,
             failed: AtomicBool::new(false),
             first_error: Mutex::new(None),
@@ -269,11 +289,20 @@ fn run_worker(shared: Arc<Shared>, slot: Arc<WorkerSlot>) {
     // Если поток свернётся паникой, сторож остановит остальной движок.
     let guard = FailOnDrop {
         shared: Arc::clone(&shared),
-        index: slot.index,
         armed: true,
     };
-    let result =
-        crate::worker::Worker::new(&slot.handle, &shared.lists, &shared.cfg, &slot.stats).run();
+    let worker = crate::worker::Worker::new(
+        &slot.handle,
+        &shared.strategy,
+        shared.autolist.as_deref(),
+        &shared.cfg,
+        &slot.stats,
+        &shared.on_event,
+    );
+    let result: Result<(), String> = match worker {
+        Ok(mut worker) => worker.run().map_err(|error| error.to_string()),
+        Err(error) => Err(format!("не удалось подготовить воркера: {error}")),
+    };
     guard.disarm();
     if let Err(error) = result {
         shared.fail(format!("воркер {}: {error}", slot.index));
@@ -283,7 +312,6 @@ fn run_worker(shared: Arc<Shared>, slot: Arc<WorkerSlot>) {
 /// Останавливает движок, если воркер завершился, не сняв сторож.
 struct FailOnDrop {
     shared: Arc<Shared>,
-    index: usize,
     armed: bool,
 }
 
@@ -296,8 +324,7 @@ impl FailOnDrop {
 impl Drop for FailOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.shared
-                .fail(format!("воркер {} завершился аварийно", self.index));
+            self.shared.fail("воркер завершился аварийно".to_owned());
         }
     }
 }
@@ -312,7 +339,21 @@ mod tests {
             batch: 0,
             ..Config::default()
         };
-        let engine = Engine::start(cfg, Arc::new(Lists::default()));
+        let strategy = Strategy::from_options(
+            "тест",
+            None,
+            None,
+            vec![crate::config::PortRange::single(443)],
+            false,
+            Vec::new(),
+            crate::config::DesyncConfig::default(),
+        );
+        let engine = Engine::start(
+            cfg,
+            Arc::new(strategy),
+            None,
+            Arc::new(|_: String| {}),
+        );
         assert!(matches!(engine, Err(StartError::Config(_))));
     }
 }

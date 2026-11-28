@@ -27,14 +27,22 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
     let record_len = u16_at(header, 3)? as usize;
     let fragment = payload.get(5..)?;
     let fragment = &fragment[..fragment.len().min(record_len)];
+    handshake_sni(fragment)
+}
+
+/// Возвращает имя хоста (SNI) из сообщения рукопожатия в начале `message`.
+///
+/// Так ClientHello лежит в кадре CRYPTO пакета QUIC — без заголовка записи.
+/// Усечённое сообщение разбирается до места усечения.
+pub fn handshake_sni(message: &[u8]) -> Option<&[u8]> {
     // Заголовок сообщения рукопожатия: тип, длина в трёх байтах.
-    let handshake = fragment.get(..4)?;
+    let handshake = message.get(..4)?;
     if handshake[0] != HANDSHAKE_CLIENT_HELLO {
         return None;
     }
     let handshake_len =
         ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | handshake[3] as usize;
-    let body = fragment.get(4..)?;
+    let body = message.get(4..)?;
     let body = &body[..body.len().min(handshake_len)];
 
     let mut cur = Cursor { rest: body };
@@ -51,6 +59,19 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
         }
     }
     None
+}
+
+/// Длина записи рукопожатия, начинающейся с ClientHello, если запись не
+/// поместилась в сегмент целиком: её придётся собрать из следующих сегментов.
+///
+/// Браузеры шлют ClientHello крупнее сегмента — с постквантовым обменом он
+/// занимает около 1,8 КБ, и имя хоста лежит в конце.
+pub fn record_need(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 6 || payload[0] != CONTENT_HANDSHAKE || payload[1] != 3 || payload[5] != HANDSHAKE_CLIENT_HELLO {
+        return None;
+    }
+    let total = 5 + usize::from(u16_at(payload, 3)?);
+    (total > payload.len()).then_some(total)
 }
 
 fn host_name(data: &[u8]) -> Option<&[u8]> {
@@ -165,6 +186,28 @@ mod tests {
         // А если отрезан хвост после имени — имя всё ещё извлекается.
         let full = client_hello_sni(&hello).unwrap();
         assert_eq!(full, SNI);
+    }
+
+    #[test]
+    fn incomplete_record_asks_for_reassembly() {
+        let hello = testutil::client_hello("www.example.com", 1800);
+        let need = record_need(&hello[..100]).expect("запись не поместилась в сто байт");
+        assert_eq!(need, hello.len());
+        assert_eq!(record_need(&hello), None, "целая запись не требует сборки");
+        // Не ClientHello или усечён заголовок.
+        let mut other = hello.clone();
+        other[5] = 0x02;
+        assert_eq!(record_need(&other[..100]), None);
+        assert_eq!(record_need(&hello[..5]), None);
+    }
+
+    #[test]
+    fn handshake_form_is_read_without_record_header() {
+        // Так ClientHello лежит в кадре CRYPTO пакета QUIC: сообщение без заголовка записи.
+        let hello = testutil::client_hello("www.example.com", 0);
+        assert_eq!(handshake_sni(&hello[5..]), Some(SNI));
+        assert_eq!(handshake_sni(&hello), None, "с заголовком записи сообщение не начинается");
+        assert_eq!(handshake_sni(&hello[5..40]), None);
     }
 
     #[test]
