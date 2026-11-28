@@ -9,8 +9,17 @@
 # test-signed drivers need Secure Boot off anyway. With Secure Boot off a
 # generation 2 VM asks for a key press before booting the DVD - run
 # Send-VMKey.ps1 right after this script.
+#
+# The VM goes to the LAN bridge by default (New-LanBridge.ps1): bypass checks
+# need it. Pass -SwitchName 'Default Switch' to put the VM behind NAT instead.
+
+param([string]$SwitchName = 'LAN-Bridge')
 
 $ErrorActionPreference = 'Stop'
+
+if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
+    throw "Switch '$SwitchName' does not exist. Run New-LanBridge.ps1 first."
+}
 
 $vmName = 'WinDivert-Test'
 $root   = 'E:\VMs\TestWinDivert'
@@ -33,9 +42,9 @@ if ($defaults.VirtualHardDiskPath -ne 'E:\VMs' -or $defaults.VirtualMachinePath 
 }
 New-Item -ItemType Directory -Force -Path "$root\Snapshots" | Out-Null
 
-# 2. The VM: generation 2 (UEFI), 4 GB, 4 vCPU, dynamic 40 GB disk, Default Switch (NAT).
+# 2. The VM: generation 2 (UEFI), 4 GB, 4 vCPU, dynamic 40 GB disk, on $SwitchName.
 New-VM -Name $vmName -Generation 2 -Path $root -MemoryStartupBytes 4GB `
-    -NewVHDPath $disk -NewVHDSizeBytes 40GB -SwitchName 'Default Switch' | Out-Null
+    -NewVHDPath $disk -NewVHDSizeBytes 40GB -SwitchName $SwitchName | Out-Null
 Set-VMMemory -VMName $vmName -StartupBytes 4GB -DynamicMemoryEnabled $false
 Set-VMProcessor -VMName $vmName -Count 4
 Set-VM -Name $vmName -SnapshotFileLocation "$root\Snapshots" `
