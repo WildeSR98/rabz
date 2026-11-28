@@ -12,7 +12,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabz::config::Config;
+use rabz::config::{Config, DesyncConfig};
+use rabz::desync::IpIdMode;
 use rabz::engine::{Engine, WorkerReport};
 use rabz::lists::{HostList, IpSet, Lists};
 use rabz::shard::ShardPlan;
@@ -38,12 +39,16 @@ rabz — движок обхода DPI
   --queue-length N      длина очереди хендла, 32..=16384 (по умолчанию 16384)
   --queue-time N        время жизни пакета в очереди, мс, 100..=16000 (по умолчанию 2000)
   --queue-size N        объём очереди хендла, байт, 65535..=33554432 (по умолчанию максимум)
-  --ttl N               TTL фейка IPv4 (по умолчанию 7)
-  --ttl6 N              Hop Limit фейка IPv6 (по умолчанию 7)
-  --repeats N           фейков на пакет, 0..=16 (по умолчанию 1)
-  --seq-offset N        сдвиг номера последовательности фейка (по умолчанию 0)
-  --fake-len N          байт нагрузки во фейке, 0 — вся (по умолчанию 0)
-  --split-pos N         позиция разреза, 0 — без разреза (по умолчанию 0)
+  --fake FILE|original   файл с содержимым фейка (можно несколько) либо копия запроса
+  --repeats N            сколько раз отправить каждый фейк, 0..=16 (по умолчанию 1)
+  --fake-ttl N           TTL фейка, 0 — как у запроса (по умолчанию 7)
+  --fake-seq-offset N    сдвиг номера последовательности фейка (по умолчанию 0)
+  --fake-len N           байт нагрузки во фейке-копии, 0 — весь (по умолчанию 0)
+  --fooling ts           фейк уходит с TSval, сдвинутым назад, и сервер его отбрасывает
+  --split-pos LIST       позиции разреза через запятую, например 1; без — не резать
+  --seqovl N             перекрытие номера последовательности первого сегмента (по умолчанию 0)
+  --seqovl-pattern FILE  шаблон перекрытия; без него — нули
+  --ip-id seq|zero       идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
   --cache-bits N        логарифм числа ячеек кэша воркера (по умолчанию 12)
   --priority N          приоритет хендлов WinDivert, −30000..=30000 (по умолчанию 0)
   --duration N          секунд работы, затем штатная остановка; 0 — до Ctrl+C (по умолчанию 0)
@@ -56,6 +61,12 @@ struct Options {
     cfg: Config,
     /// Секунд работы до штатной остановки; 0 — до Ctrl+C.
     duration_secs: u64,
+    /// Фейки берутся из самих запросов (`--fake original`).
+    original_fake: bool,
+    /// Длина перекрытия первого сегмента разреза.
+    seqovl: usize,
+    /// Шаблон перекрытия из файла.
+    seqovl_pattern: Option<Vec<u8>>,
 }
 
 fn main() -> ExitCode {
@@ -85,6 +96,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         ipsets: Vec::new(),
         cfg: Config::default(),
         duration_secs: 0,
+        original_fake: false,
+        seqovl: 0,
+        seqovl_pattern: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -105,12 +119,49 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--queue-length" => cfg.queue.length = number(args, &mut i, flag)?,
             "--queue-time" => cfg.queue.time_ms = number(args, &mut i, flag)?,
             "--queue-size" => cfg.queue.size_bytes = number(args, &mut i, flag)?,
-            "--ttl" => cfg.fake.ttl_v4 = number(args, &mut i, flag)?,
-            "--ttl6" => cfg.fake.ttl_v6 = number(args, &mut i, flag)?,
-            "--repeats" => cfg.fake.repeats = number(args, &mut i, flag)?,
-            "--seq-offset" => cfg.fake.tcp_seq_offset = number(args, &mut i, flag)?,
-            "--fake-len" => cfg.fake.payload_len = number(args, &mut i, flag)?,
-            "--split-pos" => cfg.split_pos = number(args, &mut i, flag)?,
+            "--fake" => {
+                let what = value(args, &mut i, flag)?;
+                if what == "original" {
+                    opts.original_fake = true;
+                } else {
+                    let bytes = std::fs::read(what)
+                        .map_err(|error| format!("не удалось прочитать фейк {what}: {error}"))?;
+                    cfg.desync.fake_blobs.push(bytes);
+                }
+            }
+            "--repeats" => cfg.desync.fake_repeats = number(args, &mut i, flag)?,
+            // Ноль — TTL как у запроса.
+            "--fake-ttl" => {
+                let ttl: u8 = number(args, &mut i, flag)?;
+                cfg.desync.fake_ttl = (ttl != 0).then_some(ttl);
+            }
+            "--fake-seq-offset" => {
+                cfg.desync.fake_seq_offset = number(args, &mut i, flag)?;
+            }
+            "--fake-len" => cfg.desync.fake_len = number(args, &mut i, flag)?,
+            "--fooling" => {
+                let what = value(args, &mut i, flag)?;
+                if what != "ts" {
+                    return Err(format!("неизвестное дурение «{what}»: есть только ts"));
+                }
+                cfg.desync.fooling_ts = true;
+            }
+            "--split-pos" => cfg.desync.split_positions = numbers(args, &mut i, flag)?,
+            "--seqovl" => opts.seqovl = number(args, &mut i, flag)?,
+            "--seqovl-pattern" => {
+                let file = value(args, &mut i, flag)?;
+                let pattern = std::fs::read(file)
+                    .map_err(|error| format!("не удалось прочитать шаблон {file}: {error}"))?;
+                opts.seqovl_pattern = Some(pattern);
+            }
+            "--ip-id" => {
+                let what = value(args, &mut i, flag)?;
+                cfg.desync.ip_id = match what {
+                    "seq" => IpIdMode::Seq,
+                    "zero" => IpIdMode::Zero,
+                    _ => return Err(format!("неизвестный режим ip_id «{what}»: seq или zero")),
+                };
+            }
             "--cache-bits" => cfg.cache_bits = number(args, &mut i, flag)?,
             "--priority" => cfg.priority = number(args, &mut i, flag)?,
             "--duration" => opts.duration_secs = number(args, &mut i, flag)?,
@@ -118,8 +169,33 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         }
         i += 1;
     }
+    if opts.original_fake && !opts.cfg.desync.fake_blobs.is_empty() {
+        return Err("--fake original нельзя смешивать с файлами фейков".to_owned());
+    }
+    if opts.seqovl > 0 && opts.cfg.desync.split_positions.is_empty() {
+        return Err("--seqovl задано без --split-pos: перекрытие относится к разрезу".to_owned());
+    }
+    let pattern = opts.seqovl_pattern.as_deref().unwrap_or(&[]);
+    opts.cfg.desync.split_overlap = DesyncConfig::overlap_from(pattern, opts.seqovl);
     opts.cfg.validate()?;
     Ok(opts)
+}
+
+/// Список чисел через запятую.
+fn numbers(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<usize>, String> {
+    let text = value(args, i, flag)?;
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let number: usize = part
+            .parse()
+            .map_err(|_| format!("после «{flag}» должно быть число, а идёт «{part}»"))?;
+        values.push(number);
+    }
+    Ok(values)
 }
 
 /// Значение параметра — следующий аргумент.
@@ -353,16 +429,36 @@ fn cmd_run(args: &[String]) -> u8 {
         lists.hostlist.len(),
         lists.ipset.len()
     );
-    println!(
-        "Воздействия: фейк ×{} с TTL {} (IPv4) / {} (IPv6), разрез: {}",
-        opts.cfg.fake.repeats,
-        opts.cfg.fake.ttl_v4,
-        opts.cfg.fake.ttl_v6,
-        if opts.cfg.split_pos == 0 {
-            "выключен".to_owned()
+    let d = &opts.cfg.desync;
+    let fakes = if d.fake_blobs.is_empty() {
+        format!("копия запроса ×{}", d.fake_repeats)
+    } else {
+        format!("{} файл(ов) ×{}", d.fake_blobs.len(), d.fake_repeats)
+    };
+    let ttl = match d.fake_ttl {
+        Some(ttl) => ttl.to_string(),
+        None => "как у запроса".to_owned(),
+    };
+    let split = if d.split_positions.is_empty() {
+        "выключен".to_owned()
+    } else {
+        let positions = d
+            .split_positions
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let overlap = if d.split_overlap.is_empty() {
+            String::new()
         } else {
-            format!("{} байт", opts.cfg.split_pos)
-        }
+            format!(", перекрытие {} байт", d.split_overlap.len())
+        };
+        format!("{positions}{overlap}")
+    };
+    let fooling = if d.fooling_ts { "вкл" } else { "выкл" };
+    println!(
+        "Воздействия: фейки — {fakes}, TTL фейка {ttl}, дурение по таймштампу {fooling}, ip_id {:?}; разрез: {split}",
+        d.ip_id
     );
 
     let engine = match Engine::start(opts.cfg, Arc::new(lists)) {
@@ -410,12 +506,13 @@ fn cmd_run(args: &[String]) -> u8 {
         totals.splits
     );
     println!(
-        "Кэш: попаданий {} из {} ({:.1}%), потеряно {}, ошибок {}",
+        "Кэш: попаданий {} из {} ({:.1}%), потеряно {}, ошибок {}, фейки без таймштампа {}",
         totals.cache_hits,
         totals.cache_hits + totals.cache_misses,
         100.0 * ratio(totals.cache_hits, totals.cache_hits + totals.cache_misses),
         totals.dropped,
-        totals.errors
+        totals.errors,
+        totals.fakes_skipped
     );
     let max = outcome
         .workers

@@ -110,13 +110,25 @@ fn push_ipv6(pkt: &mut Vec<u8>, src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, p
     pkt.extend_from_slice(&dst.octets());
 }
 
-fn push_tcp(pkt: &mut Vec<u8>, sport: u16, dport: u16, seq: u32, psh: bool, payload: &[u8]) {
+/// `options` — TCP-опции; их длина должна быть кратна четырём.
+fn push_tcp(
+    pkt: &mut Vec<u8>,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    psh: bool,
+    options: &[u8],
+    payload: &[u8],
+) {
+    assert_eq!(options.len() % 4, 0, "TCP-опции дополняются до слова");
+    let offset = ((20 + options.len()) / 4) as u8;
     pkt.extend_from_slice(&sport.to_be_bytes());
     pkt.extend_from_slice(&dport.to_be_bytes());
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(&1u32.to_be_bytes());
-    pkt.extend_from_slice(&[0x50, if psh { 0x18 } else { 0x10 }]);
+    pkt.extend_from_slice(&[offset << 4, if psh { 0x18 } else { 0x10 }]);
     pkt.extend_from_slice(&[0xF0, 0xF0, 0, 0, 0, 0]);
+    pkt.extend_from_slice(options);
     pkt.extend_from_slice(payload);
 }
 
@@ -174,7 +186,32 @@ pub fn tcp_ipv4(
 ) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(40 + payload.len());
     push_ipv4(&mut pkt, src, dst, packet::PROTO_TCP, 20 + payload.len());
-    push_tcp(&mut pkt, sport, dport, seq, psh, payload);
+    push_tcp(&mut pkt, sport, dport, seq, psh, &[], payload);
+    fix_checksums(&mut pkt);
+    pkt
+}
+
+/// Пакет IPv4 + TCP с опцией Timestamps (`NOP, NOP, Timestamps`).
+///
+/// Так выглядит сегмент, когда на клиенте включены TCP-таймштампы.
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_ipv4_with_timestamp(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    tsval: u32,
+    tsecr: u32,
+    psh: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(52 + payload.len());
+    push_ipv4(&mut pkt, src, dst, packet::PROTO_TCP, 32 + payload.len());
+    let mut options = vec![1, 1, 8, 10];
+    options.extend_from_slice(&tsval.to_be_bytes());
+    options.extend_from_slice(&tsecr.to_be_bytes());
+    push_tcp(&mut pkt, sport, dport, seq, psh, &options, payload);
     fix_checksums(&mut pkt);
     pkt
 }
@@ -187,7 +224,7 @@ pub fn tcp_ipv6(payload: &[u8]) -> Vec<u8> {
     push_ipv6(&mut pkt, src, dst, 0, 8 + 20 + payload.len());
     // Hop-by-Hop из 8 байт: следующий заголовок TCP, опция PadN на 4 байта.
     pkt.extend_from_slice(&[packet::PROTO_TCP, 0, 1, 4, 0, 0, 0, 0]);
-    push_tcp(&mut pkt, 51_000, 443, 7, true, payload);
+    push_tcp(&mut pkt, 51_000, 443, 7, true, &[], payload);
     fix_checksums(&mut pkt);
     pkt
 }

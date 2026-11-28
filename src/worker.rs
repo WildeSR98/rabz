@@ -5,10 +5,17 @@
 //! потоку и выделяется один раз до входа в цикл. В цикле нет ни аллокаций, ни
 //! блокировок: пакеты, которые не нужно менять, возвращаются в ядро прямо из
 //! буфера приёма, без копирования.
+//!
+//! Запрос из листа превращается в серию пакетов: фейки (каждый — `fake_repeats`
+//! раз), затем части разреза с перекрытием у первой. Так же раскладывает
+//! запрос классический zapret.
 
-use crate::config::{BATCH_MAX, Config, FakeConfig, MAX_REPEATS};
+use crate::config::{
+    BATCH_MAX, Config, DesyncConfig, MAX_FAKE_FILES, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP,
+    MAX_SPLIT_POSITIONS,
+};
 use crate::decide::{Action, Decider};
-use crate::desync;
+use crate::desync::{self, MAX_SPLIT_PARTS};
 use crate::lists::Lists;
 use crate::packet::{self, Packet};
 use crate::stats::Stats;
@@ -17,14 +24,33 @@ use crate::windivert::{Address, Error, Handle, MTU_MAX, Received};
 /// Бюджет на типичный пакет при расчёте размеров буферов; более крупные пакеты
 /// просто отправляются раньше.
 const PACKET_CELL: usize = 1600;
-
-/// Максимум пакетов, которые может породить один входящий: фейки и две части разреза.
-const MAX_OUTPUTS_PER_PACKET: usize = MAX_REPEATS as usize + 2;
+/// Бюджет на заголовки IP и TCP в одном пакете: IPv4 с опциями и TCP с опциями.
+const HEADER_CELL: usize = 60;
 
 /// Столько ошибок приёма подряд считаем неисправимыми.
 const MAX_RECV_ERRORS: u32 = 64;
 /// Столько неудач возврата подряд считаем неисправимыми.
 const MAX_SEND_FAILURES: u32 = 8;
+
+/// Сколько пакетов может породить один входящий в худшем случае: фейки,
+/// части разреза и сам пакет.
+fn max_outputs_per_packet(cfg: &Config) -> usize {
+    let d = &cfg.desync;
+    let sources = d.fake_blobs.len().clamp(1, MAX_FAKE_FILES);
+    let fakes = usize::from(d.fake_repeats).clamp(0, MAX_FAKES) * sources;
+    1 + fakes + (d.split_positions.len().min(MAX_SPLIT_POSITIONS) + 1)
+}
+
+/// Сколько байт займёт вывод одного пакета в худшем случае.
+fn worst_output_bytes(cfg: &Config) -> usize {
+    let d = &cfg.desync;
+    let sources = d.fake_blobs.len().clamp(1, MAX_FAKE_FILES);
+    let fakes = usize::from(d.fake_repeats).clamp(0, MAX_FAKES) * sources;
+    fakes * (HEADER_CELL + MAX_FAKE_LEN)
+        + MAX_SPLIT_PARTS * HEADER_CELL
+        + d.split_overlap.len().min(MAX_OVERLAP)
+        + MTU_MAX
+}
 
 /// Состояние одного воркера.
 pub(crate) struct Worker<'a> {
@@ -59,12 +85,15 @@ impl<'a> Worker<'a> {
         stats: &'a Stats,
     ) -> Self {
         let batch = cfg.batch;
-        let per_packet = 2 + usize::from(cfg.fake.repeats);
         // Меньше MTU_MAX буфер делать нельзя: пакет, не влезший в буфер, теряется.
         let recv_len = MTU_MAX.max(batch * PACKET_CELL);
         // Пачка отправки вмещает весь вывод любого одного пакета, поэтому
         // отправка никогда не разрывается посреди пакета.
-        let send_len = (per_packet * MTU_MAX).max(batch * per_packet * PACKET_CELL);
+        let send_len = worst_output_bytes(cfg)
+            .max(batch * max_outputs_per_packet(cfg) * PACKET_CELL)
+            .max(MTU_MAX);
+        // С запасом на приставку перекрытия и заголовки.
+        let scratch_len = MTU_MAX + HEADER_CELL + MAX_OVERLAP;
         Self {
             handle,
             cfg,
@@ -75,7 +104,7 @@ impl<'a> Worker<'a> {
                 decider: Decider::new(lists, cfg.tcp_ipset, cfg.udp_ipset, cfg.cache_bits),
                 send_buf: vec![0; send_len].into_boxed_slice(),
                 send_addr: vec![Address::default(); BATCH_MAX].into_boxed_slice(),
-                scratch: vec![0; MTU_MAX].into_boxed_slice(),
+                scratch: vec![0; scratch_len].into_boxed_slice(),
                 cache_marks: (0, 0),
             },
             recv_errors: 0,
@@ -166,8 +195,8 @@ impl<'a> Worker<'a> {
 
         let mut sender = Sender::new(
             handle,
-            &cfg.fake,
-            cfg.split_pos,
+            &cfg.desync,
+            max_outputs_per_packet(cfg),
             stats,
             &mut hot.send_buf,
             &mut hot.send_addr,
@@ -250,8 +279,8 @@ impl SendBatch<'_> {
 /// Отправка для одной принятой пачки: следит, что и чем возвращать в ядро.
 struct Sender<'a> {
     handle: &'a Handle,
-    fake: &'a FakeConfig,
-    split_pos: usize,
+    desync: &'a DesyncConfig,
+    max_outputs: usize,
     stats: &'a Stats,
     out: SendBatch<'a>,
     scratch: &'a mut [u8],
@@ -261,8 +290,8 @@ struct Sender<'a> {
 impl<'a> Sender<'a> {
     fn new(
         handle: &'a Handle,
-        fake: &'a FakeConfig,
-        split_pos: usize,
+        desync: &'a DesyncConfig,
+        max_outputs: usize,
         stats: &'a Stats,
         send_buf: &'a mut [u8],
         send_addr: &'a mut [Address],
@@ -270,8 +299,8 @@ impl<'a> Sender<'a> {
     ) -> Self {
         Self {
             handle,
-            fake,
-            split_pos,
+            desync,
+            max_outputs,
             stats,
             out: SendBatch {
                 buf: send_buf,
@@ -292,7 +321,7 @@ impl<'a> Sender<'a> {
     fn must_flush_before(&self, need: usize) -> bool {
         let bytes = self.out.buf.len() - self.out.len < need;
         // Ядро принимает не больше BATCH_MAX адресов за вызов.
-        let packets = self.out.count + MAX_OUTPUTS_PER_PACKET > BATCH_MAX;
+        let packets = self.out.count + self.max_outputs > BATCH_MAX;
         bytes || packets
     }
 
@@ -321,8 +350,8 @@ impl<'a> Sender<'a> {
         }
     }
 
-    /// Сколько байт займёт вывод для пакета в худшем случае: фейки, обе части
-    /// разреза и повторённые в каждой копии заголовки.
+    /// Сколько байт займёт вывод для пакета в худшем случае: фейки, части
+    /// разреза с перекрытием, повторённые в каждой копии заголовки.
     fn output_size(&self, action: Action, pkt_bytes: &[u8]) -> usize {
         let Action::Desync { quic } = action else {
             return pkt_bytes.len();
@@ -331,19 +360,29 @@ impl<'a> Sender<'a> {
             return pkt_bytes.len();
         };
         let payload = pkt_bytes.len() - header;
-        let cut = if self.fake.payload_len == 0 {
-            payload
+        let d = self.desync;
+        let fakes = usize::from(d.fake_repeats);
+        let fakes_bytes = if d.fake_blobs.is_empty() {
+            let cut = if d.fake_len == 0 {
+                payload
+            } else {
+                d.fake_len.min(payload)
+            };
+            fakes * (header + cut)
         } else {
-            self.fake.payload_len.min(payload)
+            fakes
+                * d.fake_blobs
+                    .iter()
+                    .map(|blob| header + blob.len())
+                    .sum::<usize>()
         };
-        let fake_len = header + cut;
-        let real = if !quic && self.split_pos > 0 && self.split_pos < payload {
-            // Разрез повторяет заголовки во второй части.
-            pkt_bytes.len() + header
+        let real = if !quic && !d.split_positions.is_empty() {
+            // Каждая часть повторяет заголовки; первая несёт ещё перекрытие.
+            (d.split_positions.len() + 1) * header + d.split_overlap.len() + payload
         } else {
             pkt_bytes.len()
         };
-        usize::from(self.fake.repeats) * fake_len + real
+        fakes_bytes + real
     }
 
     /// Пишет в пачку отправки всё, что нужно для пакета: фейки, разрез, сам пакет.
@@ -351,29 +390,40 @@ impl<'a> Sender<'a> {
         let Some(pkt) = Packet::parse(pkt_bytes) else {
             return self.out.push(self.handle, pkt_bytes, addr);
         };
-        if let Action::Desync { quic } = action {
-            let fake = if quic {
-                desync::fake_udp(&pkt, self.fake)
+        let Action::Desync { quic } = action else {
+            return self.out.push(self.handle, pkt_bytes, addr);
+        };
+        let d = self.desync;
+        // Счётчик сгенерированных пакетов серии: по нему назначается ip_id.
+        let mut generated = 0u32;
+
+        let fakes = usize::from(d.fake_repeats);
+        if fakes > 0 {
+            // Дурение по таймштампу — только для TCP и только при опции Timestamps.
+            if quic || desync::fakes_possible(d, &pkt) {
+                for blob in desync::fake_sources(d) {
+                    for _ in 0..fakes {
+                        let ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
+                        self.push_copy(&pkt, desync::fake(&pkt, d, blob, ip_id), addr)?;
+                        Stats::add(&self.stats.fakes, 1);
+                        generated += 1;
+                    }
+                }
             } else {
-                desync::fake_tcp(&pkt, self.fake)
-            };
-            if let Some(rewrite) = fake {
-                for _ in 0..self.fake.repeats {
-                    self.push_copy(&pkt, rewrite, addr)?;
-                    Stats::add(&self.stats.fakes, 1);
-                }
+                Stats::add(&self.stats.fakes_skipped, 1);
             }
-            if !quic && self.split_pos > 0 {
-                let split = (
-                    desync::split_first(&pkt, self.split_pos),
-                    desync::split_second(&pkt, self.split_pos),
-                );
-                if let (Some(first), Some(second)) = split {
-                    self.push_copy(&pkt, first, addr)?;
-                    self.push_copy(&pkt, second, addr)?;
-                    Stats::add(&self.stats.splits, 1);
-                    return Ok(());
+        }
+
+        if !quic {
+            let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
+            if let Some(count) = desync::multisplit(&pkt, d, &mut parts) {
+                for part in &mut parts[..count] {
+                    part.ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
+                    self.push_copy(&pkt, *part, addr)?;
+                    generated += 1;
                 }
+                Stats::add(&self.stats.splits, 1);
+                return Ok(());
             }
         }
         self.out.push(self.handle, pkt_bytes, addr)

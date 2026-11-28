@@ -26,6 +26,9 @@ pub struct Stats {
     pub cache_hits: AtomicU64,
     /// Промахи локального кэша вердиктов.
     pub cache_misses: AtomicU64,
+    /// Запросы, по которым фейки не отправлены: дурение по таймштампу
+    /// требует опции Timestamps, а в сегменте её нет.
+    pub fakes_skipped: AtomicU64,
 }
 
 impl Stats {
@@ -46,6 +49,7 @@ impl Stats {
             errors: self.errors.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            fakes_skipped: self.fakes_skipped.load(Ordering::Relaxed),
         }
     }
 }
@@ -62,6 +66,7 @@ pub struct StatsSnapshot {
     pub errors: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    pub fakes_skipped: u64,
 }
 
 impl StatsSnapshot {
@@ -77,6 +82,7 @@ impl StatsSnapshot {
             errors: self.errors + other.errors,
             cache_hits: self.cache_hits + other.cache_hits,
             cache_misses: self.cache_misses + other.cache_misses,
+            fakes_skipped: self.fakes_skipped + other.fakes_skipped,
         }
     }
 }
