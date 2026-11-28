@@ -1,0 +1,36 @@
+[package]
+name = "rabz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "Движок обхода DPI: перехват пакетов через WinDivert, листы, воздействия"
+license = "MIT"
+publish = false
+
+[lib]
+name = "rabz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rabz"
+path = "src/bin/rabz.rs"
+
+[features]
+# Построители пакетов и генераторы списков для тестов и бенчмарков.
+testutil = []
+
+[dependencies]
+# Зависимостей в рантайме нет: горячий путь — только std.
+# Привязки к WinDivert.dll лежат в src/windivert и грузятся во время выполнения.
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+rabz = { path = ".", features = ["testutil"] }
+
+[[bench]]
+name = "lookup"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
