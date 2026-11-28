@@ -1,0 +1,6 @@
+# Исполняемый файл самодостаточен: среда выполнения C вкомпилирована статически,
+# поэтому rabz.exe стартует на чистой Windows без Visual C++ Redistributable.
+# Без этого exe зависит от VCRUNTIME140.dll (проверено на чистой ВМ: 0xC0000135).
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

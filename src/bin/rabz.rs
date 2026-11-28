@@ -46,6 +46,7 @@ rabz — движок обхода DPI
   --split-pos N         позиция разреза, 0 — без разреза (по умолчанию 0)
   --cache-bits N        логарифм числа ячеек кэша воркера (по умолчанию 12)
   --priority N          приоритет хендлов WinDivert, −30000..=30000 (по умолчанию 0)
+  --duration N          секунд работы, затем штатная остановка; 0 — до Ctrl+C (по умолчанию 0)
 ";
 
 /// Настройки и файлы листов, взятые из аргументов командной строки.
@@ -53,6 +54,8 @@ struct Options {
     hostlists: Vec<PathBuf>,
     ipsets: Vec<PathBuf>,
     cfg: Config,
+    /// Секунд работы до штатной остановки; 0 — до Ctrl+C.
+    duration_secs: u64,
 }
 
 fn main() -> ExitCode {
@@ -81,6 +84,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         hostlists: Vec::new(),
         ipsets: Vec::new(),
         cfg: Config::default(),
+        duration_secs: 0,
     };
     let mut i = 0;
     while i < args.len() {
@@ -109,6 +113,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--split-pos" => cfg.split_pos = number(args, &mut i, flag)?,
             "--cache-bits" => cfg.cache_bits = number(args, &mut i, flag)?,
             "--priority" => cfg.priority = number(args, &mut i, flag)?,
+            "--duration" => opts.duration_secs = number(args, &mut i, flag)?,
             other => return Err(format!("неизвестный параметр «{other}»")),
         }
         i += 1;
@@ -368,11 +373,21 @@ fn cmd_run(args: &[String]) -> u8 {
     if !ctrl_c.is_installed() {
         eprintln!("Ctrl+C не перехватывается: остановка — закрытием окна.");
     }
-    println!("Движок запущен. Для остановки нажмите Ctrl+C.");
+    let deadline =
+        (opts.duration_secs > 0).then(|| Instant::now() + Duration::from_secs(opts.duration_secs));
+    if deadline.is_some() {
+        println!(
+            "Движок запущен на {} с, затем остановится сам.",
+            opts.duration_secs
+        );
+    } else {
+        println!("Движок запущен. Для остановки нажмите Ctrl+C.");
+    }
 
     let mut previous: Vec<WorkerReport> = Vec::new();
     let mut last = Instant::now();
-    while !rabz::console::stop_requested() && !engine.is_failed() {
+    let not_yet = |deadline: Option<Instant>| deadline.is_none_or(|at| Instant::now() < at);
+    while !rabz::console::stop_requested() && !engine.is_failed() && not_yet(deadline) {
         std::thread::sleep(Duration::from_millis(250));
         if last.elapsed() >= Duration::from_secs(5) {
             let now = engine.stats();
@@ -395,8 +410,9 @@ fn cmd_run(args: &[String]) -> u8 {
         totals.splits
     );
     println!(
-        "Кэш: попаданий {}, промахов ({:.1}%), потеряно {}, ошибок {}",
+        "Кэш: попаданий {} из {} ({:.1}%), потеряно {}, ошибок {}",
         totals.cache_hits,
+        totals.cache_hits + totals.cache_misses,
         100.0 * ratio(totals.cache_hits, totals.cache_hits + totals.cache_misses),
         totals.dropped,
         totals.errors
@@ -448,7 +464,7 @@ fn print_rates(now: &[WorkerReport], previous: &[WorkerReport], window: Duration
         (field(&total) - field(&before)) as f64 / window.as_secs_f64().max(0.001)
     };
     println!(
-        "{:>8.0} пакет/с  {:>8.0} отпр/с  {:>6.0} фейк/с  {:>5.0} разр/с  кэш {:>5.1}%  потеряно {}  ошибок {}",
+        "{:>8.0} пакет/с  {:>8.0} отпр/с  {:>6.0} фейк/с  {:>5.0} разр/с  кэш {:>5.1}% попаданий  потеряно {}  ошибок {}",
         per_sec(|stats| stats.recv),
         per_sec(|stats| stats.sent),
         per_sec(|stats| stats.fakes),
@@ -457,4 +473,25 @@ fn print_rates(now: &[WorkerReport], previous: &[WorkerReport], window: Duration
         total.dropped,
         total.errors
     );
+    // По шардам: видно, что ядро раскладывает пакеты по хендлам, а не валит всё в один.
+    if now.len() > 1 {
+        let window_recv = total.recv - before.recv;
+        let shares: Vec<String> = now
+            .iter()
+            .map(|worker| {
+                let got = worker.stats.recv.saturating_sub(
+                    previous
+                        .iter()
+                        .find(|old| old.index == worker.index)
+                        .map_or(0, |old| old.stats.recv),
+                );
+                format!("{}:{}", worker.index, got)
+            })
+            .collect();
+        println!(
+            "         по шардам (пакетов за интервал): {}  всего {}",
+            shares.join("  "),
+            window_recv
+        );
+    }
 }
