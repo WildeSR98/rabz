@@ -2,22 +2,34 @@
 # том порядке, в каком их запускает служба zapret на машине разработки
 # (снимок командной строки winws.exe от 28.11.2026, ядро zapret v72.9).
 #
-# Файл кладётся рядом с папками сборки `lists\` и `bin\` — или задайте их
-# расположение в секции [files]. Пути ниже считаются от этой папки.
+# Листы (имена файлов) ищутся в папке листов движка — её задаёт пункт `lists`
+# в rabz.toml; без него это папка `lists` от `base`. Заготовки фейков `bin\…`
+# считаются от `base`: в архиве стратегии лежат в папке `strategies\`, а `bin\`
+# и `lists\` — на уровень выше, поэтому base = "..".
 
 name = "zapret-discord-youtube-1.10.4"
 
 [files]
-base = "."
+base = ".."
+
+# Детектор: три неудачи подряд, каждая не позже чем через 60 с после предыдущей,
+# — и имя хоста попадает в автолист (файл в папке листов). Ведёт автолист
+# профиль «domain» ниже: хосты вне листов на портах 80 и 443 он пропускает, пока
+# они открываются, и обрабатывает, когда они попали в автолист.
+[detector]
+fail-threshold = 3
+fail-window = 60
+retrans-threshold = 3
+autolist = "list-auto.txt"
 
 # 1. QUIC по хостлисту: общие домены и домены пользователя, минус исключения.
 [[profile]]
 name = "quic-hostlist"
 proto = "udp"
 ports = [443]
-hostlist = ["lists/list-general.txt", "lists/list-general-user.txt"]
-hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+hostlist = ["list-general.txt", "list-general-user.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
 [profile.desync]
 mode = ["fake"]
@@ -58,7 +70,7 @@ fooling = ["ts"]
 name = "youtube"
 proto = "tcp"
 ports = [443]
-hostlist = ["lists/list-google.txt"]
+hostlist = ["list-google.txt"]
 
 [profile.desync]
 mode = ["fake", "multisplit"]
@@ -75,9 +87,11 @@ ip-id = "zero"
 name = "domain"
 proto = "tcp"
 ports = [80, 443]
-hostlist = ["lists/list-general.txt", "lists/list-general-user.txt"]
-hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+hostlist = ["list-general.txt", "list-general-user.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+# Профиль ведёт автолист: хосты из list-auto.txt обрабатываются как записанные в хостлисте.
+autolist = true
 
 [profile.desync]
 mode = ["fake", "multisplit"]
@@ -94,9 +108,9 @@ fooling = ["ts"]
 name = "quic-ipset"
 proto = "udp"
 ports = [443]
-ipset = ["lists/ipset-all.txt"]
-hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
 [profile.desync]
 mode = ["fake"]
@@ -108,9 +122,9 @@ fake-quic = ["bin/quic_initial_www_google_com.bin"]
 name = "web-ipset"
 proto = "tcp"
 ports = [80, 443, 8443]
-ipset = ["lists/ipset-all.txt"]
-hostlist-exclude = ["lists/list-exclude.txt", "lists/list-exclude-user.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
 [profile.desync]
 mode = ["fake", "multisplit"]
@@ -127,8 +141,8 @@ fooling = ["ts"]
 name = "tcp-any"
 proto = "tcp"
 ports = ["1024-65535"]
-ipset = ["lists/ipset-all.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
 [profile.desync]
 mode = ["fake", "multisplit"]
@@ -148,8 +162,8 @@ fooling = ["ts"]
 name = "udp-any"
 proto = "udp"
 ports = ["1024-65535"]
-ipset = ["lists/ipset-all.txt"]
-ipset-exclude = ["lists/ipset-exclude.txt", "lists/ipset-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
 [profile.desync]
 mode = ["fake"]
@@ -157,3 +171,17 @@ repeats = 10
 any-protocol = true
 cutoff = "n4"
 fake-unknown-udp = ["bin/ACTIVE_GAME_UDP.bin"]
+
+# Whence `rabz update` takes the distributed lists: the Flowseal repository the
+# bundle is built from. The names on the left are files in the lists folder of
+# the engine. The bundle's own menu takes the ipset from `.service`, and its
+# `lists/ipset-all.txt` on the main branch is a one-line placeholder; the lists
+# `*-user.txt` are the user's and are never refreshed.
+
+[update]
+base-url = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main"
+"ipset-all.txt" = ".service/ipset-service.txt"
+"ipset-exclude.txt" = "lists/ipset-exclude.txt"
+"list-exclude.txt" = "lists/list-exclude.txt"
+"list-general.txt" = "lists/list-general.txt"
+"list-google.txt" = "lists/list-google.txt"

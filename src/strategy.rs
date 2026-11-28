@@ -1,8 +1,10 @@
 //! Стратегия: набор профилей и общие настройки, прочитанные из файла.
 //!
 //! Файл стратегии — TOML. Для потока берётся первый подошедший профиль, поэтому
-//! порядок профилей в файле — это порядок проверки. Пути в файле считаются от
-//! папки самого файла, если в `[files]` не задан другой `base`.
+//! порядок профилей в файле — это порядок проверки. Заготовки фейков и шаблоны
+//! считаются от папки самого файла, если в `[files]` не задан другой `base`.
+//! Листы и автолист — от папки листов, которую задают настройки движка; без
+//! неё — это `lists` от `base` стратегии.
 //!
 //! ```toml
 //! name = "пример"
@@ -11,10 +13,10 @@
 //! name = "youtube"
 //! proto = "tcp"                  # tcp или udp
 //! ports = [443]                  # числа или диапазоны "1024-65535"; без ключа — любой порт
-//! hostlist = ["lists/list-google.txt"]
-//! hostlist-exclude = ["lists/list-exclude.txt"]
-//! ipset = ["lists/ipset-all.txt"]
-//! ipset-exclude = ["lists/ipset-exclude.txt"]
+//! hostlist = ["list-google.txt"]
+//! hostlist-exclude = ["list-exclude.txt"]
+//! ipset = ["ipset-all.txt"]
+//! ipset-exclude = ["ipset-exclude.txt"]
 //! l7 = ["discord", "stun"]       # только для udp: quic discord stun unknown
 //! autolist = true                # профиль ведёт автолист
 //!
@@ -37,7 +39,11 @@
 //! fail-threshold = 3             # неудач подряд до записи в автолист
 //! fail-window = 60               # секунд между соседними неудачами серии
 //! retrans-threshold = 3          # повторов запроса до неудачи
-//! autolist = "lists/list-auto.txt"
+//! autolist = "list-auto.txt"
+//!
+//! [update]                       # откуда `rabz update` берёт листы: имя файла в
+//! "ipset-all.txt" = ".service/ipset-service.txt"   # папке листов — адрес у репозитория
+//! "list-general.txt" = "lists/list-general.txt"
 //! ```
 
 use std::net::IpAddr;
@@ -166,11 +172,29 @@ impl Default for DetectorConfig {
     }
 }
 
+/// Откуда обновлять листы — таблица `[update]` стратегии.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    /// Один лист: имя файла в папке листов и его адрес у репозитория.
+    pub sources: Vec<Source>,
+}
+
+/// Лист, который `rabz update` скачивает заново.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub file: String,
+    pub url: String,
+}
+
 /// Стратегия целиком.
 #[derive(Clone, Debug)]
 pub struct Strategy {
     pub name: String,
     pub profiles: Vec<Profile>,
+    /// Папка, из которой прочитаны листы и где лежит автолист.
+    pub lists_dir: PathBuf,
+    /// Откуда обновлять листы; пусто — `rabz update` нечего предложить.
+    pub update: Update,
     /// Файл автолиста; `None` — автолист не ведётся.
     pub autolist_file: Option<PathBuf>,
     pub detector: DetectorConfig,
@@ -178,7 +202,9 @@ pub struct Strategy {
 
 impl Strategy {
     /// Читает файл стратегии; относительные пути считаются от его папки.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    ///
+    /// `lists` — папка листов движка; `None` — папка `lists` от `base` стратегии.
+    pub fn load(path: &Path, lists: Option<&Path>) -> Result<Self, String> {
         let text = read_text(path).map_err(|error| {
             format!("не удалось прочитать стратегию {}: {error}", path.display())
         })?;
@@ -186,11 +212,12 @@ impl Strategy {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        Self::parse(&text, base)
+        Self::parse(&text, base, lists)
     }
 
-    /// Разбирает текст стратегии; `base` — папка, от которой считываются пути.
-    pub fn parse(text: &str, base: &Path) -> Result<Self, String> {
+    /// Разбирает текст стратегии. `base` — папка заготовок и шаблонов, `lists` —
+    /// папка листов (`None` — `lists` от `base`).
+    pub fn parse(text: &str, base: &Path, lists: Option<&Path>) -> Result<Self, String> {
         let root = crate::toml::parse(text).map_err(|error| error.to_string())?;
         let base = match root
             .table("files")
@@ -201,10 +228,12 @@ impl Strategy {
             Some(dir) => base.join(dir),
             None => base.to_path_buf(),
         };
-        let mut lists = FileCache::default();
+        let default_lists = base.join("lists");
+        let lists = lists.unwrap_or(&default_lists);
+        let mut cache = FileCache::default();
         let mut profiles = Vec::new();
         for (index, table) in root.tables("profile").iter().enumerate() {
-            profiles.push(profile(table, index, &base, &mut lists)?);
+            profiles.push(profile(table, index, &base, lists, &mut cache)?);
         }
         if profiles.is_empty() {
             return Err(
@@ -212,13 +241,19 @@ impl Strategy {
             );
         }
         let detector = match root.table("detector") {
-            Some(table) => detector(table, &base)?,
+            Some(table) => detector(table, lists)?,
             None => (DetectorConfig::default(), None),
+        };
+        let update = match root.table("update") {
+            Some(table) => update(table)?,
+            None => Update::default(),
         };
         let name = string(&root, "name", "")?.unwrap_or_else(|| "стратегия".to_owned());
         Ok(Self {
             name,
             profiles,
+            lists_dir: lists.to_path_buf(),
+            update,
             autolist_file: detector.1,
             detector: detector.0,
         })
@@ -285,6 +320,8 @@ impl Strategy {
         Self {
             name: name.to_owned(),
             profiles,
+            lists_dir: PathBuf::from("."),
+            update: Update::default(),
             autolist_file: None,
             detector: DetectorConfig::default(),
         }
@@ -525,6 +562,7 @@ fn profile(
     table: &Table,
     index: usize,
     base: &Path,
+    lists: &Path,
     cache: &mut FileCache,
 ) -> Result<Profile, String> {
     let name = string(table, "name", "")?.unwrap_or_else(|| format!("профиль {}", index + 1));
@@ -554,14 +592,14 @@ fn profile(
             l7.push(filter);
         }
     }
-    let hostlist_files = paths(table, "hostlist", base)?;
+    let hostlist_files = paths(table, "hostlist", lists)?;
     let inline = string_list(table, "hostlist-domains", "")?;
     let hostlist = cache.hostlist(&hostlist_files, &inline).map_err(&at)?;
-    let exclude = paths(table, "hostlist-exclude", base)?;
+    let exclude = paths(table, "hostlist-exclude", lists)?;
     let hostlist_exclude = cache.hostlist(&exclude, &[]).map_err(&at)?;
-    let ipset = cache.ipset(&paths(table, "ipset", base)?).map_err(&at)?;
+    let ipset = cache.ipset(&paths(table, "ipset", lists)?).map_err(&at)?;
     let ipset_exclude = cache
-        .ipset(&paths(table, "ipset-exclude", base)?)
+        .ipset(&paths(table, "ipset-exclude", lists)?)
         .map_err(&at)?;
     let mut desync = desync(table.table("desync"), base).map_err(at)?;
     desync.autolist = flag(table, "autolist", "")?.unwrap_or(false);
@@ -646,8 +684,33 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     Ok(desync)
 }
 
-/// Пороги детектора и файл автолиста.
-fn detector(table: &Table, base: &Path) -> Result<(DetectorConfig, Option<PathBuf>), String> {
+/// Таблица `[update]`: `base-url` — адрес папки репозитория, остальные записи —
+/// «имя файла в папке листов»: «путь у репозитория».
+fn update(table: &Table) -> Result<Update, String> {
+    let at = |message: String| format!("таблица «update»: {message}");
+    let base = string(table, "base-url", "update")?
+        .ok_or_else(|| at("нужен «base-url» — адрес папки репозитория".to_owned()))?;
+    let base = base.trim().trim_end_matches('/');
+    let mut sources = Vec::new();
+    for (file, entry) in table.entries() {
+        if file == "base-url" {
+            continue;
+        }
+        let Entry::Value(Value::Str(path)) = entry else {
+            return Err(at(format!(
+                "«{file}» должен быть путём файла у репозитория, строкой в кавычках"
+            )));
+        };
+        sources.push(Source {
+            file: file.clone(),
+            url: format!("{}/{}", base, path.trim().trim_start_matches('/')),
+        });
+    }
+    Ok(Update { sources })
+}
+
+/// Пороги детектора и файл автолиста (от папки листов `lists`).
+fn detector(table: &Table, lists: &Path) -> Result<(DetectorConfig, Option<PathBuf>), String> {
     let mut config = DetectorConfig::default();
     config.fail_threshold =
         count(table, "fail-threshold")?.unwrap_or(config.fail_threshold.into()) as u8;
@@ -659,7 +722,7 @@ fn detector(table: &Table, base: &Path) -> Result<(DetectorConfig, Option<PathBu
     if config.fail_threshold == 0 || config.retrans_threshold == 0 {
         return Err("пороги детектора должны быть не меньше единицы".to_owned());
     }
-    let autolist = string(table, "autolist", "detector")?.map(|file| base.join(file));
+    let autolist = string(table, "autolist", "detector")?.map(|file| lists.join(file));
     Ok((config, autolist))
 }
 
@@ -744,7 +807,7 @@ fn numbers(table: &Table, key: &str) -> Result<Vec<usize>, String> {
         .collect()
 }
 
-/// Пути из списка строк, присоединённые к `base`.
+/// Пути из списка строк, присоединённые к `dir` (абсолютный берётся как есть).
 fn paths(table: &Table, key: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(string_list(table, key, "")?
         .into_iter()

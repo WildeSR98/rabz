@@ -4,12 +4,16 @@
 //! rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …] [настройки]   запустить движок
 //! rabz filters  [--strategy ФАЙЛ | --hostlist ФАЙЛ …]               напечатать фильтры шардов
 //! rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]                      проверить листы и замерить поиск
-//! rabz test     --strategy ФАЙЛ [--targets ФАЙЛ]                    таблица «цель × стратегия»
-//! rabz install  --strategy ФАЙЛ                                     зарегистрировать службу Windows
+//! rabz test     [--strategy ФАЙЛ] [--targets ФАЙЛ]                  таблица «цель × стратегия»
+//! rabz update   [--strategy ФАЙЛ] [--check]                         обновить листы из репозитория запрета
+//! rabz install  [--strategy ФАЙЛ]                                   зарегистрировать службу Windows
 //! rabz remove                                                      удалить службу
 //! rabz start | stop | status                                       управлять службой
-//! rabz service  --strategy ФАЙЛ [--log ФАЙЛ]                        работа в роли службы
+//! rabz service  [--settings ФАЙЛ] [--log ФАЙЛ]                      работа в роли службы
 //! ```
+//!
+//! Что именно запускать, движок берёт из трёх мест, от сильного к слабому:
+//! ключи запуска, файл настроек `rabz.toml` (см. [`rabz::settings`]) и умолчания.
 
 use std::ffi::OsString;
 use std::hint::black_box;
@@ -21,6 +25,7 @@ use std::time::{Duration, Instant};
 use rabz::config::{Config, Cutoff, DesyncConfig, PortRange};
 use rabz::desync::IpIdMode;
 use rabz::lists::{HostList, IpSet};
+use rabz::settings::{Level, Settings};
 use rabz::shard::ShardPlan;
 use rabz::strategy::{self, Strategy};
 
@@ -28,18 +33,23 @@ const USAGE: &str = "\
 rabz — движок обхода DPI
 
 Использование:
-  rabz run      --strategy ФАЙЛ [настройки]      запустить движок по стратегии
-  rabz run      --hostlist ФАЙЛ … [настройки]    запустить движок с одним профилем
+  rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …]   запустить движок по стратегии или одному профилю
   rabz filters  [как run]                        напечатать фильтры шардов
   rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]   проверить листы и замерить поиск
-  rabz test     --strategy ФАЙЛ [--targets ФАЙЛ] таблица «цель × стратегия»
-  rabz install  --strategy ФАЙЛ                  зарегистрировать службу Windows
+  rabz test     [--strategy ФАЙЛ] [--targets ФАЙЛ] таблица «цель × стратегия»
+  rabz update   [--strategy ФАЙЛ] [--check]      обновить листы из репозитория запрета
+  rabz install  [--strategy ФАЙЛ]                зарегистрировать службу Windows
   rabz remove                                   удалить службу
   rabz start | stop | status                    управлять службой
-  rabz service  --strategy ФАЙЛ [--log ФАЙЛ]     работа в роли службы (запускает диспетчер)
+  rabz service  [--settings ФАЙЛ] [--log ФАЙЛ]   работа в роли службы (запускает диспетчер)
 
-Стратегия:
+Настройки (общие для консоли, тестера и службы; ключи сильнее файла):
+  --settings FILE          файл настроек (по умолчанию rabz.toml рядом с rabz.exe или в рабочей папке)
   --strategy FILE          файл стратегии TOML: профили, листы, фейки, автолист
+  --lists DIR              папка листов (по умолчанию lists от base стратегии)
+  --log-level error|info|debug
+                           уровень журнала (по умолчанию info: запуск, автолист, итог; debug — ещё
+                           строка состояния каждые 5 секунд)
 
 Один профиль без файла (листы можно указывать несколько раз — записи объединяются):
   --hostlist FILE          хостлист в формате запрета
@@ -81,11 +91,16 @@ rabz — движок обхода DPI
 
 Служба:
   --name NAME              имя службы (по умолчанию rabz)
-  --log FILE               журнал службы (по умолчанию rabz.log рядом со стратегией)
+  --log FILE               журнал службы (по умолчанию rabz.log рядом с файлом настроек, а без
+                           него — рядом со стратегией)
 ";
 
 /// Настройки, взятые из аргументов командной строки.
 struct Options {
+    settings: Option<PathBuf>,
+    lists: Option<PathBuf>,
+    log_level: Option<Level>,
+    check: bool,
     strategy: Option<PathBuf>,
     hostlists: Vec<PathBuf>,
     ipsets: Vec<PathBuf>,
@@ -126,6 +141,7 @@ fn main() -> ExitCode {
         Some("filters") => cmd_filters(&args[1..]),
         Some("lists") => cmd_lists(&args[1..]),
         Some("test") => cmd_test(&args[1..]),
+        Some("update") => cmd_update(&args[1..]),
         Some("install") => cmd_install(&args[1..]),
         Some("remove") => cmd_remove(&args[1..]),
         Some("start") => cmd_service_control(&args[1..], "start"),
@@ -149,6 +165,10 @@ fn fail(message: &str) -> u8 {
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
+        settings: None,
+        lists: None,
+        log_level: None,
+        check: false,
         strategy: None,
         hostlists: Vec::new(),
         ipsets: Vec::new(),
@@ -177,6 +197,15 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         let cfg = &mut opts.cfg;
         let d = &mut opts.desync;
         match flag {
+            "--settings" => opts.settings = Some(PathBuf::from(value(args, &mut i, flag)?)),
+            "--lists" => opts.lists = Some(PathBuf::from(value(args, &mut i, flag)?)),
+            "--log-level" => {
+                let what = value(args, &mut i, flag)?;
+                opts.log_level = Some(Level::parse(what).ok_or_else(|| {
+                    format!("неизвестный уровень журнала «{what}»: error, info или debug")
+                })?);
+            }
+            "--check" => opts.check = true,
             "--strategy" => opts.strategy = Some(PathBuf::from(value(args, &mut i, flag)?)),
             "--hostlist" => opts
                 .hostlists
@@ -312,26 +341,49 @@ fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<PortRange>, S
     Ok(ports)
 }
 
+/// Что взято из файла настроек и что поверх него ключами запуска.
+struct Setup {
+    settings: Settings,
+    /// Стратегия: ключ сильнее файла.
+    strategy: Option<PathBuf>,
+    /// Папка листов движка; `None` — `lists` от `base` стратегии.
+    lists: Option<PathBuf>,
+    level: Level,
+}
+
+/// Читает файл настроек и накладывает на него ключи запуска.
+fn setup(opts: &Options) -> Result<Setup, String> {
+    let settings = Settings::find(opts.settings.as_deref())?;
+    Ok(Setup {
+        strategy: opts.strategy.clone().or_else(|| settings.strategy.clone()),
+        lists: opts.lists.clone().or_else(|| settings.lists.clone()),
+        level: opts.log_level.unwrap_or(settings.level),
+        settings,
+    })
+}
+
 /// Стратегия из файла или из параметров одного профиля.
-fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
-    if let Some(path) = &opts.strategy {
+fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
+    let setup = setup(opts)?;
+    if let Some(path) = &setup.strategy {
         if opts.single_profile() {
             return Err(
                 "--strategy нельзя смешивать с параметрами профиля: задайте профили в файле"
                     .to_owned(),
             );
         }
-        let strategy = Strategy::load(path)?;
+        let strategy = Strategy::load(path, setup.lists.as_deref())?;
         let cfg = Config {
             capture: strategy.capture(),
             ..opts.cfg.clone()
         };
         cfg.validate()?;
-        return Ok((strategy, cfg));
+        return Ok((strategy, cfg, setup));
     }
     if opts.hostlists.is_empty() && opts.ipsets.is_empty() {
         return Err(
-            "не задан ни файл стратегии (--strategy), ни листы (--hostlist, --ipset)".to_owned(),
+            "не задан ни файл стратегии (--strategy, или strategy в rabz.toml), ни листы (--hostlist, --ipset)"
+                .to_owned(),
         );
     }
     let text = strategy::read_files(&opts.hostlists, "хостлист")?;
@@ -374,7 +426,7 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
         ..opts.cfg.clone()
     };
     cfg.validate()?;
-    Ok((strategy, cfg))
+    Ok((strategy, cfg, setup))
 }
 
 /// Печатает листы: число записей, пропущенные строки, время поиска.
@@ -512,7 +564,7 @@ fn cmd_filters(args: &[String]) -> u8 {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
-    let (_, cfg) = match load_strategy(&opts) {
+    let (_, cfg, _) = match load_strategy(&opts) {
         Ok(loaded) => loaded,
         Err(message) => return fail(&message),
     };
@@ -527,7 +579,7 @@ fn cmd_run(args: &[String]) -> u8 {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
-    let (strategy, cfg) = match load_strategy(&opts) {
+    let (strategy, cfg, setup) = match load_strategy(&opts) {
         Ok(loaded) => loaded,
         Err(message) => return fail(&message),
     };
@@ -537,7 +589,7 @@ fn cmd_run(args: &[String]) -> u8 {
         Err(message) => return fail(&message),
     };
     let ctrl_c = rabz::console::CtrlCGuard::install();
-    let output = rabz::app::Output::console();
+    let output = rabz::app::Output::console().with_level(setup.level);
     if !ctrl_c.is_installed() {
         output.line("Ctrl+C не перехватывается: остановка — закрытием окна.");
     }
@@ -567,24 +619,36 @@ fn cmd_test(args: &[String]) -> u8 {
         }
         i += 1;
     }
+    let setup = match setup(&opts) {
+        Ok(setup) => setup,
+        Err(message) => return fail(&message),
+    };
     if strategies.is_empty() {
-        if let Some(path) = opts.strategy.take() {
-            strategies.push(path);
-        }
+        strategies.extend(setup.strategy.iter().cloned());
     }
     if strategies.is_empty() {
-        return fail("не задана стратегия: --strategy ФАЙЛ (можно несколько раз)");
+        return fail(
+            "не задана стратегия: --strategy ФАЙЛ (можно несколько раз) или strategy в rabz.toml",
+        );
     }
     opts.strategies = strategies;
     if opts.attempts == 0 {
         return fail("--attempts должен быть больше нуля");
     }
-    let targets = match std::fs::read_to_string(&opts.targets) {
+    // Список целей по умолчанию — в рабочей папке, а если его там нет — рядом с настройками.
+    let targets_file = match &setup.settings.file {
+        Some(file) if !opts.targets.exists() => file
+            .parent()
+            .map(|dir| dir.join(&opts.targets))
+            .unwrap_or_else(|| opts.targets.clone()),
+        _ => opts.targets.clone(),
+    };
+    let targets = match std::fs::read_to_string(&targets_file) {
         Ok(text) => text,
         Err(error) => {
             return fail(&format!(
                 "не удалось прочитать список целей {}: {error}",
-                opts.targets.display()
+                targets_file.display()
             ));
         }
     };
@@ -594,6 +658,7 @@ fn cmd_test(args: &[String]) -> u8 {
     };
     let settings = rabz::tester::Settings {
         strategies: opts.strategies.clone(),
+        lists: setup.lists,
         cfg: opts.cfg.clone(),
         attempts: opts.attempts,
         timeout: opts.timeout,
@@ -601,9 +666,33 @@ fn cmd_test(args: &[String]) -> u8 {
         baseline: opts.baseline,
         profiles: opts.profiles,
     };
-    let output = rabz::app::Output::console();
+    let output = rabz::app::Output::console().with_level(setup.level);
     match rabz::tester::run(settings, targets, &output) {
         Ok(()) => 0,
+        Err(message) => fail(&message),
+    }
+}
+
+/// Обновляет листы стратегии из репозитория запрета.
+fn cmd_update(args: &[String]) -> u8 {
+    let opts = match parse_options(args) {
+        Ok(opts) => opts,
+        Err(message) => return fail(&message),
+    };
+    let (strategy, _, setup) = match load_strategy(&opts) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(&message),
+    };
+    let output = rabz::app::Output::console().with_level(setup.level);
+    match rabz::update::run(
+        &strategy,
+        &strategy.lists_dir,
+        opts.check,
+        &opts.service_name,
+        &output,
+    ) {
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(message) => fail(&message),
     }
 }
@@ -656,24 +745,39 @@ fn absolute_or_new(path: &Path) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
+/// Папка журнала службы по умолчанию: рядом с файлом настроек, а без него —
+/// рядом со стратегией.
+fn home_dir(setup: &Setup, strategy: &Path) -> PathBuf {
+    setup
+        .settings
+        .file
+        .as_deref()
+        .or(Some(strategy))
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
 fn cmd_install(args: &[String]) -> u8 {
     let opts = match parse_options(args) {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
-    let Some(strategy) = &opts.strategy else {
-        return fail("для службы нужна стратегия: --strategy ФАЙЛ");
+    // Стратегию проверяем сейчас, а не при первом запуске службы.
+    let (_, _, setup) = match load_strategy(&opts) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(&message),
     };
-    let strategy = match absolute(strategy) {
+    let Some(from_settings) = &setup.strategy else {
+        return fail("для службы нужна стратегия: --strategy ФАЙЛ или strategy в rabz.toml");
+    };
+    let strategy = match absolute(from_settings) {
         Ok(path) => path,
         Err(message) => return fail(&message),
     };
-    if let Err(message) = Strategy::load(&strategy) {
-        return fail(&message);
-    }
     let log = match &opts.log {
         Some(log) => absolute_or_new(Path::new(log)),
-        None => Ok(strategy.parent().unwrap_or(Path::new(".")).join("rabz.log")),
+        None => Ok(home_dir(&setup, &strategy).join("rabz.log")),
     };
     let log = match log {
         Ok(log) => log,
@@ -684,13 +788,20 @@ fn cmd_install(args: &[String]) -> u8 {
         Err(error) => return fail(&format!("не определить путь к rabz.exe: {error}")),
     };
     // Аргументы уходят службе по одному: крейт сам расставит кавычки в командной строке.
-    let arguments = [
-        OsString::from("service"),
-        OsString::from("--strategy"),
-        strategy.as_os_str().to_owned(),
-        OsString::from("--log"),
-        log.as_os_str().to_owned(),
-    ];
+    let mut arguments = vec![OsString::from("service")];
+    // С файлом настроек служба читает стратегию, папку листов и уровень журнала
+    // сама — их правка не требует переустановки службы.
+    if let Some(file) = &setup.settings.file {
+        arguments.push(OsString::from("--settings"));
+        arguments.push(file.as_os_str().to_owned());
+    }
+    // Стратегия, заданная ключом, сильнее файла: службе она передаётся явно.
+    if opts.strategy.is_some() || setup.settings.file.is_none() {
+        arguments.push(OsString::from("--strategy"));
+        arguments.push(strategy.as_os_str().to_owned());
+    }
+    arguments.push(OsString::from("--log"));
+    arguments.push(log.as_os_str().to_owned());
     match rabz::service::install(&opts.service_name, &exe, &arguments) {
         Ok(()) => {}
         Err(error) => return fail(&error.to_string()),
@@ -701,6 +812,9 @@ fn cmd_install(args: &[String]) -> u8 {
         log.display()
     );
     println!("Стратегия: {}", strategy.display());
+    if let Some(file) = &setup.settings.file {
+        println!("Настройки: {}", file.display());
+    }
     println!("Управление: rabz start | stop | status, удалить: rabz remove");
     0
 }
@@ -743,12 +857,15 @@ fn cmd_service_control(args: &[String], action: &str) -> u8 {
 }
 
 /// Работа в роли службы: диспетчер служб вызывает этот поток, отчёт — в журнал.
+///
+/// Настройки служба ищет там же, где консоль: `--settings`, затем `rabz.toml`
+/// рядом с `rabz.exe` — рабочая папка службы системная, на неё опираться нельзя.
 fn cmd_service(args: &[String]) -> u8 {
     let opts = match parse_options(args) {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
-    let (strategy, cfg) = match load_strategy(&opts) {
+    let (strategy, cfg, setup) = match load_strategy(&opts) {
         Ok(loaded) => loaded,
         Err(message) => return fail(&message),
     };
@@ -757,12 +874,11 @@ fn cmd_service(args: &[String]) -> u8 {
         Ok(autolist) => autolist,
         Err(message) => return fail(&message),
     };
-    let log = opts
-        .log
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("rabz.log"));
+    let log = opts.log.clone().unwrap_or_else(|| {
+        home_dir(&setup, setup.strategy.as_deref().unwrap_or(Path::new("."))).join("rabz.log")
+    });
     let output = match rabz::app::Output::file(&log) {
-        Ok(output) => output,
+        Ok(output) => output.with_level(setup.level),
         Err(error) => return fail(&format!("не открыть журнал {}: {error}", log.display())),
     };
     output.line(format!(
@@ -804,5 +920,75 @@ mod tests {
         // Папки нет - ошибки не прячем.
         assert!(absolute_or_new(&dir.join("no-such-dir").join("x.log")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn arg(text: &str) -> String {
+        text.to_owned()
+    }
+
+    #[test]
+    fn flags_win_over_the_settings_file() {
+        let dir = std::env::temp_dir().join(format!("rabz-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rabz.toml");
+        std::fs::write(
+            &file,
+            "strategy = 'from-file.toml'\nlists = 'lists'\nlog = \"debug\"\n",
+        )
+        .unwrap();
+        let settings = arg(file.to_str().unwrap());
+
+        // Только --settings: всё берётся из файла, пути — от его папки.
+        let opts = parse_options(&[arg("--settings"), settings.clone()]).unwrap();
+        let chosen = setup(&opts).unwrap();
+        assert_eq!(chosen.strategy, Some(dir.join("from-file.toml")));
+        assert_eq!(chosen.lists, Some(dir.join("lists")));
+        assert_eq!(chosen.level, Level::Debug);
+        assert_eq!(chosen.settings.file, Some(file.clone()));
+
+        // Ключи сильнее файла.
+        let opts = parse_options(&[
+            arg("--settings"),
+            settings.clone(),
+            arg("--strategy"),
+            arg("flag.toml"),
+            arg("--lists"),
+            arg("elsewhere"),
+            arg("--log-level"),
+            arg("ERROR"),
+        ])
+        .unwrap();
+        let chosen = setup(&opts).unwrap();
+        assert_eq!(chosen.strategy, Some(PathBuf::from("flag.toml")));
+        assert_eq!(chosen.lists, Some(PathBuf::from("elsewhere")));
+        assert_eq!(chosen.level, Level::Error);
+
+        // Файл без «lists»: папка листов — от base стратегии.
+        std::fs::write(&file, "log = 'error'\n").unwrap();
+        let chosen =
+            setup(&parse_options(&[arg("--settings"), settings.clone()]).unwrap()).unwrap();
+        assert_eq!(chosen.strategy, None);
+        assert_eq!(chosen.lists, None);
+        assert_eq!(chosen.level, Level::Error);
+
+        // Журнал службы по умолчанию — рядом с настройками, без них — рядом со стратегией.
+        assert_eq!(
+            home_dir(&chosen, &dir.join("strategies").join("s.toml")),
+            dir
+        );
+        let bare = Setup {
+            settings: Settings::default(),
+            strategy: None,
+            lists: None,
+            level: Level::Info,
+        };
+        assert_eq!(
+            home_dir(&bare, &dir.join("strategies").join("s.toml")),
+            dir.join("strategies")
+        );
+
+        // Неизвестный уровень журнала — ошибка с подсказкой.
+        assert!(parse_options(&[arg("--log-level"), arg("trace")]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

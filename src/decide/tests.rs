@@ -36,6 +36,8 @@ fn strategy(profiles: Vec<Profile>) -> Strategy {
         name: "тест".to_owned(),
         profiles,
         autolist_file: None,
+        lists_dir: Default::default(),
+        update: Default::default(),
         detector: crate::strategy::DetectorConfig::default(),
     }
 }

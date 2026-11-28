@@ -19,8 +19,10 @@
 //! | [`detect`] | Серии неудач по именам хоста |
 //! | [`desync`] | Воздействия: построение фейка и частей разреза |
 //! | [`toml`], [`strategy`] | Файл стратегии и его разбор |
+//! | [`settings`] | Файл настроек: активная стратегия, папка листов, уровень журнала |
 //! | [`engine`] | Воркеры с циклом `recv_ex` / `send_ex`, запуск и остановка |
 //! | [`config`] | Настройки движка и параметры воздействия |
+//! | [`update`] | Обновление листов из репозитория запрета |
 
 #[cfg(windows)]
 pub mod app;
@@ -40,6 +42,7 @@ pub mod lists;
 pub mod packet;
 #[cfg(windows)]
 pub mod service;
+pub mod settings;
 pub mod shard;
 pub mod stats;
 pub mod strategy;
@@ -48,6 +51,8 @@ pub mod tester;
 #[cfg(feature = "testutil")]
 pub mod testutil;
 pub mod toml;
+#[cfg(windows)]
+pub mod update;
 #[cfg(windows)]
 pub mod windivert;
 #[cfg(windows)]

@@ -87,6 +87,8 @@ impl std::fmt::Display for Cell {
 pub struct Settings {
     /// Файлы стратегий; каждая проверяется отдельной колонкой таблицы.
     pub strategies: Vec<PathBuf>,
+    /// Папка листов движка; `None` — `lists` от `base` каждой стратегии.
+    pub lists: Option<PathBuf>,
     /// Настройки движка.
     pub cfg: Config,
     /// Проб на цель.
@@ -143,7 +145,7 @@ pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<
     }
 
     for path in &settings.strategies {
-        let strategy = Strategy::load(path)?;
+        let strategy = Strategy::load(path, settings.lists.as_deref())?;
         let strategy = Arc::new(strategy);
         output.line(format!("проверка стратегии «{}» ...", strategy.name));
         let mut variants: Vec<(String, Strategy)> =

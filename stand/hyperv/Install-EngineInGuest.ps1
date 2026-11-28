@@ -64,11 +64,15 @@ $lists = @(
 )
 $fixtureCount = 0
 
-# The guest copy of the strategy: files are looked up from C:\rabz.
+# The guest copy of the strategy: blobs are looked up from C:\rabz, lists come from the
+# lists folder named by rabz.toml. The strategy keeps the autolist itself; a second copy
+# under the name autolist.toml is what Test-Autolist.ps1 starts.
 $strategyText = [IO.File]::ReadAllText($Strategy) -replace '(?m)^base\s*=.*$', "base = 'C:\rabz'"
-$autolistText = $strategyText -replace '(?m)^(name\s*=\s*"domain"\s*)$', "`$1`nautolist = true"
-$autolistText += "`n[detector]`nautolist = `"lists/list-auto.txt`"`n"
-if ($autolistText -notmatch 'autolist = true') { throw 'The strategy has no profile named "domain": the autolist copy is not made' }
+if ($strategyText -notmatch 'autolist\s*=\s*true') { throw 'The strategy has no profile with an autolist: the autolist copy is not made' }
+$autolistText = $strategyText
+# The engine's settings in the guest: found next to rabz.exe, so every command takes them.
+# The stand keeps the status line every 5 s in the log: level debug.
+$settingsText = "strategy = `"strategies/nine.toml`"`nlists = `"lists`"`nlog = `"debug`"`n"
 
 # 1. Everything goes through the shared folder.
 $ip = @(Get-VMNetworkAdapter -VMName $VmName).IPAddresses |
@@ -92,6 +96,7 @@ try {
     }
     [IO.File]::WriteAllText("$stage\strategies\nine.toml", $strategyText, (New-Object Text.UTF8Encoding $false))
     [IO.File]::WriteAllText("$stage\strategies\autolist.toml", $autolistText, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText("$stage\rabz.toml", $settingsText, (New-Object Text.UTF8Encoding $false))
     # The probe sender for Compare-Probes.ps1.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Send-Probe.ps1') -Destination "$stage\send-probe.ps1" -Force
     $targets = Join-Path $Bundle 'utils\targets.txt'
@@ -114,6 +119,7 @@ $place = {
     New-Item -ItemType Directory -Force -Path "$dir\lists", "$dir\bin", "$dir\strategies", "$dir\fixtures" | Out-Null
     $stage = 'C:\Share\rabz'
     Move-Item -LiteralPath "$stage\rabz.exe" -Destination "$dir\rabz.exe" -Force
+    Move-Item -LiteralPath "$stage\rabz.toml" -Destination "$dir\rabz.toml" -Force
     Move-Item -LiteralPath "$stage\send-probe.ps1" -Destination "$dir\send-probe.ps1" -Force
     # The driver file is locked while the WinDivert driver stays loaded after a run.
     & sc.exe stop WinDivert | Out-Null
@@ -163,7 +169,7 @@ $report.Files -split "`n" | ForEach-Object { "  guest file: $_" }
 "driver SHA-256   : $($report.Driver)  match: $($report.DriverOk)"
 "library SHA-256  : $($report.Library)  match: $($report.LibraryOk)"
 "TCP timestamps   : $($report.Timestamps)"
-"autolist copy    : $($report.Autolist)"
+"autolist in copy : $($report.Autolist)"
 "Defender in guest: $($report.Defender)  detections: [$($report.Detections)]"
 if (-not $report.DriverOk) {
     'STOP: the driver differs from the one recorded in docs/plan.md - nothing is started.'

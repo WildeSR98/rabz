@@ -16,9 +16,9 @@ name = "пример"
 name = "youtube"
 proto = "tcp"
 ports = [443, "1024-65535"]
-hostlist = ["lists/hosts.txt", "lists/hosts-user.txt"]
+hostlist = ["hosts.txt", "hosts-user.txt"]
 hostlist-domains = ["discord.media"]
-hostlist-exclude = ["lists/exclude.txt"]
+hostlist-exclude = ["exclude.txt"]
 
 [profile.desync]
 mode = ["fake", "multisplit"]
@@ -34,7 +34,7 @@ cutoff = "n4"
 [[profile]]
 name = "games"
 proto = "udp"
-ipset = ["lists/ips.txt"]
+ipset = ["ips.txt"]
 autolist = false
 
 [profile.desync]
@@ -52,7 +52,7 @@ autolist = true
 [detector]
 fail-threshold = 2
 fail-window = 30
-autolist = "lists/auto.txt"
+autolist = "auto.txt"
 "#;
 
 fn sample(base: &Path) -> Strategy {
@@ -62,7 +62,7 @@ fn sample(base: &Path) -> Strategy {
     std::fs::write(base.join("lists/ips.txt"), "10.0.0.0/8\n").unwrap();
     std::fs::write(base.join("bin/tls.bin"), [0x16u8, 3, 1, 0, 1, 1]).unwrap();
     std::fs::write(base.join("bin/udp.bin"), [7u8; 5]).unwrap();
-    Strategy::parse(SAMPLE, base).unwrap()
+    Strategy::parse(SAMPLE, base, None).unwrap()
 }
 
 #[test]
@@ -182,15 +182,15 @@ fn lists_are_read_once_for_several_profiles() {
     let text = r#"
 [[profile]]
 proto = "udp"
-ipset = ["lists/ips.txt"]
+ipset = ["ips.txt"]
 [[profile]]
 proto = "udp"
-ipset = ["lists/ips.txt"]
+ipset = ["ips.txt"]
 [[profile]]
 proto = "udp"
-ipset = ["lists/ips.txt"]
+ipset = ["ips.txt"]
 "#;
-    let strategy = Strategy::parse(text, &base).unwrap();
+    let strategy = Strategy::parse(text, &base, None).unwrap();
     let first = std::sync::Arc::as_ptr(strategy.profiles[0].ipset.as_ref().unwrap());
     for profile in &strategy.profiles[1..] {
         assert_eq!(
@@ -207,10 +207,10 @@ fn base_directory_can_be_overridden() {
     std::fs::write(root.join("bundle/lists/h.txt"), "example.com\n").unwrap();
     std::fs::write(
         root.join("strategy.toml"),
-        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"lists/h.txt\"]\n[files]\nbase = \"bundle\"\n",
+        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n[files]\nbase = \"bundle\"\n",
     )
     .unwrap();
-    let strategy = Strategy::load(&root.join("strategy.toml")).unwrap();
+    let strategy = Strategy::load(&root.join("strategy.toml"), None).unwrap();
     assert!(
         strategy.profiles[0]
             .hostlist
@@ -218,6 +218,111 @@ fn base_directory_can_be_overridden() {
             .unwrap()
             .contains(b"example.com")
     );
+}
+
+#[test]
+fn lists_come_from_the_lists_folder_of_the_settings() {
+    // Листы — от папки, заданной настройками, а не от папки стратегии; автолист — тоже.
+    let root = temp_dir("lists-folder");
+    let (own, elsewhere) = (root.join("own"), root.join("elsewhere"));
+    std::fs::create_dir_all(own.join("lists")).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("h.txt"), "example.com\n").unwrap();
+    std::fs::write(own.join("lists").join("h.txt"), "other.example\n").unwrap();
+    let text = "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\nautolist = true\n\
+                [detector]\nautolist = \"auto.txt\"\n";
+    let file = own.join("strategy.toml");
+    std::fs::write(&file, text).unwrap();
+    let strategy = Strategy::load(&file, Some(&elsewhere)).unwrap();
+    assert!(
+        strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"example.com")
+    );
+    assert!(
+        !strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"other.example")
+    );
+    assert_eq!(strategy.lists_dir, elsewhere);
+    assert_eq!(strategy.autolist_file, Some(elsewhere.join("auto.txt")));
+    // Без настроек — папка lists от base стратегии.
+    let strategy = Strategy::load(&file, None).unwrap();
+    assert!(
+        strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"other.example")
+    );
+    assert_eq!(strategy.lists_dir, own.join("lists"));
+    // Абсолютный путь в стратегии берётся как есть; путь Windows пишут буквальной
+    // строкой в одинарных кавычках — обратные слэши в ней не escape-последовательности.
+    let text = format!(
+        "[[profile]]\nproto = \"tcp\"\nhostlist = ['{}']\n",
+        elsewhere.join("h.txt").display()
+    );
+    let strategy = Strategy::parse(&text, &own, Some(&own)).unwrap();
+    assert!(
+        strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"example.com")
+    );
+}
+
+#[test]
+fn update_table_names_what_to_refresh_and_from_where() {
+    let root = temp_dir("update");
+    std::fs::create_dir_all(root.join("lists")).unwrap();
+    std::fs::write(root.join("lists/h.txt"), "example.com\n").unwrap();
+    std::fs::write(root.join("lists/ipset-all.txt"), "10.0.0.0/8\n").unwrap();
+    let text = "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n\
+                [update]\n\
+                base-url = \"https://example.invalid/repo/main/\"\n\
+                \"h.txt\" = \"lists/h.txt\"\n\
+                \"ipset-all.txt\" = \".service/ipset-service.txt\"\n";
+    let strategy = Strategy::parse(text, &root, None).unwrap();
+    let urls: Vec<&str> = strategy
+        .update
+        .sources
+        .iter()
+        .map(|s| s.url.as_str())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://example.invalid/repo/main/lists/h.txt",
+            "https://example.invalid/repo/main/.service/ipset-service.txt",
+        ]
+    );
+    assert_eq!(strategy.update.sources[0].file, "h.txt");
+    // Без таблицы обновлять нечего.
+    let plain =
+        Strategy::parse("[[profile]]\nproto = \"tcp\"\nports = [80]\n", &root, None).unwrap();
+    assert!(plain.update.sources.is_empty());
+    // Таблица без base-url или с неверным типом — ошибка, которая называет таблицу.
+    for (text, word) in [
+        (
+            "[[profile]]\nproto = \"tcp\"\nports = [80]\n[update]\n\"h.txt\" = \"lists/h.txt\"\n",
+            "base-url",
+        ),
+        (
+            "[[profile]]\nproto = \"tcp\"\nports = [80]\n[update]\nbase-url = \"x\"\n\"h.txt\" = 5\n",
+            "строкой в кавычках",
+        ),
+    ] {
+        let error = Strategy::parse(text, &root, None).err().unwrap_or_default();
+        assert!(
+            error.contains("таблица «update»") && error.contains(word),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -237,7 +342,7 @@ fn errors_name_the_profile_and_the_key() {
             "неизвестный протокол «smtp»",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"lists/none.txt\"]\n",
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"none.txt\"]\n",
             "не удалось прочитать хостлист",
         ),
         (
@@ -259,7 +364,7 @@ fn errors_name_the_profile_and_the_key() {
         ),
     ];
     for (text, expected) in cases {
-        let error = Strategy::parse(text, &base).unwrap_err();
+        let error = Strategy::parse(text, &base, None).unwrap_err();
         assert!(error.contains(expected), "{text:?} → {error}");
     }
 }

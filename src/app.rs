@@ -2,6 +2,11 @@
 //!
 //! Одна и та же сессия обслуживает консоль (`rabz run`), службу и тестер: они
 //! отличаются только тем, куда пишется отчёт и кто приказывает остановиться.
+//!
+//! Что попадает в отчёт, решает уровень журнала ([`Level`]): ошибки и итог —
+//! всегда, запуск стратегии и события автолиста — с `info`, строка состояния
+//! раз в 5 секунд — только с `debug`. Без файла журнала службы писали бы по
+//! строке каждые 5 секунд.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -10,20 +15,24 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::engine::{Engine, EventSink, Outcome, WorkerReport};
 use crate::lists::AutoList;
+use crate::settings::Level;
 use crate::stats::StatsSnapshot;
 use crate::strategy::Strategy;
 
-/// Куда пишется отчёт движка: в консоль или в журнал.
+/// Куда пишется отчёт движка — в консоль или в журнал — и с каким уровнем.
 #[derive(Clone)]
-pub struct Output(Arc<Mutex<dyn Write + Send>>);
+pub struct Output {
+    writer: Arc<Mutex<dyn Write + Send>>,
+    level: Level,
+}
 
 impl Output {
-    /// Стандартный вывод.
+    /// Стандартный вывод с уровнем `info`.
     pub fn console() -> Self {
-        Self(Arc::new(Mutex::new(std::io::stdout())))
+        Self::with_writer(Arc::new(Mutex::new(std::io::stdout())), Level::Info)
     }
 
-    /// Файл журнала: дописывается, создаётся при необходимости.
+    /// Файл журнала: дописывается, создаётся при необходимости. Уровень — `info`.
     pub fn file(path: &std::path::Path) -> Result<Self, std::io::Error> {
         if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -32,22 +41,71 @@ impl Output {
             .create(true)
             .append(true)
             .open(path)?;
-        Ok(Self(Arc::new(Mutex::new(file))))
+        Ok(Self::with_writer(Arc::new(Mutex::new(file)), Level::Info))
     }
 
-    /// Пишет строку; ошибки вывода (закрытая консоль) не мешают движку.
+    /// Тот же вывод, но с другим уровнем журнала.
+    pub fn with_level(mut self, level: Level) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn level(&self) -> Level {
+        self.level
+    }
+
+    fn with_writer(writer: Arc<Mutex<dyn Write + Send>>, level: Level) -> Self {
+        Self { writer, level }
+    }
+
+    /// Пишет строку на любом уровне; ошибки вывода (закрытая консоль) не мешают движку.
     pub fn line(&self, text: impl AsRef<str>) {
         let mut out = self
-            .0
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(out, "{}", text.as_ref());
         let _ = out.flush();
     }
 
-    /// Приёмник сообщений от воркеров — той же подписью, что ждёт движок.
+    /// Пишет строку, если уровень не ниже `info`: запуск стратегии, события автолиста.
+    pub fn info(&self, text: impl AsRef<str>) {
+        if self.level >= Level::Info {
+            self.line(text);
+        }
+    }
+
+    /// Пишет строку только с уровнем `debug`: строка состояния.
+    pub fn debug(&self, text: impl AsRef<str>) {
+        if self.level >= Level::Debug {
+            self.line(text);
+        }
+    }
+
+    /// Приёмник сообщений от воркеров — той же подписи, что ждёт движок.
+    ///
+    /// Сообщения воркеров — события автолиста, уровень `info`.
     pub fn sink(self) -> EventSink {
-        Arc::new(move |line: String| self.line(line))
+        Arc::new(move |line: String| self.info(line))
+    }
+}
+
+/// Вывод в память — для тестов.
+#[cfg(test)]
+pub struct Captured(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl Captured {
+    pub fn new(level: Level) -> (Output, Self) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        (Output::with_writer(buffer.clone(), level), Self(buffer))
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().expect("буфер не отравлен"))
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -74,7 +132,7 @@ pub fn drive(
     stop: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Outcome, String> {
     let plan = crate::shard::ShardPlan::for_config(&cfg);
-    output.line(format!(
+    output.info(format!(
         "Стратегия «{}»: профилей {}, шардов {}, размер пачки {}, очередь хендла {} пакетов / {} МБ",
         strategy.name,
         strategy.profiles.len(),
@@ -84,16 +142,16 @@ pub fn drive(
         cfg.queue.size_bytes / 1_048_576
     ));
     for (index, profile) in strategy.profiles.iter().enumerate() {
-        output.line(format!(
+        output.info(format!(
             "  {}. {}",
             index + 1,
             crate::strategy::describe(profile)
         ));
     }
     if let Some(list) = &autolist {
-        output.line(format!("Автолист: {} записей", list.len()));
+        output.info(format!("Автолист: {} записей", list.len()));
     }
-    output.line(format!(
+    output.info(format!(
         "Детектор: {} неудач подряд, каждая в пределах {} с после предыдущей; {} повтора запроса — неудача",
         strategy.detector.fail_threshold,
         strategy.detector.fail_window_ms / 1000,
@@ -103,12 +161,12 @@ pub fn drive(
     let engine = Engine::start(cfg, strategy.clone(), autolist, output.clone().sink())
         .map_err(|error| error.to_string())?;
     if let Some(duration) = duration {
-        output.line(format!(
+        output.info(format!(
             "Движок запущен на {} с, затем остановится сам.",
             duration.as_secs()
         ));
     } else {
-        output.line("Движок запущен. Для остановки нажмите Ctrl+C.");
+        output.info("Движок запущен. Для остановки нажмите Ctrl+C.");
     }
 
     let mut previous: Vec<WorkerReport> = Vec::new();
@@ -118,7 +176,7 @@ pub fn drive(
         std::thread::sleep(Duration::from_millis(200));
         if last.elapsed() >= Duration::from_secs(5) {
             let now = engine.stats();
-            output.line(rates(&now, &previous, last.elapsed()));
+            output.debug(rates(&now, &previous, last.elapsed()));
             previous = now;
             last = Instant::now();
         }
@@ -142,7 +200,6 @@ pub fn drive(
 /// Итог работы: счётчики, сборка, детектор, профили, шарды.
 pub fn report(outcome: &Outcome, profile_names: &[String], output: &Output) {
     let totals = outcome.totals();
-    output.line("");
     output.line("Движок остановлен.");
     output.line(format!(
         "Всего: исходящих {} пакетов, входящих {}, пачек {}, отправлено {}, фейков {}, разрезов {}",
