@@ -45,7 +45,8 @@ if (-not (Test-Path -LiteralPath $Strategy)) { throw "Strategy not found: $Strat
 # Where the original is installed: by the running process, or anywhere on E:.
 if (-not $Bundle) {
     $running = Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | Select-Object -First 1
-    if ($running) { $Bundle = Split-Path -Parent (Split-Path -Parent $running.ExecutablePath) }
+    # The path of a process running as administrator is not readable without rights: then search on E:.
+    if ($running -and $running.ExecutablePath) { $Bundle = Split-Path -Parent (Split-Path -Parent $running.ExecutablePath) }
     else { $Bundle = (Get-Item 'E:\*\zapret-discord-youtube-*\*\bin\WinDivert.dll' -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName | Split-Path -Parent }
 }
 if (-not $Bundle -or -not (Test-Path -LiteralPath (Join-Path $Bundle 'bin\WinDivert.dll'))) {

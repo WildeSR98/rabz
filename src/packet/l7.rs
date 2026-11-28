@@ -39,7 +39,11 @@ pub fn classify_udp(datagram: &[u8]) -> L7 {
     if datagram.len() == 148 && datagram[0] == 1 {
         return L7::Wireguard;
     }
-    if datagram.len() >= 7 && datagram[0] == b'd' && datagram[1] == b'1' && datagram[datagram.len() - 1] == b'e' {
+    if datagram.len() >= 7
+        && datagram[0] == b'd'
+        && datagram[1] == b'1'
+        && datagram[datagram.len() - 1] == b'e'
+    {
         return L7::Dht;
     }
     if is_discord(datagram) {

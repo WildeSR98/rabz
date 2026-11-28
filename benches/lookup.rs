@@ -115,7 +115,15 @@ fn bench(c: &mut Criterion) {
         .iter()
         .enumerate()
         .map(|(i, hello)| {
-            testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000 + i as u16, 443, 7, true, hello)
+            testutil::tcp_ipv4(
+                [10, 0, 0, 2],
+                [1, 2, 3, 4],
+                51_000 + i as u16,
+                443,
+                7,
+                true,
+                hello,
+            )
         })
         .collect();
     assert!(packets.iter().all(|pkt| testutil::checksums_valid(pkt)));
@@ -150,7 +158,13 @@ fn bench(c: &mut Criterion) {
             let pkt = Packet::parse(black_box(&packets[k])).expect("корректный пакет");
             let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % packets.len();
-            step.action == (Action::Desync { profile: 0, kind: L7::Tls, udp: false })
+            step.action
+                == (Action::Desync {
+                    profile: 0,
+                    kind: L7::Tls,
+                    udp: false,
+                    mss: None,
+                })
         })
     });
     // Решение по датаграмме QUIC Initial: расшифровка, сборка кадров, SNI, ипсет.
@@ -163,7 +177,9 @@ fn bench(c: &mut Criterion) {
             .iter()
             .take(500)
             .map(|ip| match ip {
-                IpAddr::V4(a) => testutil::udp_ipv4([10, 0, 0, 2], a.octets(), 5000, 443, &datagram),
+                IpAddr::V4(a) => {
+                    testutil::udp_ipv4([10, 0, 0, 2], a.octets(), 5000, 443, &datagram)
+                }
                 IpAddr::V6(_) => unreachable!(),
             })
             .collect();
@@ -174,7 +190,13 @@ fn bench(c: &mut Criterion) {
             let pkt = Packet::parse(black_box(&quic[k])).expect("корректная датаграмма");
             let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % quic.len();
-            step.action == (Action::Desync { profile: 1, kind: L7::Quic, udp: true })
+            step.action
+                == (Action::Desync {
+                    profile: 1,
+                    kind: L7::Quic,
+                    udp: true,
+                    mss: None,
+                })
         })
     });
     group.finish();

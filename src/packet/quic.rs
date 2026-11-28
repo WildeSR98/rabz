@@ -134,7 +134,11 @@ impl InitialKeys {
     /// Выводит ключи из идентификатора назначения и версии пакета.
     pub fn derive(dcid: &[u8], version: u32) -> Self {
         let mut secret = [0u8; 32];
-        expand_label(&hkdf_extract(&initial_salt(version), dcid), "client in", &mut secret);
+        expand_label(
+            &hkdf_extract(&initial_salt(version), dcid),
+            "client in",
+            &mut secret,
+        );
         // У второй версии QUIC другие метки.
         let suffix = if is_v2(version) { "v2" } else { "" };
         let (mut key, mut iv, mut hp) = ([0u8; 16], [0u8; 12], [0u8; 16]);
@@ -160,7 +164,11 @@ fn initial_header(datagram: &[u8]) -> Option<()> {
     if datagram.len() < MIN_DATAGRAM || first & 0xC0 != 0xC0 {
         return None;
     }
-    let version = u32::from_be_bytes(datagram[1..5].try_into().expect("после первого байта есть ещё четыре"));
+    let version = u32::from_be_bytes(
+        datagram[1..5]
+            .try_into()
+            .expect("после первого байта есть ещё четыре"),
+    );
     if draft_version(version) < 11 {
         return None;
     }
@@ -238,7 +246,11 @@ pub fn decrypt_initial(datagram: &[u8], clean: &mut [u8]) -> Option<usize> {
     out.copy_from_slice(text);
     // Нонса — IV, сложенный по XOR с номером пакета в младших восьми байтах.
     let mut nonce = keys.iv;
-    let low = u64::from_be_bytes(nonce[4..].try_into().expect("в IV после первых четырёх байтов ещё восемь"));
+    let low = u64::from_be_bytes(
+        nonce[4..]
+            .try_into()
+            .expect("в IV после первых четырёх байтов ещё восемь"),
+    );
     nonce[4..].copy_from_slice(&(low ^ pn).to_be_bytes());
     gcm_decrypt(
         &Aes128::new(&keys.key),
@@ -331,7 +343,11 @@ pub fn crypto_reassemble(clean: &[u8], out: &mut [u8]) -> Option<(usize, bool)> 
 ///
 /// `clean` и `crypto` — рабочие буферы длиной не меньше [`BUFFER_LEN`]; результат —
 /// срез `crypto`. `None` — пакет не расшифрован или рукопожатие не читается.
-pub fn initial_sni<'a>(datagram: &[u8], clean: &mut [u8], crypto: &'a mut [u8]) -> Option<&'a [u8]> {
+pub fn initial_sni<'a>(
+    datagram: &[u8],
+    clean: &mut [u8],
+    crypto: &'a mut [u8],
+) -> Option<&'a [u8]> {
     if !is_initial(datagram) {
         return None;
     }

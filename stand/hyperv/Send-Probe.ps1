@@ -4,21 +4,34 @@
 #
 #   quic-one        QUIC Initial with a ClientHello for a listed host, one packet
 #   quic-two        the same in two packets, host name in the tail (as browsers do)
-#   quic-unlisted   QUIC Initial with a ClientHello for a host outside the lists
+#   quic-unlisted   QUIC Initial with a ClientHello for a host outside the hostlists
 #   discord-voice   Discord address discovery request (74 bytes) to a voice port
 #   tcp-any         four garbage segments over TCP to a high port
 #   udp-any         five garbage datagrams to a high port
+#   tls-two         browser-sized ClientHello (name at the end) written to a
+#                   TLS port in one go: the stack cuts it into two segments
 #
-# -Dir is the folder with the datagrams made by `cargo run --features testutil --example fixtures -- DIR`.
+# Every probe leaves from its own local port, so that the capture can be told
+# apart from the machine's own traffic to the same address.
+# -Dir is the folder with the datagrams made by
+# `cargo run --features testutil --example fixtures -- DIR`.
 
 param(
     [Parameter(Mandatory)][string]$Probe,
     [Parameter(Mandatory)][string]$Ip,
+    [int]$Port = 0,
     [string]$Dir = 'C:\rabz\fixtures'
 )
 
+$ports = @{
+    'quic-one' = 47001; 'quic-two' = 47002; 'quic-unlisted' = 47003;
+    'discord-voice' = 47004; 'tcp-any' = 47005; 'udp-any' = 47006; 'tls-two' = 47007
+}
+if (-not $Port) { $Port = $ports[$Probe] }
+$local = New-Object Net.IPEndPoint([Net.IPAddress]::Any, $Port)
+
 function Send-UdpFile($path, $ip, $port) {
-    $client = New-Object Net.Sockets.UdpClient
+    $client = New-Object Net.Sockets.UdpClient($local)
     $bytes = [IO.File]::ReadAllBytes($path)
     [void]$client.Send($bytes, $bytes.Length, $ip, $port)
     $client.Close()
@@ -27,7 +40,7 @@ function Send-UdpFile($path, $ip, $port) {
 switch ($Probe) {
     'quic-one'        { Send-UdpFile "$Dir\quic-one-discord.bin" $Ip 443 }
     'quic-two'        {
-        $client = New-Object Net.Sockets.UdpClient
+        $client = New-Object Net.Sockets.UdpClient($local)
         $client.Connect($Ip, 443)
         foreach ($part in 'a', 'b') {
             $bytes = [IO.File]::ReadAllBytes("$Dir\quic-two-discord-$part.bin")
@@ -37,7 +50,7 @@ switch ($Probe) {
     }
     'quic-unlisted'   { Send-UdpFile "$Dir\quic-one-unlisted.bin" $Ip 443 }
     'discord-voice'   {
-        $client = New-Object Net.Sockets.UdpClient
+        $client = New-Object Net.Sockets.UdpClient($local)
         $bytes = New-Object byte[] 74
         $bytes[1] = 1
         $bytes[3] = 70
@@ -45,7 +58,7 @@ switch ($Probe) {
         $client.Close()
     }
     'tcp-any'         {
-        $client = New-Object Net.Sockets.TcpClient
+        $client = New-Object Net.Sockets.TcpClient($local)
         try {
             $async = $client.BeginConnect($Ip, 8080, $null, $null)
             if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }
@@ -65,7 +78,7 @@ switch ($Probe) {
         }
     }
     'udp-any'         {
-        $client = New-Object Net.Sockets.UdpClient
+        $client = New-Object Net.Sockets.UdpClient($local)
         $bytes = New-Object byte[] 300
         for ($i = 0; $i -lt 5; $i++) {
             [void]$client.Send($bytes, 300, $Ip, 12345)
@@ -73,6 +86,30 @@ switch ($Probe) {
         }
         $client.Close()
     }
+    'tls-two'         {
+        # The hello is not completed: any answer from the server (ServerHello or
+        # an alert) means the request has passed; a blocked one gets no answer.
+        $client = New-Object Net.Sockets.TcpClient($local)
+        try {
+            $async = $client.BeginConnect($Ip, 443, $null, $null)
+            if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }
+            $client.EndConnect($async)
+            $client.NoDelay = $true
+            $stream = $client.GetStream()
+            $bytes = [IO.File]::ReadAllBytes("$Dir\tls-two-discord.bin")
+            $stream.Write($bytes, 0, $bytes.Length)
+            $buffer = New-Object byte[] 64
+            $read = $stream.ReadAsync($buffer, 0, 64)
+            if ($read.Wait(4000)) { "server answered: $($read.Result) bytes" } else { 'no answer within 4 s' }
+        } catch {
+            "probe: $_"
+        } finally {
+            # Close with a reset: an unanswered connection would otherwise keep
+            # the fixed local port busy and retransmit its hello into the next round.
+            $client.LingerState = New-Object Net.Sockets.LingerOption($true, 0)
+            $client.Close()
+        }
+    }
     default { throw "unknown probe '$Probe'" }
 }
-"sent $Probe to $Ip at $([DateTime]::Now.ToString('HH:mm:ss.fff'))"
+"sent $Probe to $Ip from port $Port at $([DateTime]::Now.ToString('HH:mm:ss.fff'))"

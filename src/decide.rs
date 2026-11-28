@@ -13,7 +13,9 @@
 
 use crate::config::Cutoff;
 use crate::detect::FailSeries;
-use crate::flow::{ADDR_LEN, Flow, FlowKey, FlowTable, Held, Hold, HOST_MAX, L7, Reassembly, Verdict};
+use crate::flow::{
+    ADDR_LEN, Flow, FlowKey, FlowTable, HOST_MAX, Held, Hold, L7, Reassembly, Verdict,
+};
 use crate::lists::AutoList;
 use crate::packet::{L4, Packet, Tcp, http, l7, quic, tls};
 use crate::strategy::{DetectorConfig, L7Filter, Proto, Strategy};
@@ -37,7 +39,13 @@ pub enum Action {
     /// Оставить в потоке: задержан ради сборки запроса из частей.
     Hold,
     /// Применить воздействие профиля.
-    Desync { profile: usize, kind: L7, udp: bool },
+    /// `mss` — предел сегмента, названный в SYN потока: от него зависит перекрытие разреза.
+    Desync {
+        profile: usize,
+        kind: L7,
+        udp: bool,
+        mss: Option<u16>,
+    },
 }
 
 /// Событие для журнала.
@@ -57,6 +65,10 @@ pub struct Step {
     /// Действие с текущим пакетом.
     pub action: Action,
     pub event: Option<Event>,
+    /// Запрос только что собрали из частей: задержанные уходят с воздействием.
+    pub assembled: bool,
+    /// Детектор отметил неудачу потока (серия могла ещё не завершиться).
+    pub failed: bool,
 }
 
 /// Решает по пакетам одного воркера; таблица потоков передаётся снаружи.
@@ -121,6 +133,7 @@ impl<'a> Decider<'a> {
                 // SYN только отмечает начало нумерации; без данных — не наш пакет.
                 if tcp.flags & TCP_SYN != 0 {
                     flow.seq0 = tcp.seq;
+                    flow.mss = crate::desync::tcp_mss(pkt);
                     return step;
                 }
                 if pkt.payload().is_empty() {
@@ -282,16 +295,43 @@ impl<'a> Decider<'a> {
             self.succeed(flow);
         }
         if kind != L7::Quic {
-            step.action = self.decide(flow, Proto::Udp, kind, None, false, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                None,
+                false,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         }
         let Some(len) = quic::decrypt_initial(datagram, &mut self.clean) else {
             // Не расшифрован: клиент защитил пакет неподдержёным шифром.
-            step.action = self.decide(flow, Proto::Udp, kind, None, true, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                None,
+                true,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         };
         let Some(pieces) = quic::crypto_pieces(&self.clean[..len], &mut self.crypto) else {
-            step.action = self.decide(flow, Proto::Udp, kind, None, true, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                None,
+                true,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         };
         if flow.reasm.active {
@@ -303,27 +343,58 @@ impl<'a> Decider<'a> {
                 let (from, to) = (offset as usize, (offset + len) as usize);
                 flow.assembled[from..to].copy_from_slice(&self.crypto[from..to]);
             }
-            flow.ranges.extend_from_slice(&pieces.ranges[..pieces.count]);
+            flow.ranges
+                .extend_from_slice(&pieces.ranges[..pieces.count]);
             let complete = quic::coverage(&flow.ranges) >= flow.reasm.need;
             self.hold(flow, pkt.buf, addr, complete, step);
             return;
         }
 
         // Рукопожатие должно начинаться сообщением ClientHello с нулевого смещения.
-        let need = 4 + (usize::from(self.crypto[1]) << 16 | usize::from(self.crypto[2]) << 8 | usize::from(self.crypto[3]));
+        let need = 4
+            + (usize::from(self.crypto[1]) << 16
+                | usize::from(self.crypto[2]) << 8
+                | usize::from(self.crypto[3]));
         if !(self.crypto[0] == 0x01 && pieces.ranges[0].0 == 0 && need <= quic::BUFFER_LEN) {
-            step.action = self.decide(flow, Proto::Udp, kind, None, true, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                None,
+                true,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         }
 
         if quic::coverage(&pieces.ranges[..pieces.count]) >= need {
             // ClientHello целиком в одном пакете.
             let host = tls::handshake_sni(&self.crypto[..need]).map(|host| host.to_vec());
-            step.action = self.decide(flow, Proto::Udp, kind, host.as_deref(), false, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                host.as_deref(),
+                false,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         }
         if flow.gave_up {
-            step.action = self.decide(flow, Proto::Udp, kind, None, true, flow.packets, flow.data, 0);
+            step.action = self.decide(
+                flow,
+                Proto::Udp,
+                kind,
+                None,
+                true,
+                flow.packets,
+                flow.data,
+                0,
+            );
             return;
         }
         // Первая часть ClientHello: задерживаем до остальных.
@@ -335,9 +406,11 @@ impl<'a> Decider<'a> {
             ..Reassembly::default()
         };
         flow.assembled.clear();
-        flow.assembled.extend_from_slice(&self.crypto[..pieces.high]);
+        flow.assembled
+            .extend_from_slice(&self.crypto[..pieces.high]);
         flow.ranges.clear();
-        flow.ranges.extend_from_slice(&pieces.ranges[..pieces.count]);
+        flow.ranges
+            .extend_from_slice(&pieces.ranges[..pieces.count]);
         self.hold(flow, pkt.buf, addr, false, step);
     }
 
@@ -360,10 +433,12 @@ impl<'a> Decider<'a> {
         }
         let now_ms = self.now_ms;
         let fresh = flow.hold.is_none();
-        let hold = flow.hold.get_or_insert_with(|| Box::new(Hold {
-            packets: Vec::new(),
-            deadline_ms: now_ms + HOLD_MS,
-        }));
+        let hold = flow.hold.get_or_insert_with(|| {
+            Box::new(Hold {
+                packets: Vec::new(),
+                deadline_ms: now_ms + HOLD_MS,
+            })
+        });
         if fresh {
             self.holds += 1;
         }
@@ -385,7 +460,8 @@ impl<'a> Decider<'a> {
         self.holds = self.holds.saturating_sub(1);
         flow.reasm.active = false;
         flow.gave_up = true;
-        step.release.extend(hold.packets.into_iter().map(|held| (held, Action::Pass)));
+        step.release
+            .extend(hold.packets.into_iter().map(|held| (held, Action::Pass)));
     }
 
     /// Запрос собран: читаем из него имя хоста и решаем для первой части.
@@ -395,6 +471,7 @@ impl<'a> Decider<'a> {
         };
         self.holds = self.holds.saturating_sub(1);
         flow.reasm.active = false;
+        step.assembled = true;
         let mut host = [0u8; HOST_MAX];
         let (kind, name) = match flow.l7 {
             L7::Tls => (L7::Tls, tls::client_hello_sni(&flow.assembled)),
@@ -407,7 +484,11 @@ impl<'a> Decider<'a> {
         let reasm = flow.reasm;
         let action = self.decide(
             flow,
-            if kind == L7::Tls { Proto::Tcp } else { Proto::Udp },
+            if kind == L7::Tls {
+                Proto::Tcp
+            } else {
+                Proto::Udp
+            },
             kind,
             name,
             false,
@@ -416,7 +497,8 @@ impl<'a> Decider<'a> {
             reasm.seq_at_start,
         );
         for (index, held) in hold.packets.into_iter().enumerate() {
-            step.release.push((held, if index == 0 { action } else { Action::Pass }));
+            step.release
+                .push((held, if index == 0 { action } else { Action::Pass }));
         }
         // Текущий пакет уже в списке: отдельно его отправлять не нужно.
         step.action = Action::Hold;
@@ -461,7 +543,8 @@ impl<'a> Decider<'a> {
                 !self.strategy.profiles[index as usize].desync.autolist
                     || host.is_some_and(|host| {
                         self.strategy.profiles[index as usize].lists_host(host, &|host| {
-                            self.autolist.is_some_and(|autolist| autolist.contains(host))
+                            self.autolist
+                                .is_some_and(|autolist| autolist.contains(host))
                         })
                     })
             });
@@ -502,11 +585,18 @@ impl<'a> Decider<'a> {
             profile: usize::from(index),
             kind,
             udp: proto == Proto::Udp,
+            mss: flow.mss,
         }
     }
 
     /// Первый подошедший профиль — в порядке стратегии.
-    fn find_profile(&self, flow: &Flow, proto: Proto, kind: L7, host: Option<&[u8]>) -> Option<u16> {
+    fn find_profile(
+        &self,
+        flow: &Flow,
+        proto: Proto,
+        kind: L7,
+        host: Option<&[u8]>,
+    ) -> Option<u16> {
         let port = flow.key.map_or(0, |key| key.server_port);
         let filter = match kind {
             L7::Http => Some(L7Filter::Http),
@@ -518,7 +608,10 @@ impl<'a> Decider<'a> {
             // Известные протоколы, которые движок не трогает, не подходят ни под какой фильтр.
             L7::Wireguard | L7::Dht => None,
         };
-        let in_autolist = |host: &[u8]| self.autolist.is_some_and(|autolist| autolist.contains(host));
+        let in_autolist = |host: &[u8]| {
+            self.autolist
+                .is_some_and(|autolist| autolist.contains(host))
+        };
         self.strategy.profiles.iter().position(|profile| {
             profile.proto == proto
                 && profile.matches_port(port)
@@ -540,6 +633,7 @@ impl<'a> Decider<'a> {
             return;
         }
         flow.verdict = Verdict::Failed;
+        step.failed = true;
         let mut host = [0u8; HOST_MAX];
         let Some(name) = flow.host().filter(|name| name.len() <= HOST_MAX) else {
             return;
@@ -553,9 +647,18 @@ impl<'a> Decider<'a> {
             return;
         };
         match autolist.add(name) {
-            Ok(true) => step.event = Some(Event::AutolistAdded(String::from_utf8_lossy(name).into_owned())),
+            Ok(true) => {
+                step.event = Some(Event::AutolistAdded(
+                    String::from_utf8_lossy(name).into_owned(),
+                ))
+            }
             Ok(false) => {}
-            Err(error) => step.event = Some(Event::AutolistError(format!("{}: {error}", String::from_utf8_lossy(name)))),
+            Err(error) => {
+                step.event = Some(Event::AutolistError(format!(
+                    "{}: {error}",
+                    String::from_utf8_lossy(name)
+                )))
+            }
         }
     }
 
@@ -577,7 +680,12 @@ impl<'a> Decider<'a> {
         let Some(tcp) = pkt.tcp() else {
             return;
         };
-        if tcp.flags & TCP_RST != 0 || (flow.l7 == L7::Http && flow.host().is_some_and(|host| http::is_foreign_redirect(pkt.payload(), host))) {
+        if tcp.flags & TCP_RST != 0
+            || (flow.l7 == L7::Http
+                && flow
+                    .host()
+                    .is_some_and(|host| http::is_foreign_redirect(pkt.payload(), host)))
+        {
             self.fail(flow, step);
         }
     }
@@ -594,7 +702,10 @@ fn past_cutoff(cutoff: Cutoff, packets: u32, data: u32, seq: u32, seq0: u32) -> 
 }
 
 fn release_all(hold: Hold) -> Vec<(Held, Action)> {
-    hold.packets.into_iter().map(|held| (held, Action::Pass)).collect()
+    hold.packets
+        .into_iter()
+        .map(|held| (held, Action::Pass))
+        .collect()
 }
 
 #[cfg(test)]

@@ -47,7 +47,9 @@ impl AutoList {
             if line.is_empty() || line.starts_with(['#', ';', '/']) {
                 continue;
             }
-            state.names.push(line.to_ascii_lowercase().into_bytes().into_boxed_slice());
+            state
+                .names
+                .push(line.to_ascii_lowercase().into_bytes().into_boxed_slice());
         }
         state.rebuild();
         Ok(Self {
@@ -82,7 +84,10 @@ impl AutoList {
         let Some(path) = &self.path else {
             return Ok(true);
         };
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         file.write_all(&name)?;
         file.write_all(b"\n")?;
         file.flush()?;
@@ -113,9 +118,10 @@ impl State {
 
 fn lock(mutex: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     // Паника внутри не оставляет структуру полуписаной: все поля меняются целиком.
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 
 #[cfg(test)]
 mod tests {

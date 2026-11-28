@@ -67,7 +67,11 @@ pub fn handshake_sni(message: &[u8]) -> Option<&[u8]> {
 /// Браузеры шлют ClientHello крупнее сегмента — с постквантовым обменом он
 /// занимает около 1,8 КБ, и имя хоста лежит в конце.
 pub fn record_need(payload: &[u8]) -> Option<usize> {
-    if payload.len() < 6 || payload[0] != CONTENT_HANDSHAKE || payload[1] != 3 || payload[5] != HANDSHAKE_CLIENT_HELLO {
+    if payload.len() < 6
+        || payload[0] != CONTENT_HANDSHAKE
+        || payload[1] != 3
+        || payload[5] != HANDSHAKE_CLIENT_HELLO
+    {
         return None;
     }
     let total = 5 + usize::from(u16_at(payload, 3)?);
@@ -206,7 +210,11 @@ mod tests {
         // Так ClientHello лежит в кадре CRYPTO пакета QUIC: сообщение без заголовка записи.
         let hello = testutil::client_hello("www.example.com", 0);
         assert_eq!(handshake_sni(&hello[5..]), Some(SNI));
-        assert_eq!(handshake_sni(&hello), None, "с заголовком записи сообщение не начинается");
+        assert_eq!(
+            handshake_sni(&hello),
+            None,
+            "с заголовком записи сообщение не начинается"
+        );
         assert_eq!(handshake_sni(&hello[5..40]), None);
     }
 

@@ -412,7 +412,10 @@ pub fn quic_initial(version: u32, dcid: &[u8], pn: u64, frames: &[u8], pad_to: u
     header.push(0); // без маркера доступа
     let fixed = header.len() + 2 + 4 + 16;
     let mut payload = frames.to_vec();
-    assert!(pad_to >= fixed + 20, "для образца защиты заголовка нужно 16 байт шифртекста");
+    assert!(
+        pad_to >= fixed + 20,
+        "для образца защиты заголовка нужно 16 байт шифртекста"
+    );
     payload.resize(pad_to - fixed, 0);
     let length = 4 + payload.len() + 16;
     header.extend_from_slice(&[0x40 | (length >> 8) as u8, length as u8]);
@@ -510,7 +513,10 @@ mod tests {
             packet::quic::initial_sni(&datagram, &mut clean, &mut crypto),
             Some(b"www.youtube.com".as_slice())
         );
-        assert_eq!(crypto_frame(300, b"abc"), vec![6, 0x41, 0x2c, 3, b'a', b'b', b'c']);
+        assert_eq!(
+            crypto_frame(300, b"abc"),
+            vec![6, 0x41, 0x2c, 3, b'a', b'b', b'c']
+        );
         assert_eq!(crypto_frame(0, b"ab"), vec![6, 0, 2, b'a', b'b']);
     }
 

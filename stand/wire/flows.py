@@ -17,7 +17,8 @@ import struct
 import sys
 from collections import OrderedDict
 
-PORT = 443
+import os
+PORT = int(os.environ.get("FLOW_PORT", "443"))
 
 
 def read_args(argv):

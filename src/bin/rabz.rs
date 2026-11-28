@@ -4,7 +4,7 @@
 //! rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …] [настройки]   запустить движок
 //! rabz filters  [--strategy ФАЙЛ | --hostlist ФАЙЛ …]               напечатать фильтры шардов
 //! rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]                      проверить листы и замерить поиск
-//! rabz test     --strategy ФАЙЛ [--targets ФАЙЛ]                    таблица «стратегия × цель»
+//! rabz test     --strategy ФАЙЛ [--targets ФАЙЛ]                    таблица «цель × стратегия»
 //! rabz install  --strategy ФАЙЛ                                     зарегистрировать службу Windows
 //! rabz remove                                                      удалить службу
 //! rabz start | stop | status                                       управлять службой
@@ -31,7 +31,7 @@ rabz — движок обхода DPI
   rabz run      --hostlist ФАЙЛ … [настройки]    запустить движок с одним профилем
   rabz filters  [как run]                        напечатать фильтры шардов
   rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]   проверить листы и замерить поиск
-  rabz test     --strategy ФАЙЛ [--targets ФАЙЛ] таблица «стратегия × цель»
+  rabz test     --strategy ФАЙЛ [--targets ФАЙЛ] таблица «цель × стратегия»
   rabz install  --strategy ФАЙЛ                  зарегистрировать службу Windows
   rabz remove                                   удалить службу
   rabz start | stop | status                    управлять службой
@@ -75,8 +75,8 @@ rabz — движок обхода DPI
   --attempts N             проб на цель (по умолчанию 3)
   --timeout N              секунд на пробу (по умолчанию 10)
   --curl FILE              путь к curl.exe (по умолчанию системный)
-  --no-baseline            без строки «без движка»
-  --profiles               добавить строку на каждый профиль стратегии
+  --no-baseline            без колонки «без движка»
+  --profiles               добавить колонку на каждый профиль стратегии
 
 Служба:
   --name NAME              имя службы (по умолчанию rabz)
@@ -177,7 +177,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         let d = &mut opts.desync;
         match flag {
             "--strategy" => opts.strategy = Some(PathBuf::from(value(args, &mut i, flag)?)),
-            "--hostlist" => opts.hostlists.push(PathBuf::from(value(args, &mut i, flag)?)),
+            "--hostlist" => opts
+                .hostlists
+                .push(PathBuf::from(value(args, &mut i, flag)?)),
             "--ipset" => opts.ipsets.push(PathBuf::from(value(args, &mut i, flag)?)),
             "--tcp-ports" => opts.tcp_ports = ports(args, &mut i, flag)?,
             "--udp-ports" => opts.udp_ports = ports(args, &mut i, flag)?,
@@ -227,7 +229,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--any-protocol" => d.any_protocol = true,
             "--cutoff" => {
                 let what = value(args, &mut i, flag)?;
-                d.cutoff = Some(Cutoff::parse(what).ok_or_else(|| format!("не разобрать предел «{what}»: например n4, d4 или s100"))?);
+                d.cutoff = Some(Cutoff::parse(what).ok_or_else(|| {
+                    format!("не разобрать предел «{what}»: например n4, d4 или s100")
+                })?);
             }
             "--autolist" => opts.autolist = Some(PathBuf::from(value(args, &mut i, flag)?)),
             "--shards" => cfg.shards = Some(number(args, &mut i, flag)?),
@@ -297,8 +301,9 @@ fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<PortRange>, S
         if part.is_empty() {
             continue;
         }
-        let range = PortRange::parse(part)
-            .ok_or_else(|| format!("после «{flag}» должен быть порт или диапазон, а идёт «{part}»"))?;
+        let range = PortRange::parse(part).ok_or_else(|| {
+            format!("после «{flag}» должен быть порт или диапазон, а идёт «{part}»")
+        })?;
         if !ports.contains(&range) {
             ports.push(range);
         }
@@ -310,7 +315,10 @@ fn ports(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<PortRange>, S
 fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
     if let Some(path) = &opts.strategy {
         if opts.single_profile() {
-            return Err("--strategy нельзя смешивать с параметрами профиля: задайте профили в файле".to_owned());
+            return Err(
+                "--strategy нельзя смешивать с параметрами профиля: задайте профили в файле"
+                    .to_owned(),
+            );
         }
         let strategy = Strategy::load(path)?;
         let cfg = Config {
@@ -321,7 +329,9 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
         return Ok((strategy, cfg));
     }
     if opts.hostlists.is_empty() && opts.ipsets.is_empty() {
-        return Err("не задан ни файл стратегии (--strategy), ни листы (--hostlist, --ipset)".to_owned());
+        return Err(
+            "не задан ни файл стратегии (--strategy), ни листы (--hostlist, --ipset)".to_owned(),
+        );
     }
     let text = strategy::read_files(&opts.hostlists, "хостлист")?;
     let hostlist = (!opts.hostlists.is_empty()).then(|| HostList::from_text(&text));
@@ -329,7 +339,11 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
     let ipset = (!opts.ipsets.is_empty()).then(|| IpSet::from_text(&text));
     opts.desync.validate()?;
     let tcp_ports = opts.tcp_ports.clone();
-    let udp_ports = if ipset.is_some() { opts.udp_ports.clone() } else { Vec::new() };
+    let udp_ports = if ipset.is_some() {
+        opts.udp_ports.clone()
+    } else {
+        Vec::new()
+    };
     let mut strategy = Strategy::from_options(
         "командная строка",
         hostlist,
@@ -341,11 +355,17 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config), String> {
     );
     // Автолист ведёт профиль по хостлисту: ему подходят любые потоки на его портах.
     if let Some(path) = &opts.autolist {
-        if let Some(profile) = strategy.profiles.iter_mut().find(|profile| profile.hostlist.is_some()) {
+        if let Some(profile) = strategy
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.hostlist.is_some())
+        {
             profile.desync.autolist = true;
             strategy.autolist_file = Some(path.clone());
         } else {
-            return Err("--autolist требует --hostlist: автолист ведёт профиль с хостлистом".to_owned());
+            return Err(
+                "--autolist требует --hostlist: автолист ведёт профиль с хостлистом".to_owned(),
+            );
         }
     }
     let cfg = Config {
@@ -383,10 +403,16 @@ fn cmd_lists(args: &[String]) -> u8 {
         ipset.len()
     );
     if hostlist.skipped > 0 {
-        println!("  хостлист: пропущено {} строк, которые не удалось разобрать", hostlist.skipped);
+        println!(
+            "  хостлист: пропущено {} строк, которые не удалось разобрать",
+            hostlist.skipped
+        );
     }
     if ipset.skipped > 0 {
-        println!("  ипсет: пропущено {} строк, которые не удалось разобрать", ipset.skipped);
+        println!(
+            "  ипсет: пропущено {} строк, которые не удалось разобрать",
+            ipset.skipped
+        );
     }
 
     // Первые записи хостлиста — это гарантированные попадания; имя с приставкой — промах.
@@ -425,7 +451,10 @@ fn cmd_lists(args: &[String]) -> u8 {
             },
             200_000,
         );
-        let misses: Vec<Vec<u8>> = hits.iter().map(|name| [b"absent-".as_slice(), name].concat()).collect();
+        let misses: Vec<Vec<u8>> = hits
+            .iter()
+            .map(|name| [b"absent-".as_slice(), name].concat())
+            .collect();
         let mut k = 0;
         let miss = ns_per_op(
             || {
@@ -551,7 +580,12 @@ fn cmd_test(args: &[String]) -> u8 {
     }
     let targets = match std::fs::read_to_string(&opts.targets) {
         Ok(text) => text,
-        Err(error) => return fail(&format!("не удалось прочитать список целей {}: {error}", opts.targets.display())),
+        Err(error) => {
+            return fail(&format!(
+                "не удалось прочитать список целей {}: {error}",
+                opts.targets.display()
+            ));
+        }
     };
     let targets = match rabz::tester::read_targets(&targets) {
         Ok(targets) => targets,
@@ -573,6 +607,19 @@ fn cmd_test(args: &[String]) -> u8 {
     }
 }
 
+/// Путь без префикса `\\?\`, который добавляет `canonicalize`: так он читаем
+/// в сообщениях и в командной строке службы, а означает то же самое.
+fn plain(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    }
+}
+
 /// Абсолютный путь к файлу: так он верен из любой рабочей папки службы.
 fn absolute(path: &Path) -> Result<PathBuf, String> {
     let full = if path.is_absolute() {
@@ -583,7 +630,29 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
             .join(path)
     };
     full.canonicalize()
+        .map(plain)
         .map_err(|error| format!("не найден {}: {error}", full.display()))
+}
+
+/// Абсолютный путь к файлу, которого может ещё не быть (журнал службы):
+/// проверяется и раскрывается его папка, имя присоединяется как есть.
+fn absolute_or_new(path: &Path) -> Result<PathBuf, String> {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("не определить рабочую папку: {error}"))?
+            .join(path)
+    };
+    let name = full
+        .file_name()
+        .ok_or_else(|| format!("в пути нет имени файла: {}", full.display()))?;
+    let parent = full.parent().unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map(plain)
+        .map_err(|error| format!("не найден {}: {error}", parent.display()))?;
+    Ok(parent.join(name))
 }
 
 fn cmd_install(args: &[String]) -> u8 {
@@ -602,7 +671,7 @@ fn cmd_install(args: &[String]) -> u8 {
         return fail(&message);
     }
     let log = match &opts.log {
-        Some(log) => absolute(Path::new(log)),
+        Some(log) => absolute_or_new(Path::new(log)),
         None => Ok(strategy.parent().unwrap_or(Path::new(".")).join("rabz.log")),
     };
     let log = match log {
@@ -613,12 +682,20 @@ fn cmd_install(args: &[String]) -> u8 {
         Ok(exe) => exe,
         Err(error) => return fail(&format!("не определить путь к rabz.exe: {error}")),
     };
-    let arguments = format!("service --strategy \"{}\" --log \"{}\"", strategy.display(), log.display());
+    let arguments = format!(
+        "service --strategy \"{}\" --log \"{}\"",
+        strategy.display(),
+        log.display()
+    );
     match rabz::service::install(&opts.service_name, &exe, &arguments) {
         Ok(()) => {}
         Err(error) => return fail(&error.to_string()),
     }
-    println!("Служба «{}» зарегистрирована: запуск вместе с системой, журнал {}.", opts.service_name, log.display());
+    println!(
+        "Служба «{}» зарегистрирована: запуск вместе с системой, журнал {}.",
+        opts.service_name,
+        log.display()
+    );
     println!("Стратегия: {}", strategy.display());
     println!("Управление: rabz start | stop | status, удалить: rabz remove");
     0
@@ -631,7 +708,10 @@ fn cmd_remove(args: &[String]) -> u8 {
     };
     match rabz::service::remove(&opts.service_name) {
         Ok(()) => {
-            println!("Служба «{}» остановлена и помечена на удаление.", opts.service_name);
+            println!(
+                "Служба «{}» остановлена и помечена на удаление.",
+                opts.service_name
+            );
             0
         }
         Err(error) => fail(&error.to_string()),
@@ -673,24 +753,52 @@ fn cmd_service(args: &[String]) -> u8 {
         Ok(autolist) => autolist,
         Err(message) => return fail(&message),
     };
-    let log = opts.log.clone().unwrap_or_else(|| PathBuf::from("rabz.log"));
+    let log = opts
+        .log
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("rabz.log"));
     let output = match rabz::app::Output::file(&log) {
         Ok(output) => output,
         Err(error) => return fail(&format!("не открыть журнал {}: {error}", log.display())),
     };
     output.line(format!(
         "--- служба запущена {} ---",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
     ));
     let stop = Arc::new(rabz::service::stop_requested);
     let result = rabz::service::run(move || {
-        rabz::app::drive(strategy, cfg, autolist, output, None, stop)
-            .map(|_| ())
+        rabz::app::drive(strategy, cfg, autolist, output, None, stop).map(|_| ())
     });
     match result {
         Ok(()) => 0,
         Err(error) => fail(&format!(
             "диспетчер служб не принял программу ({error}): службу запускают через «rabz start»"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_path_may_not_exist_yet() {
+        // Журнала службы до первого запуска нет: путь строится по папке.
+        let dir = std::env::temp_dir().join(format!("rabz-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("service.log");
+        assert!(!log.exists());
+        let full = absolute_or_new(&log).unwrap();
+        assert_eq!(full, plain(dir.canonicalize().unwrap()).join("service.log"));
+        // Без префикса `\\?\`: путь читаем в командной строке службы.
+        assert!(!full.to_string_lossy().starts_with(r"\\?\"));
+        // Когда файл появился, оба способа дают один путь.
+        std::fs::write(&log, b"x").unwrap();
+        assert_eq!(absolute(&log).unwrap(), full);
+        // Папки нет - ошибки не прячем.
+        assert!(absolute_or_new(&dir.join("no-such-dir").join("x.log")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

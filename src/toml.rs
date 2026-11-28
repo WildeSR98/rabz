@@ -53,7 +53,10 @@ impl std::error::Error for ParseError {}
 impl Table {
     /// Запись по ключу.
     pub fn get(&self, key: &str) -> Option<&Entry> {
-        self.entries.iter().find(|(name, _)| name == key).map(|(_, entry)| entry)
+        self.entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, entry)| entry)
     }
 
     /// Вложенная таблица по ключу.
@@ -82,7 +85,8 @@ impl Table {
         let position = match self.entries.iter().position(|(name, _)| name == key) {
             Some(position) => position,
             None => {
-                self.entries.push((key.to_owned(), Entry::Table(Table::default())));
+                self.entries
+                    .push((key.to_owned(), Entry::Table(Table::default())));
                 self.entries.len() - 1
             }
         };
@@ -162,7 +166,12 @@ impl Value {
 
 /// Разбирает весь текст.
 pub fn parse(text: &str) -> Result<Table, ParseError> {
-    Parser { chars: text.chars().collect(), at: 0, line: 1 }.document()
+    Parser {
+        chars: text.chars().collect(),
+        at: 0,
+        line: 1,
+    }
+    .document()
 }
 
 struct Parser {
@@ -254,14 +263,18 @@ impl Parser {
                     }
                     self.skip_inline();
                     let value = self.value()?;
-                    let table = root.at(&current).ok_or_else(|| self.error("таблица не найдена"))?;
+                    let table = root
+                        .at(&current)
+                        .ok_or_else(|| self.error("таблица не найдена"))?;
                     // Ключ через точку задаёт путь во вложенные таблицы: они создаются по ходу.
-                    let (name, parents) = path.split_last().ok_or_else(|| self.error("пустой ключ"))?;
+                    let (name, parents) =
+                        path.split_last().ok_or_else(|| self.error("пустой ключ"))?;
                     let mut table = table;
                     for parent in parents {
                         table = table.subtable(parent);
                     }
-                    table.insert(name.clone(), Entry::Value(value));                    self.end_of_line()?;
+                    table.insert(name.clone(), Entry::Value(value));
+                    self.end_of_line()?;
                 }
             }
         }
@@ -269,19 +282,29 @@ impl Parser {
 
     /// Создаёт таблицу по пути заголовка; для массива таблиц добавляет новый элемент.
     fn define(&mut self, root: &mut Table, path: &[String], array: bool) -> Result<(), ParseError> {
-        let (name, parents) = path.split_last().ok_or_else(|| self.error("пустой заголовок таблицы"))?;
-        let parent = root.at(parents).ok_or_else(|| self.error("родительская таблица не таблица"))?;
+        let (name, parents) = path
+            .split_last()
+            .ok_or_else(|| self.error("пустой заголовок таблицы"))?;
+        let parent = root
+            .at(parents)
+            .ok_or_else(|| self.error("родительская таблица не таблица"))?;
         if array {
             let entry = parent.entries.iter_mut().find(|(key, _)| key == name);
             match entry {
                 Some((_, Entry::Array(tables))) => tables.push(Table::default()),
-                None => parent.entries.push((name.clone(), Entry::Array(vec![Table::default()]))),
-                Some(_) => return Err(self.error(format!("«{name}» уже определена не как массив таблиц"))),
+                None => parent
+                    .entries
+                    .push((name.clone(), Entry::Array(vec![Table::default()]))),
+                Some(_) => {
+                    return Err(self.error(format!("«{name}» уже определена не как массив таблиц")));
+                }
             }
         } else {
             let exists = parent.entries.iter().any(|(key, _)| key == name);
             if !exists {
-                parent.entries.push((name.clone(), Entry::Table(Table::default())));
+                parent
+                    .entries
+                    .push((name.clone(), Entry::Table(Table::default())));
             } else if parent.at(std::slice::from_ref(name)).is_none() {
                 return Err(self.error(format!("«{name}» уже определена не как таблица")));
             }
@@ -360,10 +383,9 @@ impl Parser {
             }
             Some(ch) if ch == '-' || ch == '+' || ch.is_ascii_alphanumeric() => {
                 let mut text = String::new();
-                while self
-                    .peek()
-                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '+' || ch == '_')
-                {
+                while self.peek().is_some_and(|ch| {
+                    ch.is_ascii_alphanumeric() || ch == '-' || ch == '+' || ch == '_'
+                }) {
                     text.push(self.next().expect("символ проверен"));
                 }
                 let digits = text.replace('_', "");
@@ -373,12 +395,15 @@ impl Parser {
                 if digits == "false" {
                     return Ok(Value::Bool(false));
                 }
-                digits
-                    .parse::<i64>()
-                    .map(Value::Int)
-                    .map_err(|_| self.error(format!("не разобрать число «{text}»: дробные числа и даты не поддержаны")))
+                digits.parse::<i64>().map(Value::Int).map_err(|_| {
+                    self.error(format!(
+                        "не разобрать число «{text}»: дробные числа и даты не поддержаны"
+                    ))
+                })
             }
-            Some(_) => Err(self.error("неизвестное значение: встроенные таблицы и многострочные строки не поддержаны")),
+            Some(_) => Err(self.error(
+                "неизвестное значение: встроенные таблицы и многострочные строки не поддержаны",
+            )),
             None => Err(self.error("ожидается значение")),
         }
     }
@@ -412,8 +437,12 @@ impl Parser {
     fn unicode(&mut self, digits: usize) -> Result<char, ParseError> {
         let mut code = 0u32;
         for _ in 0..digits {
-            let ch = self.next().ok_or_else(|| self.error("усечённая escape-последовательность"))?;
-            let digit = ch.to_digit(16).ok_or_else(|| self.error("в \\u нужны шестнадцатеричные цифры"))?;
+            let ch = self
+                .next()
+                .ok_or_else(|| self.error("усечённая escape-последовательность"))?;
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| self.error("в \\u нужны шестнадцатеричные цифры"))?;
             code = code * 16 + digit;
         }
         char::from_u32(code).ok_or_else(|| self.error("недопустимый код символа"))
@@ -454,7 +483,6 @@ fn is_bare(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,24 +518,78 @@ ports = []
 flag = false
 "#,
         );
-        assert_eq!(root.get("name"), Some(&Entry::Value(Value::Str("стратегия".to_owned()))));
-        assert_eq!(root.table("files").unwrap().get("base").unwrap().as_value().unwrap().as_str(), Some(r"E:\Новая папка\bin"));
+        assert_eq!(
+            root.get("name"),
+            Some(&Entry::Value(Value::Str("стратегия".to_owned())))
+        );
+        assert_eq!(
+            root.table("files")
+                .unwrap()
+                .get("base")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_str(),
+            Some(r"E:\Новая папка\bin")
+        );
         let profiles = root.tables("profile");
         assert_eq!(profiles.len(), 2);
         assert_eq!(
-            profiles[0].get("ports").unwrap().as_value().unwrap().as_array().unwrap(),
+            profiles[0]
+                .get("ports")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_array()
+                .unwrap(),
             &[
                 Value::Int(443),
                 Value::Str("19294-19344".to_owned()),
                 Value::Str("50000-50100".to_owned())
             ]
         );
-        assert_eq!(profiles[0].get("repeats").unwrap().as_value().unwrap().as_int(), Some(1024));
-        assert_eq!(profiles[0].get("flag").unwrap().as_value().unwrap().as_bool(), Some(true));
-        assert_eq!(profiles[1].get("flag").unwrap().as_value().unwrap().as_bool(), Some(false));
-        assert_eq!(profiles[1].get("ports").unwrap().as_value().unwrap().as_array().unwrap(), &[]);
+        assert_eq!(
+            profiles[0]
+                .get("repeats")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_int(),
+            Some(1024)
+        );
+        assert_eq!(
+            profiles[0]
+                .get("flag")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            profiles[1]
+                .get("flag")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            profiles[1]
+                .get("ports")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_array()
+                .unwrap(),
+            &[]
+        );
         let desync = profiles[0].table("desync").unwrap();
-        assert_eq!(desync.get("cutoff").unwrap().as_value().unwrap().as_str(), Some("n4"));
+        assert_eq!(
+            desync.get("cutoff").unwrap().as_value().unwrap().as_str(),
+            Some("n4")
+        );
         assert!(profiles[1].table("desync").is_none());
     }
 
@@ -516,13 +598,34 @@ flag = false
         let root = parse_ok(
             "a = \"x\\ty\\\"z\\\\\"\nb = 'C:\\raw\\path'\nc = \"\\u0041?\"\nd = -7\ne = \"q.r\"\nf.g = 1\n",
         );
-        let value = |key: &str| root.get(key).and_then(Entry::as_value).unwrap().as_str().unwrap();
+        let value = |key: &str| {
+            root.get(key)
+                .and_then(Entry::as_value)
+                .unwrap()
+                .as_str()
+                .unwrap()
+        };
         assert_eq!(value("a"), "x\ty\"z\\");
         assert_eq!(value("b"), "C:\\raw\\path");
         assert_eq!(value("c"), "\u{41}?");
-        assert_eq!(root.get("d").unwrap().as_value().unwrap().as_int(), Some(-7));
-        assert_eq!(root.get("e").unwrap().as_value().unwrap().as_str(), Some("q.r"));
-        assert_eq!(root.table("f").unwrap().get("g").unwrap().as_value().unwrap().as_int(), Some(1));
+        assert_eq!(
+            root.get("d").unwrap().as_value().unwrap().as_int(),
+            Some(-7)
+        );
+        assert_eq!(
+            root.get("e").unwrap().as_value().unwrap().as_str(),
+            Some("q.r")
+        );
+        assert_eq!(
+            root.table("f")
+                .unwrap()
+                .get("g")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_int(),
+            Some(1)
+        );
     }
 
     #[test]
@@ -540,5 +643,4 @@ flag = false
             assert_eq!(error.line, line, "{text:?}");
         }
     }
-
 }

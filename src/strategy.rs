@@ -110,7 +110,9 @@ impl Profile {
 
     /// Адрес назначения не исключён и входит в ипсет, если тот задан.
     pub fn matches_address(&self, address: IpAddr) -> bool {
-        self.ipset_exclude.as_ref().is_none_or(|set| !set.contains(address))
+        self.ipset_exclude
+            .as_ref()
+            .is_none_or(|set| !set.contains(address))
             && self.ipset.as_ref().is_none_or(|set| set.contains(address))
     }
 
@@ -119,14 +121,26 @@ impl Profile {
         self.l7.is_empty() || self.l7.contains(&l7)
     }
 
-    /// Хост есть в хостлисте профиля, а в исключениях его нет. Для профиля с
-    /// автолистом автолист считается частью хостлиста.
+    /// Хост проходит по хостлистам профиля: его нет в исключениях, и он есть
+    /// во включающем хостлисте, если тот задан. Профиль с автолистом считает
+    /// автолист частью хостлиста; профиль, у которого заданы только исключения
+    /// (или вообще нет хостлистов), проходит с любым хостом — так решает zapret.
     pub fn lists_host(&self, host: &[u8], autolist: &dyn Fn(&[u8]) -> bool) -> bool {
-        if self.hostlist_exclude.as_ref().is_some_and(|set| set.contains(host)) {
+        if self
+            .hostlist_exclude
+            .as_ref()
+            .is_some_and(|set| set.contains(host))
+        {
             return false;
         }
-        self.hostlist.as_ref().is_some_and(|set| set.contains(host))
-            || (self.desync.autolist && autolist(host))
+        if let Some(list) = &self.hostlist {
+            return list.contains(host) || (self.desync.autolist && autolist(host));
+        }
+        if self.desync.autolist {
+            return autolist(host);
+        }
+        // Включающего хостлиста нет: профиль целиком по адресу, исключения проверены выше.
+        true
     }
 }
 
@@ -165,16 +179,25 @@ pub struct Strategy {
 impl Strategy {
     /// Читает файл стратегии; относительные пути считаются от его папки.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = read_text(path)
-            .map_err(|error| format!("не удалось прочитать стратегию {}: {error}", path.display()))?;
-        let base = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let text = read_text(path).map_err(|error| {
+            format!("не удалось прочитать стратегию {}: {error}", path.display())
+        })?;
+        let base = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         Self::parse(&text, base)
     }
 
     /// Разбирает текст стратегии; `base` — папка, от которой считываются пути.
     pub fn parse(text: &str, base: &Path) -> Result<Self, String> {
         let root = crate::toml::parse(text).map_err(|error| error.to_string())?;
-        let base = match root.table("files").map(|files| string(files, "base", "files")).transpose()?.flatten() {
+        let base = match root
+            .table("files")
+            .map(|files| string(files, "base", "files"))
+            .transpose()?
+            .flatten()
+        {
             Some(dir) => base.join(dir),
             None => base.to_path_buf(),
         };
@@ -184,7 +207,9 @@ impl Strategy {
             profiles.push(profile(table, index, &base, &mut lists)?);
         }
         if profiles.is_empty() {
-            return Err("в стратегии нет ни одного профиля: нужен хотя бы один [[profile]]".to_owned());
+            return Err(
+                "в стратегии нет ни одного профиля: нужен хотя бы один [[profile]]".to_owned(),
+            );
         }
         let detector = match root.table("detector") {
             Some(table) => detector(table, &base)?,
@@ -281,7 +306,11 @@ impl Strategy {
                     Capture::add(ports, *range);
                 }
             }
-            if profile.desync.cutoff.is_some_and(|cutoff| cutoff.kind == CutoffKind::Packets) {
+            if profile
+                .desync
+                .cutoff
+                .is_some_and(|cutoff| cutoff.kind == CutoffKind::Packets)
+            {
                 capture.syn = true;
             }
             if profile.desync.autolist {
@@ -356,13 +385,21 @@ pub fn describe(profile: &Profile) -> String {
         if sources.is_empty() {
             sources.push("умолчания".to_owned());
         }
-        action.push(format!("фейки ({}) ×{}", sources.join(", "), desync.fake_repeats));
+        action.push(format!(
+            "фейки ({}) ×{}",
+            sources.join(", "),
+            desync.fake_repeats
+        ));
         if let Some(ttl) = desync.fake_ttl {
             action.push(format!("TTL фейка {ttl}"));
         }
     }
     if desync.split {
-        let positions: Vec<String> = desync.split_positions.iter().map(ToString::to_string).collect();
+        let positions: Vec<String> = desync
+            .split_positions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         let overlap = if desync.split_overlap.is_empty() {
             String::new()
         } else {
@@ -393,7 +430,11 @@ pub fn describe(profile: &Profile) -> String {
     format!(
         "{} [{} {ports}] — отбор: {}; воздействие: {}",
         profile.name,
-        if profile.proto == Proto::Tcp { "tcp" } else { "udp" },
+        if profile.proto == Proto::Tcp {
+            "tcp"
+        } else {
+            "udp"
+        },
         select.join("; "),
         action
     )
@@ -432,11 +473,19 @@ struct FileCache {
 }
 
 impl FileCache {
-    fn hostlist(&mut self, paths: &[PathBuf], inline: &[String]) -> Result<Option<Arc<HostList>>, String> {
+    fn hostlist(
+        &mut self,
+        paths: &[PathBuf],
+        inline: &[String],
+    ) -> Result<Option<Arc<HostList>>, String> {
         if paths.is_empty() && inline.is_empty() {
             return Ok(None);
         }
-        let key = paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        let key = paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
         if inline.is_empty() {
             if let Some((_, list)) = self.hostlists.iter().find(|(seen, _)| *seen == key) {
                 return Ok(Some(Arc::clone(list)));
@@ -458,7 +507,11 @@ impl FileCache {
         if paths.is_empty() {
             return Ok(None);
         }
-        let key = paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        let key = paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
         if let Some((_, list)) = self.ipsets.iter().find(|(seen, _)| *seen == key) {
             return Ok(Some(Arc::clone(list)));
         }
@@ -468,7 +521,12 @@ impl FileCache {
     }
 }
 
-fn profile(table: &Table, index: usize, base: &Path, cache: &mut FileCache) -> Result<Profile, String> {
+fn profile(
+    table: &Table,
+    index: usize,
+    base: &Path,
+    cache: &mut FileCache,
+) -> Result<Profile, String> {
     let name = string(table, "name", "")?.unwrap_or_else(|| format!("профиль {}", index + 1));
     let at = |message: String| format!("профиль «{name}»: {message}");
     let proto = match string(table, "proto", "")?.as_deref() {
@@ -479,14 +537,18 @@ fn profile(table: &Table, index: usize, base: &Path, cache: &mut FileCache) -> R
     let mut ports = Vec::new();
     for text in string_list(table, "ports", "")? {
         let range = PortRange::parse(&text).ok_or_else(|| {
-            at(format!("не разобрать порт «{text}»: нужно число или диапазон «1024-65535»"))
+            at(format!(
+                "не разобрать порт «{text}»: нужно число или диапазон «1024-65535»"
+            ))
         })?;
         Capture::add(&mut ports, range);
     }
     let mut l7 = Vec::new();
     for text in string_list(table, "l7", "")? {
         let filter = L7Filter::parse(&text).ok_or_else(|| {
-            at(format!("неизвестный протокол «{text}» в «l7»: quic, discord, stun, unknown, http, tls"))
+            at(format!(
+                "неизвестный протокол «{text}» в «l7»: quic, discord, stun, unknown, http, tls"
+            ))
         })?;
         if !l7.contains(&filter) {
             l7.push(filter);
@@ -498,7 +560,9 @@ fn profile(table: &Table, index: usize, base: &Path, cache: &mut FileCache) -> R
     let exclude = paths(table, "hostlist-exclude", base)?;
     let hostlist_exclude = cache.hostlist(&exclude, &[]).map_err(&at)?;
     let ipset = cache.ipset(&paths(table, "ipset", base)?).map_err(&at)?;
-    let ipset_exclude = cache.ipset(&paths(table, "ipset-exclude", base)?).map_err(&at)?;
+    let ipset_exclude = cache
+        .ipset(&paths(table, "ipset-exclude", base)?)
+        .map_err(&at)?;
     let mut desync = desync(table.table("desync"), base).map_err(at)?;
     desync.autolist = flag(table, "autolist", "")?.unwrap_or(false);
     Ok(Profile {
@@ -526,7 +590,9 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     let modes = string_list(table, "mode", "")?;
     for mode in &modes {
         if !matches!(mode.as_str(), "fake" | "multisplit") {
-            return Err(format!("неизвестное воздействие «{mode}»: есть fake и multisplit"));
+            return Err(format!(
+                "неизвестное воздействие «{mode}»: есть fake и multisplit"
+            ));
         }
     }
     if !modes.is_empty() {
@@ -534,7 +600,9 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
         desync.split = modes.iter().any(|mode| mode == "multisplit");
     }
     desync.fake_repeats = count(table, "repeats")?.unwrap_or(1) as u8;
-    desync.fake_ttl = count(table, "fake-ttl")?.filter(|&ttl| ttl != 0).map(|ttl| ttl as u8);
+    desync.fake_ttl = count(table, "fake-ttl")?
+        .filter(|&ttl| ttl != 0)
+        .map(|ttl| ttl as u8);
     desync.fake_seq_offset = count(table, "fake-seq-offset")?.unwrap_or(0) as u32;
     desync.fake_len = count(table, "fake-len")?.unwrap_or(0);
     desync.fake_tls = blobs(table, "fake-tls", base)?;
@@ -581,9 +649,13 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
 /// Пороги детектора и файл автолиста.
 fn detector(table: &Table, base: &Path) -> Result<(DetectorConfig, Option<PathBuf>), String> {
     let mut config = DetectorConfig::default();
-    config.fail_threshold = count(table, "fail-threshold")?.unwrap_or(config.fail_threshold.into()) as u8;
-    config.fail_window_ms = count(table, "fail-window")?.unwrap_or((config.fail_window_ms / 1000) as usize) as u64 * 1000;
-    config.retrans_threshold = count(table, "retrans-threshold")?.unwrap_or(config.retrans_threshold.into()) as u8;
+    config.fail_threshold =
+        count(table, "fail-threshold")?.unwrap_or(config.fail_threshold.into()) as u8;
+    config.fail_window_ms = count(table, "fail-window")?
+        .unwrap_or((config.fail_window_ms / 1000) as usize) as u64
+        * 1000;
+    config.retrans_threshold =
+        count(table, "retrans-threshold")?.unwrap_or(config.retrans_threshold.into()) as u8;
     if config.fail_threshold == 0 || config.retrans_threshold == 0 {
         return Err("пороги детектора должны быть не меньше единицы".to_owned());
     }
@@ -652,14 +724,21 @@ fn string_list(table: &Table, key: &str, context: &str) -> Result<Vec<String>, S
 fn numbers(table: &Table, key: &str) -> Result<Vec<usize>, String> {
     let items: &[Value] = match table.get(key) {
         None => return Ok(Vec::new()),
-        Some(Entry::Value(Value::Int(value))) => return Ok(vec![usize::try_from(*value).map_err(|_| type_error(key, "", "неотрицательное целое"))?]),
+        Some(Entry::Value(Value::Int(value))) => {
+            return Ok(vec![
+                usize::try_from(*value)
+                    .map_err(|_| type_error(key, "", "неотрицательное целое"))?,
+            ]);
+        }
         Some(Entry::Value(Value::Array(items))) => items,
         Some(_) => return Err(type_error(key, "", "массив целых чисел")),
     };
     items
         .iter()
         .map(|item| match item {
-            Value::Int(value) => usize::try_from(*value).map_err(|_| type_error(key, "", "неотрицательное целое")),
+            Value::Int(value) => {
+                usize::try_from(*value).map_err(|_| type_error(key, "", "неотрицательное целое"))
+            }
             _ => Err(type_error(key, "", "массив целых чисел")),
         })
         .collect()
@@ -667,11 +746,15 @@ fn numbers(table: &Table, key: &str) -> Result<Vec<usize>, String> {
 
 /// Пути из списка строк, присоединённые к `base`.
 fn paths(table: &Table, key: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
-    Ok(string_list(table, key, "")?.into_iter().map(|text| base.join(text)).collect())
+    Ok(string_list(table, key, "")?
+        .into_iter()
+        .map(|text| base.join(text))
+        .collect())
 }
 
 fn read_blob(path: &Path, what: &str) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("не удалось прочитать {what} {}: {error}", path.display()))?;
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("не удалось прочитать {what} {}: {error}", path.display()))?;
     if bytes.len() > MAX_FAKE_LEN {
         return Err(format!(
             "{what} {} длиной {} байт больше {MAX_FAKE_LEN}",

@@ -386,7 +386,10 @@ impl DesyncConfig {
             }
         }
         if self.fake_len > MAX_FAKE_LEN {
-            return Err(format!("длина фейка {} больше {MAX_FAKE_LEN}", self.fake_len));
+            return Err(format!(
+                "длина фейка {} больше {MAX_FAKE_LEN}",
+                self.fake_len
+            ));
         }
         if self.fake_ttl == Some(0) {
             return Err("TTL фейка должен быть не меньше 1".to_owned());
@@ -570,18 +573,60 @@ mod tests {
     #[test]
     fn ports_and_cutoff_are_parsed() {
         assert_eq!(PortRange::parse("443"), Some(PortRange::single(443)));
-        assert_eq!(PortRange::parse(" 1024-65535 "), Some(PortRange { first: 1024, last: 65535 }));
+        assert_eq!(
+            PortRange::parse(" 1024-65535 "),
+            Some(PortRange {
+                first: 1024,
+                last: 65535
+            })
+        );
         assert_eq!(PortRange::parse("20-10"), None);
         assert_eq!(PortRange::parse("70000"), None);
-        assert!(PortRange { first: 1024, last: 65535 }.contains(4430));
-        assert!(!PortRange { first: 1024, last: 65535 }.contains(443));
+        assert!(
+            PortRange {
+                first: 1024,
+                last: 65535
+            }
+            .contains(4430)
+        );
+        assert!(
+            !PortRange {
+                first: 1024,
+                last: 65535
+            }
+            .contains(443)
+        );
         assert_eq!(PortRange::parse("1-3").unwrap().to_string(), "1-3");
         assert_eq!(PortRange::single(80).to_string(), "80");
 
-        assert_eq!(Cutoff::parse("n4"), Some(Cutoff { kind: CutoffKind::Packets, value: 4 }));
-        assert_eq!(Cutoff::parse("d4"), Some(Cutoff { kind: CutoffKind::Data, value: 4 }));
-        assert_eq!(Cutoff::parse("s100"), Some(Cutoff { kind: CutoffKind::Sequence, value: 100 }));
-        assert_eq!(Cutoff::parse("4"), Some(Cutoff { kind: CutoffKind::Packets, value: 4 }));
+        assert_eq!(
+            Cutoff::parse("n4"),
+            Some(Cutoff {
+                kind: CutoffKind::Packets,
+                value: 4
+            })
+        );
+        assert_eq!(
+            Cutoff::parse("d4"),
+            Some(Cutoff {
+                kind: CutoffKind::Data,
+                value: 4
+            })
+        );
+        assert_eq!(
+            Cutoff::parse("s100"),
+            Some(Cutoff {
+                kind: CutoffKind::Sequence,
+                value: 100
+            })
+        );
+        assert_eq!(
+            Cutoff::parse("4"),
+            Some(Cutoff {
+                kind: CutoffKind::Packets,
+                value: 4
+            })
+        );
         assert_eq!(Cutoff::parse("n0"), None);
         assert_eq!(Cutoff::parse("x4"), None);
         assert_eq!(Cutoff::parse("n"), None);

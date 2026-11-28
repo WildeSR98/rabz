@@ -78,11 +78,23 @@ fn profiles_are_read_with_lists_and_desync() {
     assert!(youtube.matches_port(443) && youtube.matches_port(5000));
     assert!(!youtube.matches_port(80));
     let hosts = youtube.hostlist.as_ref().unwrap();
-    for listed in ["example.com", "sub.example.com", "user.net", "discord.media", "voice.discord.media"] {
+    for listed in [
+        "example.com",
+        "sub.example.com",
+        "user.net",
+        "discord.media",
+        "voice.discord.media",
+    ] {
         assert!(hosts.contains(listed.as_bytes()), "{listed}");
     }
     assert!(!hosts.contains(b"notexample.com"));
-    assert!(youtube.hostlist_exclude.as_ref().unwrap().contains(b"bad.example.com"));
+    assert!(
+        youtube
+            .hostlist_exclude
+            .as_ref()
+            .unwrap()
+            .contains(b"bad.example.com")
+    );
     assert!(!youtube.lists_host(b"bad.example.com", &|_| false));
     assert!(youtube.lists_host(b"example.com", &|_| false));
     let desync = &youtube.desync;
@@ -90,18 +102,33 @@ fn profiles_are_read_with_lists_and_desync() {
     assert_eq!(desync.fake_repeats, 8);
     assert_eq!(desync.fake_ttl, None, "по умолчанию TTL как у запроса");
     assert_eq!(desync.fake_tls, vec![vec![0x16, 3, 1, 0, 1, 1]]);
-    assert!(desync.fake_blobs.is_empty(), "список из командной строки не затронут");
+    assert!(
+        desync.fake_blobs.is_empty(),
+        "список из командной строки не затронут"
+    );
     assert!(desync.fooling_ts);
     assert_eq!(desync.ip_id, IpIdMode::Zero);
     assert_eq!(desync.split_positions, [1]);
     assert_eq!(desync.split_overlap.len(), 681);
     // Шаблон 6 байт повторяется по кругу.
-    assert_eq!(&desync.split_overlap[..12], &[0x16, 3, 1, 0, 1, 1, 0x16, 3, 1, 0, 1, 1]);
-    assert_eq!(desync.cutoff, Some(Cutoff { kind: CutoffKind::Packets, value: 4 }));
+    assert_eq!(
+        &desync.split_overlap[..12],
+        &[0x16, 3, 1, 0, 1, 1, 0x16, 3, 1, 0, 1, 1]
+    );
+    assert_eq!(
+        desync.cutoff,
+        Some(Cutoff {
+            kind: CutoffKind::Packets,
+            value: 4
+        })
+    );
 
     let games = &strategy.profiles[1];
     assert_eq!(games.proto, Proto::Udp);
-    assert!(games.matches_port(9000) && games.matches_port(443), "без ключа ports — любой порт");
+    assert!(
+        games.matches_port(9000) && games.matches_port(443),
+        "без ключа ports — любой порт"
+    );
     assert!(games.matches_address("10.1.2.3".parse().unwrap()));
     assert!(!games.matches_address("11.0.0.1".parse().unwrap()));
     assert!(games.desync.any_protocol);
@@ -126,7 +153,10 @@ fn capture_unions_ports_and_flags() {
     assert!(!has(&capture.tcp, 22));
     assert!(has(&capture.udp, 443) && has(&capture.udp, 65_000));
     assert!(capture.syn, "есть предел по пакетам — нужен SYN");
-    assert!(capture.inbound, "есть профиль с автолистом — нужны входящие");
+    assert!(
+        capture.inbound,
+        "есть профиль с автолистом — нужны входящие"
+    );
 }
 
 #[test]
@@ -142,7 +172,13 @@ fn detector_settings_and_autolist_file() {
 #[test]
 fn lists_are_read_once_for_several_profiles() {
     let base = temp_dir("shared");
-    std::fs::write(base.join("lists/ips.txt"), (0..1000).map(|i| format!("10.{}.0.0/16\n", i % 256)).collect::<String>()).unwrap();
+    std::fs::write(
+        base.join("lists/ips.txt"),
+        (0..1000)
+            .map(|i| format!("10.{}.0.0/16\n", i % 256))
+            .collect::<String>(),
+    )
+    .unwrap();
     let text = r#"
 [[profile]]
 proto = "udp"
@@ -157,7 +193,10 @@ ipset = ["lists/ips.txt"]
     let strategy = Strategy::parse(text, &base).unwrap();
     let first = std::sync::Arc::as_ptr(strategy.profiles[0].ipset.as_ref().unwrap());
     for profile in &strategy.profiles[1..] {
-        assert_eq!(std::sync::Arc::as_ptr(profile.ipset.as_ref().unwrap()), first);
+        assert_eq!(
+            std::sync::Arc::as_ptr(profile.ipset.as_ref().unwrap()),
+            first
+        );
     }
 }
 
@@ -166,24 +205,58 @@ fn base_directory_can_be_overridden() {
     let root = temp_dir("override");
     std::fs::create_dir_all(root.join("bundle/lists")).unwrap();
     std::fs::write(root.join("bundle/lists/h.txt"), "example.com\n").unwrap();
-    std::fs::write(root.join("strategy.toml"), "[[profile]]\nproto = \"tcp\"\nhostlist = [\"lists/h.txt\"]\n[files]\nbase = \"bundle\"\n").unwrap();
+    std::fs::write(
+        root.join("strategy.toml"),
+        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"lists/h.txt\"]\n[files]\nbase = \"bundle\"\n",
+    )
+    .unwrap();
     let strategy = Strategy::load(&root.join("strategy.toml")).unwrap();
-    assert!(strategy.profiles[0].hostlist.as_ref().unwrap().contains(b"example.com"));
+    assert!(
+        strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"example.com")
+    );
 }
 
 #[test]
 fn errors_name_the_profile_and_the_key() {
     let base = temp_dir("errors");
     let cases = [
-        ("[[profile]]\nname = \"x\"\nproto = \"icmp\"\n", "профиль «x»: не задан «proto»"),
-        ("[[profile]]\nname = \"x\"\nproto = \"tcp\"\nports = [\"http\"]\n", "не разобрать порт «http»"),
-        ("[[profile]]\nname = \"x\"\nproto = \"udp\"\nl7 = [\"smtp\"]\n", "неизвестный протокол «smtp»"),
-        ("[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"lists/none.txt\"]\n", "не удалось прочитать хостлист"),
-        ("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nmode = [\"fake\", \"rst\"]\n", "неизвестное воздействие «rst»"),
-        ("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nrepeats = \"8\"\n", "ключ «repeats»: ожидается целое число"),
-        ("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\ncutoff = \"soon\"\n", "не разобрать предел «soon»"),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"icmp\"\n",
+            "профиль «x»: не задан «proto»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nports = [\"http\"]\n",
+            "не разобрать порт «http»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"udp\"\nl7 = [\"smtp\"]\n",
+            "неизвестный протокол «smtp»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"lists/none.txt\"]\n",
+            "не удалось прочитать хостлист",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nmode = [\"fake\", \"rst\"]\n",
+            "неизвестное воздействие «rst»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nrepeats = \"8\"\n",
+            "ключ «repeats»: ожидается целое число",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\ncutoff = \"soon\"\n",
+            "не разобрать предел «soon»",
+        ),
         ("name = \"empty\"\n", "нет ни одного профиля"),
-        ("[detector]\nfail-threshold = 0\n[[profile]]\nproto = \"tcp\"\n", "пороги детектора"),
+        (
+            "[detector]\nfail-threshold = 0\n[[profile]]\nproto = \"tcp\"\n",
+            "пороги детектора",
+        ),
     ];
     for (text, expected) in cases {
         let error = Strategy::parse(text, &base).unwrap_err();
@@ -194,7 +267,10 @@ fn errors_name_the_profile_and_the_key() {
 impl Profile {
     fn cutoff_of(&self) -> &'static str {
         match self.desync.cutoff {
-            Some(Cutoff { kind: CutoffKind::Packets, value: 3 }) => "n3",
+            Some(Cutoff {
+                kind: CutoffKind::Packets,
+                value: 3,
+            }) => "n3",
             _ => "other",
         }
     }

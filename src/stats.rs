@@ -37,7 +37,8 @@ pub struct Stats {
     pub failures: AtomicU64,
     /// Имена хоста, внесённые в автолист.
     pub autolist: AtomicU64,
-    /// Сколько запросов дошло до каждого профиля.
+    /// Сколько пакетов получили воздействие каждого профиля. Повтор запроса
+    /// клиентом считается отдельно: воздействие получает и он, как в zapret.
     pub profile_hits: Box<[AtomicU64]>,
 }
 
@@ -108,7 +109,7 @@ pub struct StatsSnapshot {
     pub expired: u64,
     pub failures: u64,
     pub autolist: u64,
-    /// Сколько запросов дошло до каждого профиля.
+    /// Сколько пакетов получили воздействие каждого профиля.
     pub profile_hits: Vec<u64>,
 }
 
@@ -130,12 +131,16 @@ impl StatsSnapshot {
             expired: self.expired + other.expired,
             failures: self.failures + other.failures,
             autolist: self.autolist + other.autolist,
-            profile_hits: self
-                .profile_hits
-                .iter()
-                .zip(other.profile_hits)
-                .map(|(a, b)| a + b)
-                .collect(),
+            // Пустой снимок (начало суммы) не знает числа профилей: берём чужой список целиком.
+            profile_hits: if self.profile_hits.is_empty() {
+                other.profile_hits
+            } else {
+                self.profile_hits
+                    .iter()
+                    .zip(other.profile_hits)
+                    .map(|(a, b)| a + b)
+                    .collect()
+            },
         }
     }
 
@@ -185,5 +190,19 @@ mod tests {
         let stats = Stats::new(2);
         Stats::add(&stats.profile_hits[1], 9);
         assert_eq!(stats.snapshot().profile_hits, [0, 9]);
+    }
+
+    #[test]
+    fn sum_over_workers_keeps_profile_counters() {
+        // Как в отчёте движка: сумма начинается с пустого снимка.
+        let first = Stats::new(3);
+        Stats::add(&first.profile_hits[0], 4);
+        let second = Stats::new(3);
+        Stats::add(&second.profile_hits[0], 1);
+        Stats::add(&second.profile_hits[2], 2);
+        let total = [first.snapshot(), second.snapshot()]
+            .into_iter()
+            .fold(StatsSnapshot::default(), |sum, worker| sum.plus(worker));
+        assert_eq!(total.profile_hits, [5, 0, 2]);
     }
 }

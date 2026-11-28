@@ -28,13 +28,19 @@ impl Output {
         if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         Ok(Self(Arc::new(Mutex::new(file))))
     }
 
     /// Пишет строку; ошибки вывода (закрытая консоль) не мешают движку.
     pub fn line(&self, text: impl AsRef<str>) {
-        let mut out = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(out, "{}", text.as_ref());
         let _ = out.flush();
     }
@@ -78,7 +84,11 @@ pub fn drive(
         cfg.queue.size_bytes / 1_048_576
     ));
     for (index, profile) in strategy.profiles.iter().enumerate() {
-        output.line(format!("  {}. {}", index + 1, crate::strategy::describe(profile)));
+        output.line(format!(
+            "  {}. {}",
+            index + 1,
+            crate::strategy::describe(profile)
+        ));
     }
     if let Some(list) = &autolist {
         output.line(format!("Автолист: {} записей", list.len()));
@@ -114,7 +124,11 @@ pub fn drive(
         }
     }
     let outcome = engine.wait();
-    let names: Vec<String> = strategy.profiles.iter().map(|profile| profile.name.clone()).collect();
+    let names: Vec<String> = strategy
+        .profiles
+        .iter()
+        .map(|profile| profile.name.clone())
+        .collect();
     report(&outcome, &names, &output);
     if let Some(error) = &outcome.error {
         return Err(error.clone());
@@ -132,12 +146,7 @@ pub fn report(outcome: &Outcome, profile_names: &[String], output: &Output) {
     output.line("Движок остановлен.");
     output.line(format!(
         "Всего: исходящих {} пакетов, входящих {}, пачек {}, отправлено {}, фейков {}, разрезов {}",
-        totals.recv,
-        totals.inbound,
-        totals.batches,
-        totals.sent,
-        totals.fakes,
-        totals.splits
+        totals.recv, totals.inbound, totals.batches, totals.sent, totals.fakes, totals.splits
     ));
     output.line(format!(
         "Сборка из частей: задержано {}, собрано {}, отпущено без сборки {}",
@@ -155,16 +164,28 @@ pub fn report(outcome: &Outcome, profile_names: &[String], output: &Output) {
             .filter(|(hits, _)| **hits > 0)
             .map(|(hits, name)| format!("«{name}» — {hits}"))
             .collect();
-        output.line(format!("Запросов по профилям: {}", parts.join(", ")));
+        output.line(format!(
+            "Пакетов с воздействием по профилям: {}",
+            parts.join(", ")
+        ));
     }
     if outcome.workers.iter().any(|worker| worker.index > 0) {
         let total = totals.recv.max(1);
         let parts: Vec<String> = outcome
             .workers
             .iter()
-            .map(|worker| format!("{}: {:.1}%", worker.index, 100.0 * worker.stats.recv as f64 / total as f64))
+            .map(|worker| {
+                format!(
+                    "{}: {:.1}%",
+                    worker.index,
+                    100.0 * worker.stats.recv as f64 / total as f64
+                )
+            })
             .collect();
-        output.line(format!("Распределение приёма по шардам: {}", parts.join(", ")));
+        output.line(format!(
+            "Распределение приёма по шардам: {}",
+            parts.join(", ")
+        ));
     }
     if let Some(error) = &outcome.error {
         output.line(format!("Ошибка: {error}"));
@@ -176,11 +197,15 @@ fn rates(now: &[WorkerReport], previous: &[WorkerReport], window: Duration) -> S
     let sum = |workers: &[WorkerReport]| {
         workers
             .iter()
-            .fold(StatsSnapshot::default(), |acc, worker| acc.plus(worker.stats.clone()))
+            .fold(StatsSnapshot::default(), |acc, worker| {
+                acc.plus(worker.stats.clone())
+            })
     };
     let (total, before) = (sum(now), sum(previous));
     let seconds = window.as_secs_f64().max(0.001);
-    let per_sec = |field: fn(&StatsSnapshot) -> u64| (field(&total).saturating_sub(field(&before)) as f64) / seconds;
+    let per_sec = |field: fn(&StatsSnapshot) -> u64| {
+        (field(&total).saturating_sub(field(&before)) as f64) / seconds
+    };
     let mut line = format!(
         "{:>8.0} пакет/с  {:>8.0} отпр/с  {:>6.0} фейк/с  {:>5.0} разр/с  потери {}  ошибки {}  сборка: {}/{}  детектор: неудач {}, автолист +{}",
         per_sec(|stats| stats.recv + stats.inbound),
@@ -199,10 +224,12 @@ fn rates(now: &[WorkerReport], previous: &[WorkerReport], window: Duration) -> S
         let parts: Vec<String> = now
             .iter()
             .map(|worker| {
-                let got = worker
-                    .stats
-                    .recv
-                    .saturating_sub(previous.iter().find(|old| old.index == worker.index).map_or(0, |old| old.stats.recv));
+                let got = worker.stats.recv.saturating_sub(
+                    previous
+                        .iter()
+                        .find(|old| old.index == worker.index)
+                        .map_or(0, |old| old.stats.recv),
+                );
                 format!("{}:{}", worker.index, got)
             })
             .collect();

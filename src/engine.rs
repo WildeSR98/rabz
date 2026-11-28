@@ -348,12 +348,7 @@ mod tests {
             Vec::new(),
             crate::config::DesyncConfig::default(),
         );
-        let engine = Engine::start(
-            cfg,
-            Arc::new(strategy),
-            None,
-            Arc::new(|_: String| {}),
-        );
+        let engine = Engine::start(cfg, Arc::new(strategy), None, Arc::new(|_: String| {}));
         assert!(matches!(engine, Err(StartError::Config(_))));
     }
 }

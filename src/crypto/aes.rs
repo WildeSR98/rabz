@@ -133,10 +133,8 @@ fn substitute(block: &mut [u8; BLOCK_LEN]) {
 /// Сдвиг строк: строка `r` сдвигается влево на `r`; байты лежат по столбцам.
 fn shift_rows(block: &mut [u8; BLOCK_LEN]) {
     *block = [
-        block[0], block[5], block[10], block[15],
-        block[4], block[9], block[14], block[3],
-        block[8], block[13], block[2], block[7],
-        block[12], block[1], block[6], block[11],
+        block[0], block[5], block[10], block[15], block[4], block[9], block[14], block[3],
+        block[8], block[13], block[2], block[7], block[12], block[1], block[6], block[11],
     ];
 }
 
@@ -192,14 +190,8 @@ mod tests {
         // FIPS 197, приложение A.1: ключ и раундовый ключ раунда 1.
         let key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
         let aes = Aes128::new(&key);
-        assert_eq!(
-            hex(aes.round_key(1)),
-            "a0fafe1788542cb123a339392a6c7605"
-        );
-        assert_eq!(
-            hex(aes.round_key(10)),
-            "d014f9a8c9ee2589e13f0cc8b6630ca6"
-        );
+        assert_eq!(hex(aes.round_key(1)), "a0fafe1788542cb123a339392a6c7605");
+        assert_eq!(hex(aes.round_key(10)), "d014f9a8c9ee2589e13f0cc8b6630ca6");
     }
 
     #[test]

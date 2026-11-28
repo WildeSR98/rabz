@@ -34,7 +34,12 @@ unsafe extern "system" {
 
     fn FreeLibrary(module: *mut c_void) -> BOOL;
 
-    fn CreateEventW(attributes: *mut c_void, manual_reset: BOOL, initial: BOOL, name: *const u16) -> *mut c_void;
+    fn CreateEventW(
+        attributes: *mut c_void,
+        manual_reset: BOOL,
+        initial: BOOL,
+        name: *const u16,
+    ) -> *mut c_void;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     fn GetOverlappedResult(
         handle: *mut c_void,
@@ -191,7 +196,16 @@ impl Address {
             timestamp: i64::from_ne_bytes(bytes[..8].try_into().expect("ровно восемь байт")),
             flags: u32::from_ne_bytes(bytes[8..12].try_into().expect("ровно четыре байта")),
             reserved2: u32::from_ne_bytes(bytes[12..16].try_into().expect("ровно четыре байта")),
-            data: [word(16), word(24), word(32), word(40), word(48), word(56), word(64), word(72)],
+            data: [
+                word(16),
+                word(24),
+                word(32),
+                word(40),
+                word(48),
+                word(56),
+                word(64),
+                word(72),
+            ],
         }
     }
 
@@ -572,7 +586,12 @@ impl Handle {
     /// `buf` принимает байты пакетов, `addr` — их адреса; длина `addr` задаёт
     /// максимальный размер пачки. Оба буфера должны оставаться на месте и
     /// неизменными до [`Self::recv_take`]. Завершение ждут в [`Self::recv_wait`].
-    pub fn recv_start(&self, op: &mut RecvOp, buf: &mut [u8], addr: &mut [Address]) -> Result<(), Error> {
+    pub fn recv_start(
+        &self,
+        op: &mut RecvOp,
+        buf: &mut [u8],
+        addr: &mut [Address],
+    ) -> Result<(), Error> {
         debug_assert!(!addr.is_empty() && addr.len() <= BATCH_MAX);
         debug_assert!(buf.len() >= sys::MTU_MAX);
         if op.pending {
@@ -613,7 +632,8 @@ impl Handle {
     pub fn recv_wait(&self, op: &mut RecvOp, timeout_ms: Option<u32>) -> Result<bool, Error> {
         debug_assert!(op.pending);
         // SAFETY: событие создано в `RecvOp::new` и живёт вместе с ним.
-        let waited = unsafe { WaitForSingleObject(op.event.as_ptr(), timeout_ms.unwrap_or(INFINITE)) };
+        let waited =
+            unsafe { WaitForSingleObject(op.event.as_ptr(), timeout_ms.unwrap_or(INFINITE)) };
         if waited == WAIT_TIMEOUT {
             return Ok(false);
         }
@@ -623,7 +643,9 @@ impl Handle {
         op.pending = false;
         // SAFETY: операция завершена — событие сигнализировано; все указатели живы.
         let mut transferred: UINT = 0;
-        let ok = unsafe { GetOverlappedResult(self.raw.as_ptr(), &mut op.overlapped, &mut transferred, 1) };
+        let ok = unsafe {
+            GetOverlappedResult(self.raw.as_ptr(), &mut op.overlapped, &mut transferred, 1)
+        };
         if ok == 0 {
             return Err(Error::last("WinDivertRecvEx"));
         }

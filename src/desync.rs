@@ -44,8 +44,8 @@ pub fn generated_ip_id(mode: IpIdMode, pkt: &Packet<'_>, index: u32) -> Option<u
     }
 }
 
-/// Смещение значения TSval внутри TCP-заголовка.
-fn timestamp_offset(header: &[u8]) -> Option<usize> {
+/// Смещение значения опции `kind` с длиной `len` внутри TCP-заголовка.
+fn option_offset(header: &[u8], kind: u8, len: usize) -> Option<usize> {
     let end = ((*header.get(12)? >> 4) as usize) * 4;
     if !(20..=header.len()).contains(&end) {
         return None;
@@ -55,30 +55,39 @@ fn timestamp_offset(header: &[u8]) -> Option<usize> {
         match header[at] {
             0 => return None, // конец опций
             1 => at += 1,     // NOP
-            kind => {
-                let len = (*header.get(at + 1)? as usize).max(2);
-                if at + len > end {
+            found => {
+                let size = (*header.get(at + 1)? as usize).max(2);
+                if at + size > end {
                     return None;
                 }
-                // Опция Timestamps: вид 8, длина 10; за ними идёт TSval.
-                if kind == 8 && len == 10 {
+                if found == kind && size == len {
                     return Some(at + 2);
                 }
-                at += len;
+                at += size;
             }
         }
     }
     None
 }
 
-/// Значение TSval TCP-таймштампа пакета, если опция есть.
+/// Значение TSval TCP-таймстампа пакета, если опция есть.
 pub fn tcp_tsval(pkt: &Packet<'_>) -> Option<u32> {
     if !matches!(pkt.l4, L4::Tcp(_)) {
         return None;
     }
-    let at = timestamp_offset(&pkt.buf[pkt.transport..])? + pkt.transport;
+    let at = option_offset(&pkt.buf[pkt.transport..], 8, 10)? + pkt.transport;
     let value = pkt.buf.get(at..at + 4)?;
     Some(u32::from_be_bytes(value.try_into().ok()?))
+}
+
+/// MSS, названный в опциях сегмента: SYN несёт MSS своей стороны.
+pub fn tcp_mss(pkt: &Packet<'_>) -> Option<u16> {
+    if !matches!(pkt.l4, L4::Tcp(_)) {
+        return None;
+    }
+    let at = option_offset(&pkt.buf[pkt.transport..], 2, 4)? + pkt.transport;
+    let value = pkt.buf.get(at..at + 2)?;
+    Some(u16::from_be_bytes(value.try_into().ok()?))
 }
 
 /// Какие контрольные суммы в копии пересчитаны.
@@ -191,7 +200,7 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
     }
     let mut tsval_written = false;
     if let Some(tsval) = rw.tsval {
-        if let Some(offset) = timestamp_offset(&out[at..]).map(|offset| at + offset) {
+        if let Some(offset) = option_offset(&out[at..], 8, 10).map(|offset| at + offset) {
             out[offset..offset + 4].copy_from_slice(&tsval.to_be_bytes());
             tsval_written = true;
         }
@@ -281,14 +290,17 @@ pub fn fakes_possible(cfg: &DesyncConfig, pkt: &Packet<'_>) -> bool {
 /// Разрезает нагрузку TCP-сегмента на части и складывает их в `out`.
 ///
 /// Первая часть получает перекрытие: перед ней пишутся байты шаблона, а номер
-/// последовательности сдвигается назад на длину перекрытия. Если первая часть
-/// вместе с перекрытием не влезает в MTU, перекрытие отменяется — иначе
-/// соединение сломается.
+/// последовательности сдвигается назад на длину перекрытия. Когда MSS потока
+/// известен, перекрытие сохраняется всегда: часть длиннее MSS уйдёт сегментами
+/// ([`segment`]), как её разбил бы стек. Без MSS негабаритную часть нечем
+/// разрезать, и перекрытие отменяется, если первая часть вместе с ним не
+/// влезает в MTU, — так же делает zapret под Linux; в `winws` отмены нет.
 ///
 /// Возвращает число частей; `None` — разрезать нечего.
 pub fn multisplit<'a>(
     pkt: &Packet<'a>,
     cfg: &'a DesyncConfig,
+    mss: Option<u16>,
     out: &mut [Rewrite<'a>; MAX_SPLIT_PARTS],
 ) -> Option<usize> {
     let tcp = pkt.tcp()?;
@@ -309,11 +321,14 @@ pub fn multisplit<'a>(
     }
     let positions = &positions[..count];
 
-    // MTU: заголовки + перекрытие + первая часть.
-    let overlap = if pkt.payload + cfg.split_overlap.len() + positions[0] <= cfg.mtu {
-        cfg.split_overlap.len()
-    } else {
-        0
+    // Без MSS потока негабаритную часть нечем разрезать — перекрытие отменяется, если
+    // первая часть вместе с ним не влезает в MTU. С MSS часть уйдёт сегментами по [`segment`].
+    let overlap = match mss {
+        Some(_) => cfg.split_overlap.len(),
+        None if pkt.payload + cfg.split_overlap.len() + positions[0] <= cfg.mtu => {
+            cfg.split_overlap.len()
+        }
+        None => 0,
     };
 
     let mut start = 0usize;
@@ -333,6 +348,54 @@ pub fn multisplit<'a>(
         start = end;
     }
     Some(count + 1)
+}
+
+/// Сколько данных нагрузки влезает в сегмент, построенный по этому пакету:
+/// MSS потока минус TCP-опции сегмента (MSS считают для заголовка без опций).
+/// `None` — MSS потока неизвестен.
+pub fn segment_room(mss: Option<u16>, pkt: &Packet<'_>) -> Option<usize> {
+    let options = usize::from(pkt.tcp().map_or(0, |tcp| tcp.header_len.saturating_sub(20)));
+    mss.map(|mss| usize::from(mss).saturating_sub(options).max(1))
+}
+
+/// Делит данные изменения — приставку и нагрузку — на сегменты не длиннее `mss`,
+/// как их разбил бы стек: сегмент длиннее MSS до провода не доходит.
+///
+/// `origin` — исходный номер последовательности сегмента: для изменений без
+/// своего номера каждый кусок получает `origin` плюс смещение куска. Нагрузка
+/// `None` (исходная) не делится — возвращается одно целое изменение.
+pub fn segment<'a>(
+    rewrite: &Rewrite<'a>,
+    origin: u32,
+    mss: usize,
+) -> impl Iterator<Item = Rewrite<'a>> + 'a {
+    let whole = rewrite.payload.is_none();
+    let prefix = rewrite.prefix;
+    let payload = rewrite.payload.unwrap_or(&[]);
+    let total = prefix.len() + payload.len();
+    let step = mss.max(1);
+    let seq = rewrite.seq.unwrap_or(origin);
+    let base = *rewrite;
+    // Часть данных `data`, лежащих в потоке изменения со смещением `at`, попадающая в [start, end).
+    fn piece(data: &[u8], at: usize, start: usize, end: usize) -> &[u8] {
+        let from = start.saturating_sub(at);
+        let to = end.min(at + data.len()).saturating_sub(at);
+        data.get(from..to.max(from)).unwrap_or(&[])
+    }
+    (0..total.div_ceil(step).max(1)).map(move |index| {
+        let start = index * step;
+        let end = (start + step).min(total);
+        Rewrite {
+            payload: if whole {
+                None
+            } else {
+                Some(piece(payload, prefix.len(), start, end))
+            },
+            prefix: piece(prefix, 0, start, end),
+            seq: Some(seq.wrapping_add(start as u32)),
+            ..base
+        }
+    })
 }
 
 #[cfg(test)]
@@ -373,6 +436,151 @@ mod tests {
         let pkt = Packet::parse(&bytes).unwrap();
         assert_eq!(tcp_tsval(&pkt), Some(0x0102_0304));
         assert_eq!(pkt.payload(), &payload[..]);
+    }
+
+    #[test]
+    fn mss_is_read_from_the_options() {
+        // Опции: NOP, MSS (вид 2, длина 4, значение 1460), NOP, NOP, NOP — 8 байтов.
+        let mut bytes = packet(&[0x16, 0x03]);
+        bytes.splice(40..40, [1, 2, 4, 0x05, 0xB4, 1, 1, 1]);
+        let total = u16::from_be_bytes([bytes[2], bytes[3]]) + 8;
+        bytes[2..4].copy_from_slice(&total.to_be_bytes());
+        bytes[32] = 0x70;
+        testutil::fix_checksums(&mut bytes);
+        let pkt = Packet::parse(&bytes).unwrap();
+        assert_eq!(tcp_mss(&pkt), Some(1460));
+        assert_eq!(tcp_tsval(&pkt), None);
+        // Без опций MSS нет; для UDP-пакета — тоже.
+        assert_eq!(tcp_mss(&Packet::parse(&packet(&[0x16])).unwrap()), None);
+        assert_eq!(
+            tcp_mss(
+                &Packet::parse(&testutil::udp_ipv4(
+                    [1, 1, 1, 1],
+                    [2, 2, 2, 2],
+                    1,
+                    443,
+                    &[0]
+                ))
+                .unwrap()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn overlap_without_mss_follows_the_mtu() {
+        // Перекрытие 681 байт и первая часть в 1 байт, как в профиле youtube.
+        fn first<'a>(pkt: &Packet<'a>, cfg: &'a DesyncConfig, mss: Option<u16>) -> Rewrite<'a> {
+            let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+            assert_eq!(multisplit(pkt, cfg, mss, &mut parts), Some(2));
+            parts[0]
+        }
+        let payload = [0x16u8; 200];
+        let mut cfg = DesyncConfig {
+            split: true,
+            split_positions: vec![1],
+            split_overlap: vec![0xAA; 681],
+            mtu: 1500,
+            ..DesyncConfig::default()
+        };
+        let bytes = packet(&payload);
+        let pkt = Packet::parse(&bytes).unwrap();
+        let seq = pkt.tcp().unwrap().seq;
+        // MSS неизвестен: предел — MTU без заголовков; перекрытие влезает.
+        assert_eq!(first(&pkt, &cfg, None).prefix.len(), 681);
+        assert_eq!(first(&pkt, &cfg, None).seq, Some(seq.wrapping_sub(681)));
+        // Не влезает в MTU — отменяется: негабаритную часть нечем разрезать.
+        cfg.mtu = 600;
+        let part = first(&pkt, &cfg, None);
+        assert_eq!(part.prefix.len(), 0);
+        assert_eq!(part.seq, Some(seq));
+        assert_eq!(part.payload, Some(&payload[..1]));
+        // MSS известен — перекрытие остаётся при любом размере: часть уйдёт сегментами.
+        assert_eq!(first(&pkt, &cfg, Some(536)).prefix.len(), 681);
+    }
+
+    #[test]
+    fn segment_room_excludes_the_tcp_options() {
+        // Сегмент без опций вмещает весь MSS; с таймштампами (12 байтов) — на 12 меньше.
+        let bytes = packet(&[0x16]);
+        let plain = Packet::parse(&bytes).unwrap();
+        assert_eq!(segment_room(Some(536), &plain), Some(536));
+        let with_options = testutil::tcp_ipv4_with_timestamp(
+            [10, 0, 0, 2],
+            [1, 2, 3, 4],
+            51_000,
+            443,
+            7,
+            1,
+            0,
+            true,
+            &[0x16],
+        );
+        let pkt = Packet::parse(&with_options).unwrap();
+        assert_eq!(segment_room(Some(536), &pkt), Some(524));
+        assert_eq!(segment_room(None, &pkt), None);
+    }
+
+    #[test]
+    fn segments_never_exceed_the_mss() {
+        let payload = [0x16u8; 200];
+        let cfg = DesyncConfig {
+            split: true,
+            split_positions: vec![1],
+            split_overlap: vec![0xAA; 681],
+            mtu: 1500,
+            ..DesyncConfig::default()
+        };
+        let bytes = packet(&payload);
+        let pkt = Packet::parse(&bytes).unwrap();
+        let seq = pkt.tcp().unwrap().seq;
+        let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+        assert_eq!(multisplit(&pkt, &cfg, Some(536), &mut parts), Some(2));
+
+        // Часть с перекрытием: 681 + 1 байт — два сегмента, как их разбил бы стек при MSS 536.
+        let pieces: Vec<Rewrite<'_>> = segment(&parts[0], seq, 536).collect();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].prefix.len(), 536);
+        assert_eq!(pieces[0].payload, Some(&[][..]));
+        assert_eq!(pieces[1].prefix.len(), 145);
+        assert_eq!(pieces[1].payload, Some(&payload[..1]));
+        // Номера последовательности идут подряд от сдвинутого назад начала.
+        assert_eq!(pieces[0].seq, Some(seq.wrapping_sub(681)));
+        assert_eq!(pieces[1].seq, Some(seq.wrapping_sub(681 - 536)));
+        // Склеенные куски дают те же данные, что и целая часть.
+        let whole: Vec<u8> = parts[0]
+            .prefix
+            .iter()
+            .chain(parts[0].payload.unwrap())
+            .copied()
+            .collect();
+        let glued: Vec<u8> = pieces
+            .iter()
+            .flat_map(|piece| piece.prefix.iter().chain(piece.payload.unwrap()))
+            .copied()
+            .collect();
+        assert_eq!(glued, whole);
+        // Остаток разреза влезает целиком: один сегмент без изменений, кроме номера.
+        let pieces: Vec<Rewrite<'_>> = segment(&parts[1], seq, 536).collect();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].payload, Some(&payload[1..]));
+        assert_eq!(pieces[0].seq, Some(seq.wrapping_add(1)));
+
+        // Фейк в 661 байт: два сегмента с исходного номера последовательности, прочее — как у фейка.
+        let blob = [0xBBu8; 661];
+        let fake = fake(&pkt, &cfg, Some(&blob), Some(7));
+        let pieces: Vec<Rewrite<'_>> = segment(&fake, seq, 536).collect();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].payload, Some(&blob[..536]));
+        assert_eq!(pieces[1].payload, Some(&blob[536..]));
+        assert_eq!(
+            (pieces[0].seq, pieces[1].seq),
+            (Some(seq), Some(seq.wrapping_add(536)))
+        );
+        assert_eq!((pieces[0].ip_id, pieces[1].ttl), (Some(7), cfg.fake_ttl));
+        // Всё влезает — один сегмент; исходная нагрузка не делится.
+        assert_eq!(segment(&fake, seq, 1460).count(), 1);
+        assert_eq!(segment(&Rewrite::default(), seq, 536).count(), 1);
     }
 
     #[test]

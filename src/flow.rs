@@ -6,8 +6,8 @@
 //! хешем ключа, а внутри группы из четырёх ячеек вытесняется самая давно не
 //! тронутая. Аллокаций в цикле нет — кроме сборки запроса из частей.
 
-use std::net::IpAddr;
 use std::hash::Hasher;
+use std::net::IpAddr;
 
 use crate::fx::FxHasher;
 
@@ -165,6 +165,8 @@ pub struct Flow {
     pub data: u32,
     /// Начальный номер последовательности: относительный номер первого байта данных — 1.
     pub seq0: u32,
+    /// MSS из SYN потока — предел нагрузки сегмента; `None`, если SYN не виделся.
+    pub mss: Option<u16>,
     /// Первый запрос потока: диапазон номеров последовательности.
     pub req_seq: u32,
     pub req_end: u32,
@@ -201,6 +203,7 @@ impl Default for Flow {
             packets: 0,
             data: 0,
             seq0: 0,
+            mss: None,
             req_seq: 0,
             req_end: 0,
             req_seen: 0,
@@ -258,13 +261,17 @@ impl FlowTable {
     /// Поток по ключу, если он есть в таблице.
     pub fn get(&self, key: &FlowKey) -> Option<&Flow> {
         let first = (key.hash() as u32 & self.mask) as usize * WAYS;
-        self.slots[first..first + WAYS].iter().find(|flow| flow.key == Some(*key))
+        self.slots[first..first + WAYS]
+            .iter()
+            .find(|flow| flow.key == Some(*key))
     }
 
     /// Поток по ключю для изменения.
     pub fn get_mut(&mut self, key: &FlowKey) -> Option<&mut Flow> {
         let first = (key.hash() as u32 & self.mask) as usize * WAYS;
-        self.slots[first..first + WAYS].iter_mut().find(|flow| flow.key == Some(*key))
+        self.slots[first..first + WAYS]
+            .iter_mut()
+            .find(|flow| flow.key == Some(*key))
     }
 
     /// Поток по ключу; отсутствующий создаётся. Второй элемент — задержка
@@ -303,7 +310,10 @@ impl FlowTable {
     /// Все задержки, у которых истёк срок; потоки их теряют.
     pub fn expire(&mut self, now_ms: u64) -> impl Iterator<Item = Box<Hold>> + '_ {
         self.slots.iter_mut().filter_map(move |flow| {
-            let due = flow.hold.as_ref().is_some_and(|hold| hold.deadline_ms <= now_ms);
+            let due = flow
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.deadline_ms <= now_ms);
             if !due {
                 return None;
             }

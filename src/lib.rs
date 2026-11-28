@@ -22,13 +22,13 @@
 //! | [`engine`] | Воркеры с циклом `recv_ex` / `send_ex`, запуск и остановка |
 //! | [`config`] | Настройки движка и параметры воздействия |
 
-pub mod cache;
-pub mod config;
-pub mod crypto;
-#[cfg(windows)]
-pub mod console;
 #[cfg(windows)]
 pub mod app;
+pub mod cache;
+pub mod config;
+#[cfg(windows)]
+pub mod console;
+pub mod crypto;
 pub mod decide;
 pub mod desync;
 pub mod detect;
@@ -43,10 +43,10 @@ pub mod service;
 pub mod shard;
 pub mod stats;
 pub mod strategy;
-#[cfg(feature = "testutil")]
-pub mod testutil;
 #[cfg(windows)]
 pub mod tester;
+#[cfg(feature = "testutil")]
+pub mod testutil;
 pub mod toml;
 #[cfg(windows)]
 pub mod windivert;

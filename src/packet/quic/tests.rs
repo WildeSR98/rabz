@@ -61,7 +61,10 @@ dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84\
 2158407dd074ee";
 
 fn unhex(text: &str) -> Vec<u8> {
-    let digits: Vec<u8> = text.bytes().filter(|byte| byte.is_ascii_hexdigit()).collect();
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|byte| byte.is_ascii_hexdigit())
+        .collect();
     digits
         .chunks(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
@@ -92,7 +95,10 @@ fn keys_match_rfc_9001_appendix_a1() {
     assert_eq!(hex(&keys.iv), "fa044b2f42a3fd3b46fb255c");
     assert_eq!(hex(&keys.hp), "9f50449e04a0e810283a1e9933adedd2");
     // Другая версия и другой идентификатор дают другие ключи.
-    assert_ne!(keys, InitialKeys::derive(&unhex("8394c8f03e515708"), 0x6b33_43cf));
+    assert_ne!(
+        keys,
+        InitialKeys::derive(&unhex("8394c8f03e515708"), 0x6b33_43cf)
+    );
     assert_ne!(keys, InitialKeys::derive(&unhex("8394c8f03e515709"), 1));
 }
 
@@ -141,7 +147,10 @@ fn truncation_never_panics() {
     for cut in 0..packet.len() {
         let head = &packet[..cut];
         let _ = is_initial(head);
-        assert!(initial_sni(head, &mut clean, &mut crypto).is_none(), "усечение до {cut}");
+        assert!(
+            initial_sni(head, &mut clean, &mut crypto).is_none(),
+            "усечение до {cut}"
+        );
     }
 }
 
@@ -150,12 +159,21 @@ fn is_initial_follows_zapret_conditions() {
     let body = vec![0u8; 250];
     let none: &[u8] = &[];
     assert!(is_initial(&datagram(0xC3, 1, none, &body)));
-    assert!(is_initial(&datagram(0xC3, 0xff00_0016, none, &body)), "черновик 22");
-    assert!(is_initial(&datagram(0xC3, 0x1a2a_3a4a, none, &body)), "зарезервированная версия");
+    assert!(
+        is_initial(&datagram(0xC3, 0xff00_0016, none, &body)),
+        "черновик 22"
+    );
+    assert!(
+        is_initial(&datagram(0xC3, 0x1a2a_3a4a, none, &body)),
+        "зарезервированная версия"
+    );
     // Вторая версия QUIC: тип Initial — 01.
     assert!(is_initial(&datagram(0xD3, 0x6b33_43cf, none, &body)));
     assert!(!is_initial(&datagram(0xC3, 0x6b33_43cf, none, &body)));
-    assert!(!is_initial(&datagram(0xD3, 1, none, &body)), "0-RTT первой версии");
+    assert!(
+        !is_initial(&datagram(0xD3, 1, none, &body)),
+        "0-RTT первой версии"
+    );
 
     // Короткая датаграмма и короткая защищённая часть не годятся.
     assert!(!is_initial(&datagram(0xC3, 1, none, &body[..200])));
@@ -193,7 +211,11 @@ fn varint_is_decoded() {
     assert_eq!(varint(&[0x25]), Some((37, 1)));
     assert_eq!(varint(&[0x3b]), Some((59, 1)));
     assert_eq!(varint(&[0x7b, 0x25]), Some((15141, 2)));
-    assert_eq!(varint(&[0x7b]), None, "старшие биты 01 требуют второго байта");
+    assert_eq!(
+        varint(&[0x7b]),
+        None,
+        "старшие биты 01 требуют второго байта"
+    );
     // Значения из RFC 9000, раздел 16: длины 1, 2, 4 и 8 байт.
     assert_eq!(varint(&[0x37]), Some((55, 1)));
     assert_eq!(varint(&[0x7b, 0xbd]), Some((15293, 2)));
@@ -211,7 +233,9 @@ fn varint_is_decoded() {
 fn crypto_frames_are_joined() {
     let mut out = [0xEE; BUFFER_LEN];
     // Заполнение, CRYPTO(0, «abc»), эхо, CRYPTO(3, «def»), заполнение.
-    let clean = [0, 6, 0, 3, b'a', b'b', b'c', 1, 6, 3, 3, b'd', b'e', b'f', 0, 0];
+    let clean = [
+        0, 6, 0, 3, b'a', b'b', b'c', 1, 6, 3, 3, b'd', b'e', b'f', 0, 0,
+    ];
     assert_eq!(crypto_reassemble(&clean, &mut out), Some((6, true)));
     assert_eq!(&out[..6], b"abcdef");
     assert_eq!(out[6], 0, "за пределами данных — нули, а не прошлый пакет");

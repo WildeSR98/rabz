@@ -17,7 +17,7 @@
 
 param(
     [string]$VmName = 'WinDivert-Test',
-    [string[]]$Probes = @('quic-one', 'quic-two', 'quic-unlisted', 'discord-voice', 'tcp-any', 'udp-any'),
+    [string[]]$Probes = @('quic-one', 'quic-two', 'quic-unlisted', 'discord-voice', 'tcp-any', 'udp-any', 'tls-two'),
     # An address of discord.com: listed in the hostlist, outside the ipset.
     [string]$DiscordIp = '',
     # An address from ipset-all that accepts TCP on 8080 (Cloudflare does).
@@ -35,7 +35,8 @@ $blobs = Join-Path $Out 'blobs'
 
 if (-not $Bundle) {
     $running = Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | Select-Object -First 1
-    if ($running) { $Bundle = Split-Path -Parent (Split-Path -Parent $running.ExecutablePath) }
+    # The path of a process running as administrator is not readable without rights.
+    if ($running -and $running.ExecutablePath) { $Bundle = Split-Path -Parent (Split-Path -Parent $running.ExecutablePath) }
 }
 if (-not $Bundle) { throw 'Pass -Bundle <folder with bin and lists>.' }
 if (-not $DiscordIp) { $DiscordIp = @(Resolve-DnsName discord.com -Type A | Where-Object Type -eq 'A' | Select-Object -First 1).IPAddress }
@@ -71,16 +72,22 @@ function Capture([string]$Name, [scriptblock]$Send) {
 
 # The engine lives until --duration runs out; that is when it prints its totals.
 $analyzer = Join-Path $repo 'stand\wire\probes.py'
+# Local ports of the probes - the same on both machines (see Send-Probe.ps1).
+$ports = @{
+    'quic-one' = 47001; 'quic-two' = 47002; 'quic-unlisted' = 47003;
+    'discord-voice' = 47004; 'tcp-any' = 47005; 'udp-any' = 47006; 'tls-two' = 47007
+}
 $seconds = $Probes.Count * 15 + 30
 Start-And-Check "--strategy $Strategy" $seconds
 try {
     foreach ($probe in $Probes) {
         $target = if ($probe -match '^(tcp|udp)-any$') { $IpsetIp } else { $DiscordIp }
+        $port = $ports[$probe]
         ''
-        "=== $probe -> $target"
+        "=== $probe -> $target : $port"
         '--- original (host)'
         $pcap = Capture "$probe-original" { & (Join-Path $PSScriptRoot 'Send-Probe.ps1') -Probe $probe -Ip $target -Dir $FixturesDir }
-        python -I "$analyzer" $pcap $hostIp $target $blobs
+        python -I "$analyzer" $pcap $hostIp $target $blobs --sport $port
         '--- rabz (guest)'
         $pcap = Capture "$probe-rabz" {
             In-Guest {
@@ -88,7 +95,7 @@ try {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\rabz\send-probe.ps1 -Probe $a.probe -Ip $a.ip -Dir C:\rabz\fixtures
             } @{ probe = $probe; ip = $target }
         }
-        python -I "$analyzer" $pcap $guestIp $target $blobs
+        python -I "$analyzer" $pcap $guestIp $target $blobs --dedupe --sport $port
     }
 } finally {
     Wait-Engine ($seconds + 15) | ForEach-Object { "  $_" }

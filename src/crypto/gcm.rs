@@ -1,7 +1,7 @@
 //! Режим GCM (NIST SP 800-38D) на AES-128: зашифрование с меткой и
 //! расшифровка с проверкой метки. Нонса — 12 байт, как в QUIC.
 
-use super::aes::{BLOCK_LEN, Aes128};
+use super::aes::{Aes128, BLOCK_LEN};
 
 pub const TAG_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
@@ -65,7 +65,11 @@ fn counter_mode(aes: &Aes128, mut counter: [u8; BLOCK_LEN], data: &mut [u8]) {
             *byte ^= key;
         }
         // Инкремент младших 32 бит счётчика.
-        let low = u32::from_be_bytes(counter[12..].try_into().expect("хвост блока равен 4 байтам"));
+        let low = u32::from_be_bytes(
+            counter[12..]
+                .try_into()
+                .expect("хвост блока равен 4 байтам"),
+        );
         counter[12..].copy_from_slice(&low.wrapping_add(1).to_be_bytes());
     }
 }
@@ -181,7 +185,10 @@ mod tests {
             let plain: Vec<u8> = (0..len).map(|i| i as u8).collect();
             let mut data = plain.clone();
             let tag = gcm_encrypt(&aes, &nonce, aad, &mut data);
-            assert!(gcm_decrypt(&aes, &nonce, aad, &mut data, &tag), "длина {len}");
+            assert!(
+                gcm_decrypt(&aes, &nonce, aad, &mut data, &tag),
+                "длина {len}"
+            );
             assert_eq!(data, plain);
             // Другая метка, другие AAD и изменённый текст отвергаются.
             let mut other = tag;

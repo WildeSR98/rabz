@@ -15,6 +15,10 @@ $ErrorActionPreference = 'Stop'
 $empty = New-Object System.Security.SecureString
 $GuestCredential = New-Object System.Management.Automation.PSCredential('Admin', $empty)
 
+# The stand's scratch folder on the host: guest logs and decoded reports. What lands
+# here is for the local check only, not for the repository.
+New-Item -ItemType Directory -Force -Path 'E:\VMs\scratch' | Out-Null
+
 function In-Guest {
     param([scriptblock]$Body, [hashtable]$Arguments = @{})
     Invoke-Command -VMName $VmName -Credential $GuestCredential -ScriptBlock $Body -ArgumentList (,$Arguments)
@@ -88,11 +92,12 @@ function Show-Log {
     }
 }
 
-# Only the engine's final totals: they are the last three lines of its output.
+# Only the engine's final report: the lines that do not start with the per-second
+# status (those begin with spaces and a number).
 function Show-Totals {
     In-Guest {
         Get-Content -LiteralPath C:\rabz\out.log -Encoding UTF8 -ErrorAction SilentlyContinue |
-            Where-Object { $_.Trim() } | Select-Object -Last 3
+            Where-Object { $_.Trim() -and $_ -notmatch '^\s+\d' } | Select-Object -Last 6
     }
 }
 

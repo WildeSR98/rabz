@@ -16,7 +16,9 @@ pub fn is_request(payload: &[u8]) -> bool {
 /// `None`, если `payload` начинается не со строки запроса.
 fn request_line(payload: &[u8]) -> Option<(&[u8], usize)> {
     let end = payload.iter().position(|&byte| byte == b'\n')?;
-    let line = payload[..end].strip_suffix(b"\r").unwrap_or(&payload[..end]);
+    let line = payload[..end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&payload[..end]);
     let mut words = line.split(|&byte| byte == b' ');
     // Метод — только заглавные буквы.
     let method = words.next()?;
@@ -115,12 +117,13 @@ fn second_level(host: &[u8]) -> &[u8] {
 ///
 /// У адреса IPv6 в квадратных скобках порт стоит за скобкой: `[::1]:8080`.
 fn strip_port(host: &[u8]) -> &[u8] {
-    let host = host.strip_prefix(b"[").and_then(|rest| {
-        let end = rest.iter().position(|&byte| byte == b']')?;
-        Some(&rest[..end])
-    }).unwrap_or_else(|| {
-        host.split(|&byte| byte == b':').next().unwrap_or(host)
-    });
+    let host = host
+        .strip_prefix(b"[")
+        .and_then(|rest| {
+            let end = rest.iter().position(|&byte| byte == b']')?;
+            Some(&rest[..end])
+        })
+        .unwrap_or_else(|| host.split(|&byte| byte == b':').next().unwrap_or(host));
     host.strip_suffix(b".").unwrap_or(host)
 }
 
@@ -149,13 +152,28 @@ mod tests {
     fn rejects_other_traffic() {
         assert_eq!(request_host(b""), None);
         assert!(!is_request(b"HTTP/1.1 200 OK\r\n\r\n"));
-        assert_eq!(request_host(b"HTTP/1.1 200 OK\r\nHost: example.com\r\n"), None);
-        assert_eq!(request_host(b"GET / HTTP/1.1\r\nX-Host: example.com\r\n\r\n"), None);
-        assert_eq!(request_host(b"get / HTTP/1.1\r\nHost: example.com\r\n\r\n"), None);
+        assert_eq!(
+            request_host(b"HTTP/1.1 200 OK\r\nHost: example.com\r\n"),
+            None
+        );
+        assert_eq!(
+            request_host(b"GET / HTTP/1.1\r\nX-Host: example.com\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            request_host(b"get / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            None
+        );
         // Заголовки кончились, имени не было.
-        assert_eq!(request_host(b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\nbody"), None);
+        assert_eq!(
+            request_host(b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\nbody"),
+            None
+        );
         // Пустое значение — пустое имя, а не паника.
-        assert_eq!(request_host(b"GET / HTTP/1.1\r\nHost:\r\n\r\n"), Some(&b""[..]));
+        assert_eq!(
+            request_host(b"GET / HTTP/1.1\r\nHost:\r\n\r\n"),
+            Some(&b""[..])
+        );
     }
 
     #[test]
@@ -166,7 +184,8 @@ mod tests {
 
     #[test]
     fn foreign_redirect_is_told_from_own() {
-        let blocked = b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?host=example.com\r\n\r\n";
+        let blocked =
+            b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?host=example.com\r\n\r\n";
         assert!(is_foreign_redirect(blocked, b"example.com"));
         assert!(is_foreign_redirect(
             b"HTTP/1.0 307 Temporary Redirect\nlocation: https://stub.io/x\n",
@@ -181,8 +200,14 @@ mod tests {
             b"HTTP/1.1 301 Moved\r\nLocation: http://other.io/\r\n\r\n",
             b"example.com"
         ));
-        assert!(!is_foreign_redirect(b"HTTP/1.1 302 Found\r\n\r\n", b"example.com"));
-        assert!(!is_foreign_redirect(b"HTTP/1.1 200 OK\r\n\r\n", b"example.com"));
+        assert!(!is_foreign_redirect(
+            b"HTTP/1.1 302 Found\r\n\r\n",
+            b"example.com"
+        ));
+        assert!(!is_foreign_redirect(
+            b"HTTP/1.1 200 OK\r\n\r\n",
+            b"example.com"
+        ));
         assert!(!is_foreign_redirect(b"<html>503</html>", b"example.com"));
     }
 

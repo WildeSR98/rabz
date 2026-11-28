@@ -43,7 +43,10 @@ impl ShardPlan {
         Self {
             count: wanted.clamp(1, MAX_SHARDS),
             outbound: outbound_clause(&cfg.capture, cfg.lan),
-            inbound: cfg.capture.inbound.then(|| inbound_clause(&cfg.capture, cfg.lan)),
+            inbound: cfg
+                .capture
+                .inbound
+                .then(|| inbound_clause(&cfg.capture, cfg.lan)),
         }
     }
 
@@ -140,12 +143,19 @@ fn outbound_clause(capture: &Capture, lan: bool) -> String {
         kinds.push(format!("({tcp})"));
     }
     if !capture.udp.is_empty() {
-        kinds.push(format!("(udp and {})", ports_clause("udp.DstPort", &capture.udp)));
+        kinds.push(format!(
+            "(udp and {})",
+            ports_clause("udp.DstPort", &capture.udp)
+        ));
     }
     if lan {
         format!("({})", kinds.join(" or "))
     } else {
-        format!("({}) and {}", kinds.join(" or "), not_lan("ip.DstAddr", "ipv6.DstAddr"))
+        format!(
+            "({}) and {}",
+            kinds.join(" or "),
+            not_lan("ip.DstAddr", "ipv6.DstAddr")
+        )
     }
 }
 
@@ -160,7 +170,11 @@ fn inbound_clause(capture: &Capture, lan: bool) -> String {
     } else {
         format!(" and {}", ports_clause("tcp.SrcPort", &capture.tcp))
     };
-    let lan = if lan { String::new() } else { format!(" and {}", not_lan("ip.SrcAddr", "ipv6.SrcAddr")) };
+    let lan = if lan {
+        String::new()
+    } else {
+        format!(" and {}", not_lan("ip.SrcAddr", "ipv6.SrcAddr"))
+    };
     format!("tcp{lan} and (tcp.Rst or ({REDIRECT})){ports}")
 }
 
@@ -179,9 +193,8 @@ fn not_lan(v4: &str, v6: &str) -> String {
         .collect();
     // Верхняя граница link-local: febf и ещё семь групп по ffff.
     let last = "ffff:ffff:ffff:ffff:ffff:ffff:ffff";
-    let local6 = format!(
-        "(({v6} > ::1 and {v6} < fc00::) or ({v6} > febf:{last} and {v6} < ff00::))"
-    );
+    let local6 =
+        format!("(({v6} > ::1 and {v6} < fc00::) or ({v6} > febf:{last} and {v6} < ff00::))");
     format!("(({}) or {local6})", local.join(" and "))
 }
 
@@ -231,7 +244,16 @@ mod tests {
 
     #[test]
     fn shard_count_matches_request_within_bounds() {
-        for (wanted, got) in [(0, 1), (1, 1), (3, 3), (6, 6), (12, 12), (24, 24), (64, 64), (500, 64)] {
+        for (wanted, got) in [
+            (0, 1),
+            (1, 1),
+            (3, 3),
+            (6, 6),
+            (12, 12),
+            (24, 24),
+            (64, 64),
+            (500, 64),
+        ] {
             assert_eq!(plan_for(wanted).count(), got, "запрошено {wanted}");
         }
     }
@@ -240,7 +262,10 @@ mod tests {
     fn single_shard_has_no_address_clause() {
         let filter = plan_for(1).filter(0);
         assert!(!filter.contains("DstAddr >="));
-        assert!(filter.starts_with("!impostor and !loopback and (outbound and "), "{filter}");
+        assert!(
+            filter.starts_with("!impostor and !loopback and (outbound and "),
+            "{filter}"
+        );
         assert!(filter.contains("tcp.PayloadLength > 0"));
         assert!(filter.contains("tcp.DstPort == 443"));
         assert!(filter.contains("udp.DstPort == 443"));
@@ -254,11 +279,41 @@ mod tests {
     #[test]
     fn ranges_tile_the_address_space() {
         let plan = plan_for(3);
-        assert_eq!(plan.ipv4_range(0), ("0.0.0.0".parse().unwrap(), "85.85.85.84".parse().unwrap()));
-        assert_eq!(plan.ipv4_range(1), ("85.85.85.85".parse().unwrap(), "170.170.170.169".parse().unwrap()));
-        assert_eq!(plan.ipv4_range(2), ("170.170.170.170".parse().unwrap(), "255.255.255.255".parse().unwrap()));
-        assert_eq!(plan.ipv6_range(0).0, Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(plan.ipv6_range(2).1, Ipv6Addr::new(0x3fff, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX));
+        assert_eq!(
+            plan.ipv4_range(0),
+            ("0.0.0.0".parse().unwrap(), "85.85.85.84".parse().unwrap())
+        );
+        assert_eq!(
+            plan.ipv4_range(1),
+            (
+                "85.85.85.85".parse().unwrap(),
+                "170.170.170.169".parse().unwrap()
+            )
+        );
+        assert_eq!(
+            plan.ipv4_range(2),
+            (
+                "170.170.170.170".parse().unwrap(),
+                "255.255.255.255".parse().unwrap()
+            )
+        );
+        assert_eq!(
+            plan.ipv6_range(0).0,
+            Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            plan.ipv6_range(2).1,
+            Ipv6Addr::new(
+                0x3fff,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX
+            )
+        );
         // Каждый шард выбирается и по назначению, и по отправителю входящего пакета.
         let filter = plan.filter(1);
         assert!(filter.contains("ip.DstAddr >= 85.85.85.85 and ip.DstAddr <= 170.170.170.169"));
@@ -271,7 +326,14 @@ mod tests {
     fn detector_needs_inbound_rst_and_redirects() {
         let plan = ShardPlan::for_config(&Config {
             capture: Capture {
-                tcp: vec![PortRange::single(80), PortRange::single(443), PortRange { first: 1024, last: 65535 }],
+                tcp: vec![
+                    PortRange::single(80),
+                    PortRange::single(443),
+                    PortRange {
+                        first: 1024,
+                        last: 65535,
+                    },
+                ],
                 udp: Vec::new(),
                 syn: true,
                 inbound: true,
@@ -294,7 +356,10 @@ mod tests {
         let filter = ShardPlan::for_config(&Config {
             lan: true,
             capture: Capture {
-                tcp: vec![PortRange { first: 0, last: u16::MAX }],
+                tcp: vec![PortRange {
+                    first: 0,
+                    last: u16::MAX,
+                }],
                 ..Capture::default()
             },
             ..Config::default()

@@ -38,7 +38,10 @@ impl FailSeries {
     /// Поток с этим хостом потерпел неудачу. `true` — серия завершена, хост
     /// пора внести в автолист.
     pub fn failure(&mut self, host: &[u8], now_ms: u64) -> bool {
-        let Some(len) = u8::try_from(host.len()).ok().filter(|&len| len as usize <= HOST_MAX) else {
+        let Some(len) = u8::try_from(host.len())
+            .ok()
+            .filter(|&len| len as usize <= HOST_MAX)
+        else {
             return false;
         };
         let index = (hash(host) as u32 & self.mask) as usize;

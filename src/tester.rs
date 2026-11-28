@@ -1,6 +1,8 @@
 //! Тестер стратегий: перебирает стратегии по списку целей и выдаёт таблицу
-//! «стратегия × цель». Каждая стратегия запускается целиком, цели пробуются
-//! из этой же машины, затем стратегия останавливается.
+//! «цель × стратегия»: строки — цели, колонки — варианты (без движка, стратегия
+//! целиком, при `--profiles` каждый профиль отдельно). Каждая стратегия
+//! запускается целиком, цели пробуются из этой же машины, затем стратегия
+//! останавливается.
 //!
 //! Пробы делает системный `curl.exe` (HTTPS) и `ping.exe`; своих сетевых
 //! зависимостей у движка нет.
@@ -83,7 +85,7 @@ impl std::fmt::Display for Cell {
 
 /// Настройки тестера.
 pub struct Settings {
-    /// Файлы стратегий; каждая проверяется отдельной строкой таблицы.
+    /// Файлы стратегий; каждая проверяется отдельной колонкой таблицы.
     pub strategies: Vec<PathBuf>,
     /// Настройки движка.
     pub cfg: Config,
@@ -93,17 +95,17 @@ pub struct Settings {
     pub timeout: u64,
     /// Путь к `curl.exe`.
     pub curl: PathBuf,
-    /// Добавить строку «без движка».
+    /// Добавить колонку «без движка».
     pub baseline: bool,
-    /// Добавить строку на каждый профиль стратегий.
+    /// Добавить колонку на каждый профиль стратегий.
     pub profiles: bool,
 }
 
-/// Строка таблицы.
+/// Вариант проверки: колонка таблицы.
 struct Row {
     label: String,
     cells: Vec<Cell>,
-    /// Сколько фейков и разрезов отправил движок за строку.
+    /// Сколько фейков и разрезов отправил движок за колонку.
     fakes: u64,
     splits: u64,
     held: u64,
@@ -111,16 +113,24 @@ struct Row {
     autolist: u64,
 }
 
+/// Ширина текста в колонках консоли: по знакам, не по байтам.
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
 /// Проводит проверки и печатает таблицу.
 pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<(), String> {
     let names: Vec<String> = targets.iter().map(|target| target.name.clone()).collect();
-    let width = names.iter().map(String::len).chain([18]).max().unwrap_or(18).max(18);
-    let column = names.iter().map(String::len).max().unwrap_or(8).max(10) + 2;
     let mut rows: Vec<Row> = Vec::new();
 
     if settings.baseline {
         output.line("проверка без движка ...");
-        let cells = probe_all(&targets, settings.attempts, settings.timeout, &settings.curl);
+        let cells = probe_all(
+            &targets,
+            settings.attempts,
+            settings.timeout,
+            &settings.curl,
+        );
         rows.push(Row {
             label: "без движка".to_owned(),
             cells,
@@ -136,12 +146,13 @@ pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<
         let strategy = Strategy::load(path)?;
         let strategy = Arc::new(strategy);
         output.line(format!("проверка стратегии «{}» ...", strategy.name));
-        let mut variants: Vec<(String, Strategy)> = vec![(strategy.name.clone(), (*strategy).clone())];
+        let mut variants: Vec<(String, Strategy)> =
+            vec![(strategy.name.clone(), (*strategy).clone())];
         if settings.profiles {
             for profile in &strategy.profiles {
                 let mut single = (*strategy).clone();
                 single.profiles = vec![profile.clone()];
-                variants.push((format!("  профиль {}", profile.name), single));
+                variants.push((format!("профиль {}", profile.name), single));
             }
         }
         for (label, variant) in variants {
@@ -150,11 +161,21 @@ pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<
                 capture: variant.capture(),
                 ..settings.cfg.clone()
             };
-            let engine = Engine::start(cfg, Arc::new(variant.clone()), autolist, output.clone().sink())
-                .map_err(|error| error.to_string())?;
+            let engine = Engine::start(
+                cfg,
+                Arc::new(variant.clone()),
+                autolist,
+                output.clone().sink(),
+            )
+            .map_err(|error| error.to_string())?;
             // Драйвер ставится при первом вызове: даём ему время до первой пробы.
             std::thread::sleep(Duration::from_millis(700));
-            let cells = probe_all(&targets, settings.attempts, settings.timeout, &settings.curl);
+            let cells = probe_all(
+                &targets,
+                settings.attempts,
+                settings.timeout,
+                &settings.curl,
+            );
             engine.request_stop();
             let outcome = engine.wait();
             let totals = outcome.totals();
@@ -173,28 +194,60 @@ pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<
         }
     }
 
-    let mut header = format!("{:<width$}", "стратегия");
-    for name in &names {
-        header.push_str(&format!("{name:<column$}"));
+    let (lines, label_column) = table(&names, &rows);
+    output.line("");
+    for line in &lines {
+        output.line(line.clone());
     }
     output.line("");
-    output.line(header);
-    for row in &rows {
-        let mut line = format!("{:<width$}", row.label);
-        for cell in &row.cells {
-            line.push_str(&format!("{cell:<column$}"));
-        }
-        output.line(line);
-    }
-    output.line("");
-    output.line("за строку (фейки / разрезы / задержано / собрано / автолист):");
+    output.line("на колонку (фейки / разрезы / задержано / собрано / автолист):");
     for row in &rows {
         output.line(format!(
-            "  {:<width$} {} / {} / {} / {} / {}",
+            "  {:<label_column$} {} / {} / {} / {} / {}",
             row.label, row.fakes, row.splits, row.held, row.assembled, row.autolist
         ));
     }
     Ok(())
+}
+
+/// Строки таблицы «цель × стратегия» и ширина самой длинной подписи колонки.
+///
+/// Ширина колонки — самая длинная из подписи и её ячеек; ячейки сначала
+/// превращаются в текст: заполнение формата не действует на свой Display.
+fn table(names: &[String], rows: &[Row]) -> (Vec<String>, usize) {
+    let label_width = names
+        .iter()
+        .map(|name| chars(name))
+        .chain([5])
+        .max()
+        .unwrap_or(5)
+        + 2;
+    let widths: Vec<usize> = rows
+        .iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|cell| chars(&cell.to_string()))
+                .chain([chars(&row.label)])
+                .max()
+                .unwrap_or(0)
+                + 2
+        })
+        .collect();
+    let mut header = format!("{:<label_width$}", "цель");
+    for (row, width) in rows.iter().zip(&widths) {
+        header.push_str(&format!("{:<width$}", row.label));
+    }
+    let mut lines = vec![header];
+    for (target, name) in names.iter().enumerate() {
+        let mut line = format!("{name:<label_width$}");
+        for (row, width) in rows.iter().zip(&widths) {
+            line.push_str(&format!("{:<width$}", row.cells[target].to_string()));
+        }
+        lines.push(line);
+    }
+    let label_column = rows.iter().map(|row| chars(&row.label)).max().unwrap_or(0);
+    (lines, label_column)
 }
 
 /// Пробует каждую цель `attempts` раз подряд.
@@ -246,11 +299,109 @@ pub fn probe(target: &Target, timeout: u64, curl: &Path) -> Option<Option<u64>> 
                 ])
                 .output()
                 .ok()?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut parts = text.split_whitespace();
-            let code: u16 = parts.next()?.parse().ok()?;
-            let seconds: f64 = parts.next()?.parse().ok()?;
-            (output.status.success() && (200..400).contains(&code)).then_some(Some((seconds * 1000.0) as u64))
+            curl_result(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+            )
         }
+    }
+}
+
+/// Разбирает ответ `curl -w "%{http_code} %{time_appconnect}"`: цель доступна,
+/// если сервер ответил, — код ответа любой. Адрес без пути часто честно
+/// отвечает 403 или 404 (`https://cdn.discordapp.com`), и это доступность;
+/// заблокированное соединение не получает ответа вовсе (000).
+fn curl_result(succeeded: bool, stdout: &str) -> Option<Option<u64>> {
+    if !succeeded {
+        return None;
+    }
+    let mut parts = stdout.split_whitespace();
+    let code: u16 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    (code != 0).then_some(Some((seconds * 1000.0) as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(label: &str, cells: Vec<Cell>) -> Row {
+        Row {
+            label: label.to_owned(),
+            cells,
+            fakes: 0,
+            splits: 0,
+            held: 0,
+            assembled: 0,
+            autolist: 0,
+        }
+    }
+
+    fn cell(ok: usize, total: usize, ms: Option<u64>) -> Cell {
+        Cell {
+            ok,
+            total,
+            tls_ms: ms,
+        }
+    }
+
+    #[test]
+    fn targets_are_read_from_the_zapret_list_format() {
+        let text =
+            "# comment\n\nDiscord = \"https://discord.com\"\nCloudflare = \"PING:1.1.1.1\"\n";
+        let targets = read_targets(text).unwrap();
+        assert_eq!(
+            targets,
+            vec![
+                Target {
+                    name: "Discord".to_owned(),
+                    kind: TargetKind::Url("https://discord.com".to_owned())
+                },
+                Target {
+                    name: "Cloudflare".to_owned(),
+                    kind: TargetKind::Ping("1.1.1.1".to_owned())
+                },
+            ]
+        );
+        assert!(read_targets("broken line\n").is_err());
+        assert!(read_targets("# only comments\n").is_err());
+    }
+
+    #[test]
+    fn table_columns_line_up() {
+        // Колонки — варианты, строки — цели; подпись длиннее ячеек раздвигает колонку.
+        let names = vec!["YouTubeWeb".to_owned(), "ДлинноеИмяЦели".to_owned()];
+        let rows = vec![
+            row("без движка", vec![cell(0, 1, None), cell(0, 1, None)]),
+            row("стратегия", vec![cell(1, 1, Some(155)), cell(1, 1, None)]),
+        ];
+        let (lines, label_column) = table(&names, &rows);
+        assert_eq!(label_column, chars("без движка"));
+        // Колонка целей — по самому длинному имени (14 знаков) и ещё два; каждая
+        // колонка варианта — по самому длинному из подписи и ячеек, и ещё два.
+        let expected = [
+            format!("{:<16}{:<12}стратегия", "цель", "без движка"),
+            format!("{:<16}{:<12}1/1 155 мс", "YouTubeWeb", "0/1"),
+            format!("{:<16}{:<12}1/1", "ДлинноеИмяЦели", "0/1"),
+        ];
+        let actual: Vec<String> = lines
+            .iter()
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(cell(1, 3, Some(9)).to_string(), "1/3 9 мс");
+        assert_eq!(cell(0, 3, Some(9)).to_string(), "0/3");
+        assert_eq!(cell(3, 3, None).to_string(), "3/3");
+    }
+
+    #[test]
+    fn any_server_answer_means_reachable() {
+        // Адрес без пути честно отвечает 403 или 404 — цель доступна.
+        assert_eq!(curl_result(true, "403 0.118430\n"), Some(Some(118)));
+        assert_eq!(curl_result(true, "303 0.117814\r\n"), Some(Some(117)));
+        // Заблокированному соединению никто не отвечает: кода ответа нет.
+        assert_eq!(curl_result(true, "000 0.000000\n"), None);
+        assert_eq!(curl_result(false, "000 0.000000\n"), None);
+        assert_eq!(curl_result(true, "garbage"), None);
     }
 }

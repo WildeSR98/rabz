@@ -12,8 +12,8 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -85,6 +85,7 @@ const ERROR_SERVICE_EXISTS: u32 = 1073;
 const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
 const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
 const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+const ERROR_INVALID_CONTROL_STATE: u32 = 1052;
 
 /// Имя службы по умолчанию.
 pub const DEFAULT_NAME: &str = "rabz";
@@ -123,6 +124,7 @@ impl ServiceError {
             ERROR_SERVICE_ALREADY_RUNNING => "служба уже работает",
             ERROR_SERVICE_NOT_ACTIVE => "служба не запущена",
             ERROR_SERVICE_DOES_NOT_EXIST => "служба не установлена",
+            ERROR_INVALID_CONTROL_STATE => "служба в другом состоянии (например, ещё запускается)",
             _ => return None,
         })
     }
@@ -184,13 +186,18 @@ fn wide(text: &str) -> Vec<u16> {
 struct Manager(Handle);
 
 impl Manager {
-    fn open() -> Result<Self, ServiceError> {
-        // SAFETY: имена машины и базы пустые — локальная база; права — подключение и создание.
-        let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) };
+    fn open(desired: u32) -> Result<Self, ServiceError> {
+        // SAFETY: имена машины и базы пустые — локальная база.
+        let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), desired) };
         if handle.is_null() {
             return Err(ServiceError::new("не удалось открыть диспетчер служб"));
         }
         Ok(Self(handle))
+    }
+
+    /// Подключение для запроса состояния и управления: прав администратора не нужно.
+    fn connect() -> Result<Self, ServiceError> {
+        Self::open(SC_MANAGER_CONNECT)
     }
 }
 
@@ -208,7 +215,13 @@ impl Service {
     fn open(manager: &Manager, name: &str, operation: &'static str) -> Result<Self, ServiceError> {
         let name = wide(name);
         // SAFETY: хендл диспетчера жив; имя — строка с завершающим нулём.
-        let handle = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE) };
+        let handle = unsafe {
+            OpenServiceW(
+                manager.0,
+                name.as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE,
+            )
+        };
         if handle.is_null() {
             return Err(ServiceError::new(operation));
         }
@@ -262,7 +275,7 @@ impl Drop for Service {
 
 /// Служба с таким именем установлена.
 pub fn is_installed(name: &str) -> Result<bool, ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::connect()?;
     match Service::open(&manager, name, "открытие службы") {
         Ok(_) => Ok(true),
         Err(error) if error.code == ERROR_SERVICE_DOES_NOT_EXIST => Ok(false),
@@ -272,7 +285,7 @@ pub fn is_installed(name: &str) -> Result<bool, ServiceError> {
 
 /// Состояние установленной службы.
 pub fn state(name: &str) -> Result<State, ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::connect()?;
     let service = Service::open(&manager, name, "открытие службы")?;
     service
         .status("опрос состояния службы")?
@@ -287,7 +300,7 @@ pub fn state(name: &str) -> Result<State, ServiceError> {
 ///
 /// Служба запускает `exe` с аргументами `arguments`.
 pub fn install(name: &str, exe: &Path, arguments: &str) -> Result<(), ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let (name, display) = (wide(name), wide(DISPLAY_NAME));
     let command = wide(&format!("\"{}\" {arguments}", exe.display()));
     // SAFETY: хендл диспетчера жив; строки с завершающим нулём; необязательные параметры пустые.
@@ -318,7 +331,7 @@ pub fn install(name: &str, exe: &Path, arguments: &str) -> Result<(), ServiceErr
 
 /// Удаляет службу; работающую перед этим останавливает.
 pub fn remove(name: &str) -> Result<(), ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::connect()?;
     let service = Service::open(&manager, name, "открытие службы")?;
     service.stop()?;
     // SAFETY: хендл службы жив; пометка на удаление не требует других параметров.
@@ -330,7 +343,7 @@ pub fn remove(name: &str) -> Result<(), ServiceError> {
 
 /// Запускает установленную службу.
 pub fn start(name: &str) -> Result<(), ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::connect()?;
     let service = Service::open(&manager, name, "открытие службы")?;
     // SAFETY: хендл службы жив; аргументов нет.
     if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
@@ -346,7 +359,7 @@ pub fn start(name: &str) -> Result<(), ServiceError> {
 
 /// Останавливает работающую службу.
 pub fn stop(name: &str) -> Result<(), ServiceError> {
-    let manager = Manager::open()?;
+    let manager = Manager::connect()?;
     let service = Service::open(&manager, name, "открытие службы")?;
     service.stop()
 }
@@ -360,7 +373,12 @@ struct ServiceTableEntry {
 }
 
 type ServiceMain = unsafe extern "system" fn(argc: u32, argv: *mut *mut u16);
-type HandlerEx = unsafe extern "system" fn(control: u32, event: u32, data: *mut c_void, context: *mut c_void) -> u32;
+type HandlerEx = unsafe extern "system" fn(
+    control: u32,
+    event: u32,
+    data: *mut c_void,
+    context: *mut c_void,
+) -> u32;
 
 /// Хендл статуса, полученный при регистрации обработчика.
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -383,7 +401,9 @@ pub fn stop_requested() -> bool {
 /// Возвращается, когда служба остановлена. Не в роли службы (запуск из
 /// консоли) диспетчер отказывает — возвращается ошибка Win32.
 pub fn run(main: impl FnOnce() -> Result<(), String> + Send + 'static) -> io::Result<()> {
-    *MAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(main));
+    *MAIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(main));
     let name = wide(DEFAULT_NAME);
     let table = [
         ServiceTableEntry {
@@ -405,7 +425,9 @@ pub fn run(main: impl FnOnce() -> Result<(), String> + Send + 'static) -> io::Re
 
 /// Сообщает диспетчеру состояние службы.
 fn report(state: State, exit_code: u32, wait_hint_ms: u32) {
-    *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    *CURRENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     let handle = STATUS.load(Ordering::SeqCst);
     if handle.is_null() {
         return;
@@ -433,14 +455,21 @@ fn report(state: State, exit_code: u32, wait_hint_ms: u32) {
 }
 
 /// Обработчик команд диспетчера: вызывается системой в её потоке.
-unsafe extern "system" fn on_control(control: u32, _event: u32, _data: *mut c_void, _context: *mut c_void) -> u32 {
+unsafe extern "system" fn on_control(
+    control: u32,
+    _event: u32,
+    _data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             STOP.store(true, Ordering::SeqCst);
             report(State::StopPending, 0, 10_000);
         }
         SERVICE_CONTROL_INTERROGATE => {
-            let current = *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = *CURRENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             report(current, 0, 0);
         }
         _ => {}
@@ -468,23 +497,43 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         wide(DEFAULT_NAME)
     };
     // SAFETY: имя — строка с завершающим нулём; обработчик — статическая функция.
-    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(on_control), ptr::null_mut()) };
+    let handle =
+        unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(on_control), ptr::null_mut()) };
     STATUS.store(handle, Ordering::SeqCst);
     report(State::StartPending, 0, 10_000);
 
-    let main = MAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let worker = main.and_then(|main| std::thread::Builder::new().name("rabz-service".to_owned()).spawn(main).ok());
+    let main = MAIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let worker = main.and_then(|main| {
+        std::thread::Builder::new()
+            .name("rabz-service".to_owned())
+            .spawn(main)
+            .ok()
+    });
     let Some(worker) = worker else {
         report(State::Stopped, 1, 0);
         return;
     };
+    // Даём запуску мгновение: ошибка стратегии или прав проявляется сразу, и
+    // служба останавливается с кодом, не успев объявить себя работающей.
+    for _ in 0..15 {
+        if worker.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    report(State::Running, 0, 0);
     // Пока идёт работа, изредка сообщаем диспетчеру, что остановка в процессе.
     let mut checkpoint = 0u32;
     while !worker.is_finished() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if stop_requested() {
             checkpoint += 1;
-            *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = State::StopPending;
+            *CURRENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = State::StopPending;
             // Контрольная точка растёт с каждой итерацией — так диспетчер видит прогресс.
             let handle = STATUS.load(Ordering::SeqCst);
             if !handle.is_null() {

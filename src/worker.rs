@@ -12,7 +12,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use crate::config::{BATCH_MAX, Config, DesyncConfig, MAX_FAKES, MAX_FAKE_LEN, MAX_OVERLAP};
+use crate::config::{BATCH_MAX, Config, DesyncConfig, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP};
 use crate::decide::{Action, Decider, Event, Step};
 use crate::desync::{self, MAX_SPLIT_PARTS};
 use crate::flow::{FlowTable, L7};
@@ -110,22 +110,27 @@ fn worst_output_bytes(strategy: &Strategy) -> usize {
         .map(|profile| {
             let d = &profile.desync;
             let files = [
-                &d.fake_blobs, &d.fake_tls, &d.fake_http, &d.fake_unknown, &d.fake_quic,
-                &d.fake_discord, &d.fake_stun, &d.fake_unknown_udp,
+                &d.fake_blobs,
+                &d.fake_tls,
+                &d.fake_http,
+                &d.fake_unknown,
+                &d.fake_quic,
+                &d.fake_discord,
+                &d.fake_stun,
+                &d.fake_unknown_udp,
             ];
             let biggest = files
                 .iter()
                 .map(|files| {
                     usize::from(d.fake_repeats).clamp(0, MAX_FAKES)
-                        * files
-                            .iter()
-                            .map(Vec::len)
-                            .max()
-                            .unwrap_or(MAX_FAKE_LEN)
+                        * files.iter().map(Vec::len).max().unwrap_or(MAX_FAKE_LEN)
                 })
                 .max()
                 .unwrap_or(0);
-            biggest + MAX_SPLIT_PARTS * HEADER_CELL + d.split_overlap.len().min(MAX_OVERLAP) + MTU_MAX
+            biggest
+                + MAX_SPLIT_PARTS * HEADER_CELL
+                + d.split_overlap.len().min(MAX_OVERLAP)
+                + MTU_MAX
         })
         .max()
         .unwrap_or(MTU_MAX)
@@ -218,10 +223,9 @@ impl<'a> Worker<'a> {
             self.drain_deadlines(now)?;
             // Пока есть задержанные пакеты, приём ждёт не дольше ближайшего срока.
             let timeout = if self.hot.decider.holds() > 0 {
-                self.hot
-                    .flows
-                    .next_deadline()
-                    .map(|deadline| deadline.saturating_sub(now).clamp(1, u64::from(u32::MAX)) as u32)
+                self.hot.flows.next_deadline().map(|deadline| {
+                    deadline.saturating_sub(now).clamp(1, u64::from(u32::MAX)) as u32
+                })
             } else {
                 None
             };
@@ -247,6 +251,9 @@ impl<'a> Worker<'a> {
             let received = self
                 .handle
                 .recv_take(&self.recv_op, &self.recv_buf, &self.recv_addr);
+            // Время — после приёма: ожидание могло длиться долго, а по нему
+            // ставится срок задержки пакетов потока.
+            let now = self.clock_ms();
             // Буферы приёма заняты чтением до конца обработки: воркер передаётся по частям.
             Self::process(
                 self.handle,
@@ -271,8 +278,11 @@ impl<'a> Worker<'a> {
     fn receive(&mut self, timeout: Option<u32>) -> Result<bool, Error> {
         if !self.recv_op.is_pending() {
             let batch = self.cfg.batch;
-            self.handle
-                .recv_start(&mut self.recv_op, &mut self.recv_buf, &mut self.recv_addr[..batch])?;
+            self.handle.recv_start(
+                &mut self.recv_op,
+                &mut self.recv_buf,
+                &mut self.recv_addr[..batch],
+            )?;
         }
         self.handle.recv_wait(&mut self.recv_op, timeout)
     }
@@ -334,7 +344,14 @@ impl<'a> Worker<'a> {
             }
         }
         for address in &addr[..parsed] {
-            Stats::add(if address.is_outbound() { &stats.recv } else { &stats.inbound }, 1);
+            Stats::add(
+                if address.is_outbound() {
+                    &stats.recv
+                } else {
+                    &stats.inbound
+                },
+                1,
+            );
         }
 
         // Решения по пакетам.
@@ -354,7 +371,11 @@ impl<'a> Worker<'a> {
                     )
                 })
                 .unwrap_or_default();
-            untouched &= step.release.is_empty() && step.action == Action::Pass;
+            // Событие или неудача детектора тоже требуют отчёта — быстрый путь их проглотил бы.
+            untouched &= step.release.is_empty()
+                && step.action == Action::Pass
+                && step.event.is_none()
+                && !step.failed;
             hot.steps.push(step);
         }
 
@@ -377,12 +398,21 @@ impl<'a> Worker<'a> {
                 sender.emit(*action, &held.bytes, &held_addr)?;
             }
             if let Some(event) = &step.event {
+                if matches!(event, Event::AutolistAdded(_)) {
+                    Stats::add(&stats.autolist, 1);
+                }
                 on_event(describe(event));
+            }
+            if step.failed {
+                Stats::add(&stats.failures, 1);
             }
             let bytes = &buf[start_of(i, ends)..ends[i]];
             sender.emit(step.action, bytes, &addr[i])?;
             if step.action == Action::Hold {
                 Stats::add(&stats.held, 1);
+            }
+            if step.assembled {
+                Stats::add(&stats.assembled, 1);
             }
         }
         sender.flush()?;
@@ -500,7 +530,8 @@ impl<'a> Sender<'a> {
 
     /// Ставит пакет в очередь как есть; заполненную пачку отправляет.
     fn queue(&mut self, bytes: &[u8], addr: &Address) -> Result<(), Error> {
-        if self.out.len + bytes.len() > self.out.buf.len() || self.out.count == self.out.addr.len() {
+        if self.out.len + bytes.len() > self.out.buf.len() || self.out.count == self.out.addr.len()
+        {
             self.flush()?;
         }
         // Не влезает даже в пустой буфер — отправляем напрямую, не копируя.
@@ -519,7 +550,12 @@ impl<'a> Sender<'a> {
         match action {
             Action::Pass => self.queue(bytes, addr),
             Action::Hold => Ok(()),
-            Action::Desync { profile, kind, udp } => self.desync(profile, kind, udp, bytes, addr),
+            Action::Desync {
+                profile,
+                kind,
+                udp,
+                mss,
+            } => self.desync(profile, kind, udp, mss, bytes, addr),
         }
     }
 
@@ -533,6 +569,7 @@ impl<'a> Sender<'a> {
         profile: usize,
         kind: L7,
         udp: bool,
+        mss: Option<u16>,
         pkt_bytes: &[u8],
         addr: &Address,
     ) -> Result<(), Error> {
@@ -553,21 +590,34 @@ impl<'a> Sender<'a> {
             // Дурение по таймштампу — только для TCP и только при опции Timestamps.
             if udp || desync::fakes_possible(d, &pkt) {
                 let fakes = fakes_for(d, kind, udp);
+                // Сегмент длиннее MSS до провода не доходит: данные режутся, как их резал бы стек.
+                let mss = if udp {
+                    None
+                } else {
+                    desync::segment_room(mss, &pkt)
+                }
+                .unwrap_or(usize::MAX);
+                let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
                 for index in 0..fakes.len() {
-                    let ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
-                    let rewrite = desync::fake(&pkt, d, fakes.blob(index), ip_id);
-                    if let Some(result) = desync::rewrite(&pkt, self.scratch, rewrite) {
-                        // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
-                        let fake: Vec<u8> = self.scratch[..result.len].to_vec();
-                        for _ in 0..repeats {
-                            self.queue(&fake, addr)?;
+                    let rewrite = desync::fake(&pkt, d, fakes.blob(index), None);
+                    for piece in desync::segment(&rewrite, origin, mss) {
+                        let piece = desync::Rewrite {
+                            ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),
+                            ..piece
+                        };
+                        if let Some(result) = desync::rewrite(&pkt, self.scratch, piece) {
+                            // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
+                            let fake: Vec<u8> = self.scratch[..result.len].to_vec();
+                            for _ in 0..repeats {
+                                self.queue(&fake, addr)?;
+                            }
+                            Stats::add(&self.stats.fakes, repeats as u64);
+                        } else {
+                            // Буфера не хватило — фейк пропускается, запрос не страдает.
+                            Stats::add(&self.stats.errors, 1);
                         }
-                        Stats::add(&self.stats.fakes, repeats as u64);
-                    } else {
-                        // Буфера не хватило — фейк пропускается, запрос не страдает.
-                        Stats::add(&self.stats.errors, 1);
+                        generated += 1;
                     }
-                    generated += 1;
                 }
             } else {
                 Stats::add(&self.stats.fakes_skipped, 1);
@@ -577,20 +627,27 @@ impl<'a> Sender<'a> {
         let mut split_ok = false;
         if !udp && d.split {
             let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-            if let Some(count) = desync::multisplit(&pkt, d, &mut parts) {
+            if let Some(count) = desync::multisplit(&pkt, d, mss, &mut parts) {
+                let mss = desync::segment_room(mss, &pkt).unwrap_or(usize::MAX);
+                let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
                 let mut parts_bytes: Vec<Vec<u8>> = Vec::with_capacity(count);
                 let mut complete = true;
-                for part in &mut parts[..count] {
-                    part.ip_id = desync::generated_ip_id(d.ip_id, &pkt, generated);
-                    match desync::rewrite(&pkt, self.scratch, *part) {
-                        Some(result) => parts_bytes.push(self.scratch[..result.len].to_vec()),
-                        None => {
-                            Stats::add(&self.stats.errors, 1);
-                            complete = false;
-                            break;
+                'parts: for part in &parts[..count] {
+                    for piece in desync::segment(part, origin, mss) {
+                        let piece = desync::Rewrite {
+                            ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),
+                            ..piece
+                        };
+                        match desync::rewrite(&pkt, self.scratch, piece) {
+                            Some(result) => parts_bytes.push(self.scratch[..result.len].to_vec()),
+                            None => {
+                                Stats::add(&self.stats.errors, 1);
+                                complete = false;
+                                break 'parts;
+                            }
                         }
+                        generated += 1;
                     }
-                    generated += 1;
                 }
                 if complete {
                     split_ok = true;
