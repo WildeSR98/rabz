@@ -62,6 +62,20 @@ function Wait-Engine {
     } @{ timeout = $TimeoutSec }
 }
 
+# Stop the engine at once, without waiting for --duration. WinDivert gives back
+# the packets the process held, so open connections survive (the hard stop is
+# checked by Test-EngineInGuest.ps1); the totals are not printed, though.
+function Stop-Engine {
+    In-Guest {
+        Get-Process -Name rabz -ErrorAction SilentlyContinue | Stop-Process -Force
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Process -Name rabz -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 200
+        }
+        if (Get-Process -Name rabz -ErrorAction SilentlyContinue) { 'engine still running' } else { 'engine stopped' }
+    }
+}
+
 function Show-Log {
     In-Guest {
         $err = Get-Content -LiteralPath C:\rabz\err.log -Encoding UTF8 -ErrorAction SilentlyContinue
