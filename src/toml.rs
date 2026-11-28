@@ -1,14 +1,10 @@
-//! Разбор подмножества TOML для файлов стратегий — без внешних библиотек.
+//! Разбор файла стратегии: TOML через крейт `toml`, приведённый к типам движка.
 //!
-//! Поддержано то, что нужно файлу стратегии: комментарии; таблицы `[a.b]`;
-//! массивы таблиц `[[a.b]]`; ключи без кавычек и в кавычках, в том числе
-//! через точку; строки в двойных кавычках (с escape-последовательностями) и
-//! буквальные в одинарных — в них удобно писать пути Windows; целые числа со
-//! знаком и подчёркиваниями; `true` и `false`; массивы в одну и в несколько
-//! строк с висячей запятой.
-//!
-//! Не поддержано и считается ошибкой: встроенные таблицы `{ … }`, многострочные
-//! строки, дробные числа, даты.
+//! Крейт понимает весь TOML — комментарии, таблицы, массивы таблиц, ключи в
+//! кавычках и через точку, любые строки и массивы, встроенные таблицы. Движку
+//! нужно немного: таблицы, массивы таблиц, строки, целые и логические значения
+//! и их массивы. Дробные числа и даты в типы движка не укладываются и считаются
+//! ошибкой — в файлах стратегий их нет.
 
 use std::fmt;
 
@@ -29,13 +25,13 @@ pub enum Entry {
     Array(Vec<Table>),
 }
 
-/// Таблица TOML: именованные записи в порядке появления.
+/// Таблица TOML: именованные записи в порядке ключей.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Table {
     entries: Vec<(String, Entry)>,
 }
 
-/// Ошибка разбора с номером строки.
+/// Ошибка разбора с номером строки; `line` равна нулю, когда строка неизвестна.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub line: usize,
@@ -44,7 +40,11 @@ pub struct ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "строка {}: {}", self.line, self.message)
+        if self.line == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "строка {}: {}", self.line, self.message)
+        }
     }
 }
 
@@ -75,53 +75,9 @@ impl Table {
         }
     }
 
-    /// Записи таблицы в порядке появления.
+    /// Записи таблицы в порядке ключей.
     pub fn entries(&self) -> &[(String, Entry)] {
         &self.entries
-    }
-
-    /// Вложенная таблица по ключу, создающаяся при отсутствии.
-    fn subtable(&mut self, key: &str) -> &mut Table {
-        let position = match self.entries.iter().position(|(name, _)| name == key) {
-            Some(position) => position,
-            None => {
-                self.entries
-                    .push((key.to_owned(), Entry::Table(Table::default())));
-                self.entries.len() - 1
-            }
-        };
-        match &mut self.entries[position].1 {
-            Entry::Table(table) => table,
-            other => {
-                *other = Entry::Table(Table::default());
-                match other {
-                    Entry::Table(table) => table,
-                    _ => unreachable!("только что записана таблица"),
-                }
-            }
-        }
-    }
-
-    fn insert(&mut self, key: String, entry: Entry) {
-        if let Some(position) = self.entries.iter().position(|(name, _)| *name == key) {
-            self.entries[position].1 = entry;
-        } else {
-            self.entries.push((key, entry));
-        }
-    }
-
-    /// Вложенная таблица, создающаяся по пути `path`; `array` — последний
-    /// элемент массива таблиц по этому пути (новый не добавляется).
-    fn at(&mut self, path: &[String]) -> Option<&mut Table> {
-        let mut table = self;
-        for key in path {
-            table = match table.entries.iter_mut().find(|(name, _)| name == key) {
-                Some((_, Entry::Table(inner))) => inner,
-                Some((_, Entry::Array(tables))) => tables.last_mut()?,
-                _ => return None,
-            };
-        }
-        Some(table)
     }
 }
 
@@ -166,321 +122,72 @@ impl Value {
 
 /// Разбирает весь текст.
 pub fn parse(text: &str) -> Result<Table, ParseError> {
-    Parser {
-        chars: text.chars().collect(),
-        at: 0,
-        line: 1,
-    }
-    .document()
+    let root: toml::Table = text.parse().map_err(|error: toml::de::Error| ParseError {
+        line: error.span().map_or(0, |span| line_at(text, span.start)),
+        message: error.message().to_owned(),
+    })?;
+    let mut path = String::new();
+    convert(&root, &mut path)
 }
 
-struct Parser {
-    chars: Vec<char>,
-    at: usize,
-    line: usize,
+/// Номер строки по смещению байта в тексте.
+fn line_at(text: &str, at: usize) -> usize {
+    text[..at.min(text.len())]
+        .bytes()
+        .filter(|&byte| byte == b'\n')
+        .count()
+        + 1
 }
 
-impl Parser {
-    fn error(&self, message: impl Into<String>) -> ParseError {
-        ParseError {
-            line: self.line,
-            message: message.into(),
+/// Перекладывает таблицу крейта в таблицу движка; `path` — путь к ней для ошибки.
+fn convert(source: &toml::Table, path: &mut String) -> Result<Table, ParseError> {
+    let mut table = Table::default();
+    for (key, value) in source {
+        let mark = path.len();
+        if !path.is_empty() {
+            path.push('.');
         }
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
-    }
-
-    fn next(&mut self) -> Option<char> {
-        let ch = self.chars.get(self.at).copied()?;
-        self.at += 1;
-        if ch == '\n' {
-            self.line += 1;
-        }
-        Some(ch)
-    }
-
-    fn eat(&mut self, wanted: char) -> bool {
-        if self.peek() == Some(wanted) {
-            self.next();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Пропускает пробелы, переводы строк и комментарии.
-    fn skip_space(&mut self) {
-        loop {
-            match self.peek() {
-                Some(' ' | '\t' | '\r' | '\n') => {
-                    self.next();
+        path.push_str(key);
+        let entry = match value {
+            toml::Value::Table(inner) => Entry::Table(convert(inner, path)?),
+            toml::Value::Array(items)
+                if !items.is_empty() && items.iter().all(|item| item.is_table()) =>
+            {
+                // Массив таблиц: пустой массив остаётся пустым массивом значений.
+                let mut tables = Vec::with_capacity(items.len());
+                for item in items {
+                    tables.push(convert(item.as_table().expect("проверено is_table"), path)?);
                 }
-                Some('#') => {
-                    while !matches!(self.peek(), None | Some('\n')) {
-                        self.next();
-                    }
-                }
-                _ => return,
+                Entry::Array(tables)
             }
-        }
-    }
-
-    /// Пропускает только пробелы и табуляции в строке.
-    fn skip_inline(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\r')) {
-            self.next();
-        }
-    }
-
-    fn document(&mut self) -> Result<Table, ParseError> {
-        let mut root = Table::default();
-        let mut current: Vec<String> = Vec::new();
-        loop {
-            self.skip_space();
-            match self.peek() {
-                None => return Ok(root),
-                Some('[') => {
-                    self.next();
-                    let array = self.eat('[');
-                    let path = self.key_path(']')?;
-                    self.skip_inline();
-                    if !self.eat(']') {
-                        return Err(self.error("ожидается «]» после заголовка таблицы"));
-                    }
-                    if array && !self.eat(']') {
-                        return Err(self.error("ожидается «]]» после заголовка массива таблиц"));
-                    }
-                    self.define(&mut root, &path, array)?;
-                    current = path;
-                }
-                Some(_) => {
-                    let path = self.key_path('=')?;
-                    self.skip_inline();
-                    if !self.eat('=') {
-                        return Err(self.error("ожидается «=» после ключа"));
-                    }
-                    self.skip_inline();
-                    let value = self.value()?;
-                    let table = root
-                        .at(&current)
-                        .ok_or_else(|| self.error("таблица не найдена"))?;
-                    // Ключ через точку задаёт путь во вложенные таблицы: они создаются по ходу.
-                    let (name, parents) =
-                        path.split_last().ok_or_else(|| self.error("пустой ключ"))?;
-                    let mut table = table;
-                    for parent in parents {
-                        table = table.subtable(parent);
-                    }
-                    table.insert(name.clone(), Entry::Value(value));
-                    self.end_of_line()?;
-                }
-            }
-        }
-    }
-
-    /// Создаёт таблицу по пути заголовка; для массива таблиц добавляет новый элемент.
-    fn define(&mut self, root: &mut Table, path: &[String], array: bool) -> Result<(), ParseError> {
-        let (name, parents) = path
-            .split_last()
-            .ok_or_else(|| self.error("пустой заголовок таблицы"))?;
-        let parent = root
-            .at(parents)
-            .ok_or_else(|| self.error("родительская таблица не таблица"))?;
-        if array {
-            let entry = parent.entries.iter_mut().find(|(key, _)| key == name);
-            match entry {
-                Some((_, Entry::Array(tables))) => tables.push(Table::default()),
-                None => parent
-                    .entries
-                    .push((name.clone(), Entry::Array(vec![Table::default()]))),
-                Some(_) => {
-                    return Err(self.error(format!("«{name}» уже определена не как массив таблиц")));
-                }
-            }
-        } else {
-            let exists = parent.entries.iter().any(|(key, _)| key == name);
-            if !exists {
-                parent
-                    .entries
-                    .push((name.clone(), Entry::Table(Table::default())));
-            } else if parent.at(std::slice::from_ref(name)).is_none() {
-                return Err(self.error(format!("«{name}» уже определена не как таблица")));
-            }
-        }
-        Ok(())
-    }
-
-    /// Ключ или путь через точку до ограничителя `stop`.
-    fn key_path(&mut self, stop: char) -> Result<Vec<String>, ParseError> {
-        let mut path = Vec::new();
-        loop {
-            self.skip_inline();
-            let key = self.key()?;
-            path.push(key);
-            self.skip_inline();
-            if self.eat('.') {
-                continue;
-            }
-            if self.peek() == Some(stop) {
-                return Ok(path);
-            }
-            return Err(self.error("в ключе допустимы буквы, цифры, «_», «-» и кавычки"));
-        }
-    }
-
-    fn key(&mut self) -> Result<String, ParseError> {
-        match self.peek() {
-            Some('"') => {
-                self.next();
-                self.basic_string()
-            }
-            Some('\'') => {
-                self.next();
-                self.literal_string('\'')
-            }
-            Some(ch) if is_bare(ch) => {
-                let mut key = String::new();
-                while self.peek().is_some_and(is_bare) {
-                    key.push(self.next().expect("символ проверен"));
-                }
-                Ok(key)
-            }
-            _ => Err(self.error("ожидается ключ")),
-        }
-    }
-
-    fn value(&mut self) -> Result<Value, ParseError> {
-        match self.peek() {
-            Some('"') => {
-                self.next();
-                self.basic_string().map(Value::Str)
-            }
-            Some('\'') => {
-                self.next();
-                self.literal_string('\'').map(Value::Str)
-            }
-            Some('[') => {
-                self.next();
-                let mut items = Vec::new();
-                loop {
-                    self.skip_space();
-                    if self.eat(']') {
-                        return Ok(Value::Array(items));
-                    }
-                    items.push(self.value()?);
-                    self.skip_space();
-                    if self.eat(',') {
-                        continue;
-                    }
-                    self.skip_space();
-                    if self.eat(']') {
-                        return Ok(Value::Array(items));
-                    }
-                    return Err(self.error("в массиве между значениями нужна запятая"));
-                }
-            }
-            Some(ch) if ch == '-' || ch == '+' || ch.is_ascii_alphanumeric() => {
-                let mut text = String::new();
-                while self.peek().is_some_and(|ch| {
-                    ch.is_ascii_alphanumeric() || ch == '-' || ch == '+' || ch == '_'
-                }) {
-                    text.push(self.next().expect("символ проверен"));
-                }
-                let digits = text.replace('_', "");
-                if digits == "true" {
-                    return Ok(Value::Bool(true));
-                }
-                if digits == "false" {
-                    return Ok(Value::Bool(false));
-                }
-                digits.parse::<i64>().map(Value::Int).map_err(|_| {
-                    self.error(format!(
-                        "не разобрать число «{text}»: дробные числа и даты не поддержаны"
-                    ))
-                })
-            }
-            Some(_) => Err(self.error(
-                "неизвестное значение: встроенные таблицы и многострочные строки не поддержаны",
+            toml::Value::Array(items) => Entry::Value(Value::Array(
+                items
+                    .iter()
+                    .map(|item| scalar(item, path))
+                    .collect::<Result<_, _>>()?,
             )),
-            None => Err(self.error("ожидается значение")),
-        }
+            plain => Entry::Value(scalar(plain, path)?),
+        };
+        path.truncate(mark);
+        table.entries.push((key.clone(), entry));
     }
-
-    /// Строка в двойных кавычках с escape-последовательностями.
-    fn basic_string(&mut self) -> Result<String, ParseError> {
-        let mut text = String::new();
-        loop {
-            // Строка не может перейти на следующую строку.
-            if self.peek().is_none_or(|ch| ch == '\n') {
-                return Err(self.error("строка не закрыта"));
-            }
-            match self.next().expect("символ только что проверен") {
-                '"' => return Ok(text),
-                '\\' => match self.next() {
-                    Some('b') => text.push('\u{8}'),
-                    Some('t') => text.push('\t'),
-                    Some('n') => text.push('\n'),
-                    Some('f') => text.push('\u{c}'),
-                    Some('r') => text.push('\r'),
-                    Some('"') => text.push('"'),
-                    Some('\\') => text.push('\\'),
-                    Some('u') => text.push(self.unicode(4)?),
-                    Some('U') => text.push(self.unicode(8)?),
-                    _ => return Err(self.error("неизвестная escape-последовательность")),
-                },
-                ch => text.push(ch),
-            }
-        }
-    }
-    fn unicode(&mut self, digits: usize) -> Result<char, ParseError> {
-        let mut code = 0u32;
-        for _ in 0..digits {
-            let ch = self
-                .next()
-                .ok_or_else(|| self.error("усечённая escape-последовательность"))?;
-            let digit = ch
-                .to_digit(16)
-                .ok_or_else(|| self.error("в \\u нужны шестнадцатеричные цифры"))?;
-            code = code * 16 + digit;
-        }
-        char::from_u32(code).ok_or_else(|| self.error("недопустимый код символа"))
-    }
-
-    /// Буквальная строка до `closing` без escape-последовательностей.
-    fn literal_string(&mut self, closing: char) -> Result<String, ParseError> {
-        let mut text = String::new();
-        loop {
-            // Строка не может перейти на следующую строку.
-            if self.peek().is_none_or(|ch| ch == '\n') {
-                return Err(self.error("строка не закрыта"));
-            }
-            let ch = self.next().expect("символ только что проверен");
-            if ch == closing {
-                return Ok(text);
-            }
-            text.push(ch);
-        }
-    }
-
-    /// Конец строки: только пробелы и комментарий.
-    fn end_of_line(&mut self) -> Result<(), ParseError> {
-        self.skip_inline();
-        if self.eat('#') {
-            while !matches!(self.peek(), None | Some('\n')) {
-                self.next();
-            }
-        }
-        match self.peek() {
-            None | Some('\n') => Ok(()),
-            _ => Err(self.error("после значения ожидается конец строки")),
-        }
-    }
+    Ok(table)
 }
 
-fn is_bare(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+fn scalar(value: &toml::Value, path: &str) -> Result<Value, ParseError> {
+    match value {
+        toml::Value::String(text) => Ok(Value::Str(text.clone())),
+        toml::Value::Integer(number) => Ok(Value::Int(*number)),
+        toml::Value::Boolean(flag) => Ok(Value::Bool(*flag)),
+        toml::Value::Float(_) | toml::Value::Datetime(_) => Err(ParseError {
+            line: 0,
+            message: format!("«{path}»: дробные числа и даты не поддержаны"),
+        }),
+        toml::Value::Array(_) | toml::Value::Table(_) => Err(ParseError {
+            line: 0,
+            message: format!("«{path}»: вложенные массивы и таблицы внутри массива не поддержаны"),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -629,18 +336,55 @@ flag = false
     }
 
     #[test]
+    fn full_toml_now_works() {
+        // Что собственный разбор не поддерживал: встроенные таблицы, многострочные
+        // строки, ключи в кавычках с точкой внутри, знак «плюс» у числа.
+        let root = parse_ok(
+            "[a]\nb = { c = 1, d = \"два\" }\ne = '''строка\n  на двух строках'''\n\"g.h\" = 3\ni = +9\n",
+        );
+        let a = root.table("a").unwrap();
+        assert_eq!(
+            a.table("b")
+                .unwrap()
+                .get("d")
+                .unwrap()
+                .as_value()
+                .unwrap()
+                .as_str(),
+            Some("два")
+        );
+        assert_eq!(
+            a.get("e").unwrap().as_value().unwrap().as_str(),
+            Some("строка\n  на двух строках")
+        );
+        assert_eq!(a.get("g.h").unwrap().as_value().unwrap().as_int(), Some(3));
+        assert_eq!(a.get("i").unwrap().as_value().unwrap().as_int(), Some(9));
+    }
+
+    #[test]
     fn errors_report_the_line() {
+        // Незакрытый массив крейт отмечает там, где тот начался.
         for (text, line) in [
             ("a = 1\nb = \n", 2),
-            ("a = [1, 2\n", 2),
+            ("a = [1, 2\n", 1),
             ("[x\ny = 1\n", 1),
-            ("a = { b = 1 }\n", 1),
-            ("a = 1.5\n", 1),
             ("a = \"unterminated\n", 1),
             ("a = 1 b = 2\n", 1),
         ] {
             let error = parse(text).unwrap_err();
             assert_eq!(error.line, line, "{text:?}");
+            assert!(error.to_string().starts_with(&format!("строка {line}: ")));
         }
+    }
+
+    #[test]
+    fn unsupported_types_are_errors_with_their_path() {
+        let error = parse("[a.b]\nc = 1.5\n").unwrap_err();
+        assert_eq!(error.line, 0);
+        assert_eq!(error.message, "«a.b.c»: дробные числа и даты не поддержаны");
+        assert!(parse("x = 1979-05-27\n").is_err());
+        assert!(parse("x = [ [1] ]\n").is_err());
+        assert!(parse("x = [ 1, { y = 2 } ]\n").is_err());
+        assert_eq!(error.to_string(), error.message);
     }
 }

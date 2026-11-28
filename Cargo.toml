@@ -20,7 +20,17 @@ path = "src/bin/rabz.rs"
 testutil = []
 
 [dependencies]
-# Зависимостей в рантайме нет: горячий путь — только std.
+# Горячий путь (приём, решение, отправка пакетов) — только std; перечисленное
+# ниже работает вне его. Фичи урезаны до нужного, чтобы не тянуть лишнее.
+# toml — файлы стратегий (полный TOML).
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+# sha2, hkdf, aes, aes-gcm (RustCrypto) — расшифровка пакета Initial в QUIC.
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+hkdf = "0.13"
+sha2 = { version = "0.11", default-features = false }
+# windows-service — служба Windows.
+windows-service = "0.8"
 # Привязки к WinDivert.dll лежат в src/windivert и грузятся во время выполнения.
 
 [dev-dependencies]

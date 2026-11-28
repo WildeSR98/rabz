@@ -11,6 +11,7 @@
 //! rabz service  --strategy ФАЙЛ [--log ФАЙЛ]                        работа в роли службы
 //! ```
 
+use std::ffi::OsString;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -682,11 +683,14 @@ fn cmd_install(args: &[String]) -> u8 {
         Ok(exe) => exe,
         Err(error) => return fail(&format!("не определить путь к rabz.exe: {error}")),
     };
-    let arguments = format!(
-        "service --strategy \"{}\" --log \"{}\"",
-        strategy.display(),
-        log.display()
-    );
+    // Аргументы уходят службе по одному: крейт сам расставит кавычки в командной строке.
+    let arguments = [
+        OsString::from("service"),
+        OsString::from("--strategy"),
+        strategy.as_os_str().to_owned(),
+        OsString::from("--log"),
+        log.as_os_str().to_owned(),
+    ];
     match rabz::service::install(&opts.service_name, &exe, &arguments) {
         Ok(()) => {}
         Err(error) => return fail(&error.to_string()),
