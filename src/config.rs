@@ -300,6 +300,20 @@ pub struct DesyncConfig {
     pub fakedsplit: bool,
     /// Шаблон фейков `fakedsplit`, повторяемый по кругу; пусто — нули.
     pub fakedsplit_pattern: Vec<u8>,
+    /// Режим `syndata`: SYN клиента уходит с приклеенными данными — все ОС их
+    /// игнорируют без TCP Fast Open, а DPI может принять за начало запроса.
+    pub syndata: bool,
+    /// Данные пакета SYN в режиме `syndata`; по умолчанию 16 нулей, как в zapret.
+    pub fake_syndata: Vec<u8>,
+    /// Режим `hostfakesplit`: запрос режется по имени хоста, а само имя уходит
+    /// отдельным сегментом вперемешку с фейком чужого имени той же длины.
+    pub hostfakesplit: bool,
+    /// Чужое имя хоста для фейка `hostfakesplit`; `None` — случайное имя.
+    pub hfs_host: Option<String>,
+    /// Альтернативный порядок `hostfakesplit`: часть запроса за именем уходит
+    /// раньше настоящего имени, так что DPI, собирающий сегменты по порядку,
+    /// получает подменённый запрос целиком.
+    pub hfs_altorder: bool,
     /// MTU пути; от него зависит, влезет ли перекрытие в первый сегмент.
     pub mtu: usize,
     /// Как назначать `ip_id` сгенерированным пакетам.
@@ -342,6 +356,11 @@ impl Default for DesyncConfig {
             disorder: false,
             fakedsplit: false,
             fakedsplit_pattern: Vec::new(),
+            syndata: false,
+            fake_syndata: vec![0; 16],
+            hostfakesplit: false,
+            hfs_host: None,
+            hfs_altorder: false,
             mtu: 1500,
             ip_id: IpIdMode::Seq,
             any_protocol: false,
@@ -488,8 +507,23 @@ impl Config {
 impl DesyncConfig {
     /// Проверяет параметры воздействия; `Err` — сообщение о первой ошибке.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.fake && !self.split {
-            return Err("воздействие не задано: нет ни фейков, ни разреза".to_owned());
+        if !self.fake && !self.split && !self.syndata {
+            return Err(
+                "воздействие не задано: нет ни фейков, ни разреза, ни SYN с данными".to_owned(),
+            );
+        }
+        if self.fake_syndata.len() > MAX_FAKE_LEN {
+            return Err(format!(
+                "данные SYN длиной {} байт больше {MAX_FAKE_LEN}",
+                self.fake_syndata.len()
+            ));
+        }
+        if self
+            .hfs_host
+            .as_ref()
+            .is_some_and(|host| host.is_empty() || host.len() > 63 || !host.is_ascii())
+        {
+            return Err("чужое имя хоста для hostfakesplit — от 1 до 63 знаков ASCII".to_owned());
         }
         if usize::from(self.fake_repeats) > MAX_FAKES {
             return Err(format!(

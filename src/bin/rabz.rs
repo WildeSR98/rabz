@@ -74,6 +74,11 @@ rabz — движок обхода DPI
   --multidisorder          части разреза уходят в обратном порядке
   --fakedsplit             части разреза вперемешку с фейками из шаблона
   --fakedsplit-pattern F|0xHEX  шаблон фейков fakedsplit: файл или байты в значении (по умолчанию нули)
+  --hostfakesplit          запрос режется по имени хоста, а имя уходит с фейком чужого имени
+  --hostfakesplit-host H   чужое имя хоста для фейка; без него — случайное
+  --hostfakesplit-altorder хвост запроса уходит раньше настоящего имени
+  --syndata                SYN клиента уходит с приклеёнными данными
+  --fake-syndata F|0xHEX   данные SYN: файл или байты в значении (по умолчанию 16 нулей)
   --seqovl N               перекрытие номера последовательности первого сегмента (по умолчанию 0)
   --seqovl-pattern FILE    шаблон перекрытия; без него — нули
   --ip-id seq|zero         идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
@@ -277,19 +282,20 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             }
             "--fakedsplit-pattern" => {
                 let spec = value(args, &mut i, flag)?;
-                let bad = || format!("не разобрать шаблон fakedsplit «{spec}»");
-                d.fakedsplit_pattern = match spec.strip_prefix("0x") {
-                    Some(hex) if !hex.is_empty() && hex.len() % 2 == 0 && hex.is_ascii() => hex
-                        .as_bytes()
-                        .chunks(2)
-                        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16))
-                        .collect::<Result<Vec<u8>, _>>()
-                        .map_err(|_| bad())?,
-                    Some(_) => return Err(bad()),
-                    None => std::fs::read(spec).map_err(|error| {
-                        format!("не удалось прочитать шаблон fakedsplit {spec}: {error}")
-                    })?,
-                };
+                d.fakedsplit_pattern = blob_arg(spec, "шаблон fakedsplit")?;
+            }
+            "--hostfakesplit" => {
+                d.split = true;
+                d.hostfakesplit = true;
+            }
+            "--hostfakesplit-host" => {
+                d.hfs_host = Some(value(args, &mut i, flag)?.to_owned());
+            }
+            "--hostfakesplit-altorder" => d.hfs_altorder = true,
+            "--syndata" => d.syndata = true,
+            "--fake-syndata" => {
+                let spec = value(args, &mut i, flag)?;
+                d.fake_syndata = blob_arg(spec, "данные SYN")?;
             }
             "--seqovl" => opts.seqovl = number(args, &mut i, flag)?,
             "--seqovl-pattern" => {
@@ -348,6 +354,23 @@ fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, S
     args.get(*i)
         .map(String::as_str)
         .ok_or_else(|| format!("у параметра «{flag}» нет значения"))
+}
+
+/// Заготовка из параметра командной строки: `0x…` — байты прямо в значении,
+/// иначе файл.
+fn blob_arg(spec: &str, what: &str) -> Result<Vec<u8>, String> {
+    let Some(hex) = spec.strip_prefix("0x") else {
+        return std::fs::read(spec)
+            .map_err(|error| format!("не удалось прочитать {what} {spec}: {error}"));
+    };
+    if hex.is_empty() || hex.len() % 2 != 0 || !hex.is_ascii() {
+        return Err(format!("не разобрать {what} «{spec}»"));
+    }
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| format!("не разобрать {what} «{spec}»"))
 }
 
 fn number<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str) -> Result<T, String> {

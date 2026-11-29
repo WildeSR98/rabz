@@ -584,6 +584,7 @@ impl<'a> Sender<'a> {
                 udp,
                 mss,
             } => self.desync(profile, kind, udp, mss, bytes, addr),
+            Action::Syndata { profile } => self.syndata(profile, bytes, addr),
         }
     }
 
@@ -676,7 +677,8 @@ impl<'a> Sender<'a> {
 
     /// Разрез запроса по режиму профиля: `multisplit` — части по порядку,
     /// `multidisorder` — те же части в обратном порядке, `fakedsplit` — части
-    /// вперемешку с фейками из шаблона.
+    /// вперемешку с фейками из шаблона, `hostfakesplit` — имя хоста отдельным
+    /// сегментом вперемешку с фейком чужого имени.
     ///
     /// Серия собирается целиком и только затем отправляется: не вышло собрать —
     /// запрос уходит как есть (`false`).
@@ -691,20 +693,75 @@ impl<'a> Sender<'a> {
     ) -> Result<bool, Error> {
         let mss_room = desync::segment_room(mss, pkt).unwrap_or(usize::MAX);
         let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
-        if d.fakedsplit {
-            desync::fill_pattern(
-                &mut self.pattern[..pkt.payload().len()],
-                &d.fakedsplit_pattern,
-            );
+        let payload = pkt.payload();
+        // Серия в элементах «изменение, повторы, фейк».
+        let mut plan: Vec<(desync::Rewrite<'_>, u8, bool)> = Vec::new();
+        let laid_out = if d.hostfakesplit {
+            let mut segments = [desync::Segment::default(); desync::HOSTFAKESPLIT_SEGMENTS];
+            // Чужое имя длиной с настоящее — в буфере шаблона.
+            let laid = desync::host_span(payload, kind).and_then(|(at, len)| {
+                let template = d.hfs_host.as_deref().map(str::as_bytes);
+                let forged = desync::fake_host(
+                    &payload[at..at + len],
+                    template,
+                    self.rng,
+                    &mut self.pattern[..len],
+                )?;
+                desync::hostfakesplit(pkt, d, kind, forged, &mut segments)
+            });
+            match laid {
+                Some(count) => {
+                    for segment in &segments[..count] {
+                        plan.push((segment.rewrite, segment.repeats, segment.fake));
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else if d.fakedsplit {
+            desync::fill_pattern(&mut self.pattern[..payload.len()], &d.fakedsplit_pattern);
+            let mut segments = [desync::Segment::default(); desync::FAKEDSPLIT_SEGMENTS];
+            match desync::fakedsplit(
+                pkt,
+                d,
+                kind,
+                mss,
+                &self.pattern[..payload.len()],
+                &mut segments,
+            ) {
+                Some(count) => {
+                    for segment in &segments[..count] {
+                        plan.push((segment.rewrite, segment.repeats, segment.fake));
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
+            match desync::multisplit(pkt, d, kind, mss, &mut parts) {
+                Some(count) => {
+                    for part in &parts[..count] {
+                        plan.push((*part, 1, false));
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if !laid_out {
+            return Ok(false);
         }
-        // Байты пакета, число отправок и фейк ли это.
-        let mut series: Vec<(Vec<u8>, u8, bool)> = Vec::new();
+
+        // Пакеты серии: байты, число отправок и фейк ли это.
+        let mut series: Vec<(Vec<u8>, u8, bool)> = Vec::with_capacity(plan.len());
         let mut skipped = false;
-        let mut push = |rewrite: desync::Rewrite<'_>, repeats: u8, fake: bool| -> bool {
+        let mut built = true;
+        for (rewrite, repeats, fake) in plan {
             // Фейк с дурением по таймштампу без самой опции до сервера дошёл бы — он не отправляется.
             if fake && !desync::fakes_possible(d, pkt) {
                 skipped = true;
-                return true;
+                continue;
             }
             let mut rewrite = rewrite;
             if fake && d.fooling_md5sig {
@@ -719,35 +776,16 @@ impl<'a> Sender<'a> {
                     ..piece
                 };
                 let Some(result) = desync::rewrite(pkt, self.scratch, piece) else {
-                    return false;
+                    built = false;
+                    break;
                 };
                 series.push((self.scratch[..result.len].to_vec(), repeats, fake));
                 *generated += 1;
             }
-            true
-        };
-        let built = if d.fakedsplit {
-            let mut segments = [desync::Segment::default(); desync::FAKEDSPLIT_SEGMENTS];
-            match desync::fakedsplit(
-                pkt,
-                d,
-                kind,
-                mss,
-                &self.pattern[..pkt.payload().len()],
-                &mut segments,
-            ) {
-                Some(count) => segments[..count]
-                    .iter()
-                    .all(|segment| push(segment.rewrite, segment.repeats, segment.fake)),
-                None => false,
+            if !built {
+                break;
             }
-        } else {
-            let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-            match desync::multisplit(pkt, d, kind, mss, &mut parts) {
-                Some(count) => parts[..count].iter().all(|part| push(*part, 1, false)),
-                None => false,
-            }
-        };
+        }
         if skipped {
             Stats::add(&self.stats.fakes_skipped, 1);
         }
@@ -769,5 +807,47 @@ impl<'a> Sender<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// SYN с данными вместо исходного SYN (режим `syndata`): сам SYN клиенту
+    /// нужен, поэтому при любой неудаче — исходный пакет.
+    fn syndata(&mut self, profile: usize, pkt_bytes: &[u8], addr: &Address) -> Result<(), Error> {
+        self.flush()?;
+        if profile >= self.strategy.profiles.len() {
+            return self.queue(pkt_bytes, addr);
+        }
+        Stats::add(&self.stats.profile_hits[profile], 1);
+        let sent = 'sent: {
+            let Some(pkt) = Packet::parse(pkt_bytes) else {
+                break 'sent false;
+            };
+            let d = &self.strategy.profiles[profile].desync;
+            let repeats = usize::from(d.fake_repeats);
+            if repeats == 0 || d.fake_syndata.is_empty() {
+                break 'sent false;
+            }
+            let rewrite = desync::Rewrite {
+                payload: Some(&d.fake_syndata),
+                ip_id: desync::generated_ip_id(d.ip_id, &pkt, 0),
+                ..desync::Rewrite::default()
+            };
+            let Some(result) = desync::rewrite(&pkt, self.scratch, rewrite) else {
+                break 'sent false;
+            };
+            // Все повторы — одни и те же байты.
+            let syn: Vec<u8> = self.scratch[..result.len].to_vec();
+            for _ in 0..repeats {
+                self.queue(&syn, addr)?;
+            }
+            Stats::add(&self.stats.fakes, repeats as u64);
+            self.flush()?;
+            !self.last_send_failed
+        };
+        if sent {
+            return Ok(());
+        }
+        Stats::add(&self.stats.errors, 1);
+        // Ядро не приняло серию или собрать её не вышло — идёт исходный SYN.
+        self.send(pkt_bytes, std::slice::from_ref(addr))
     }
 }

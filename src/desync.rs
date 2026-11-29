@@ -22,6 +22,7 @@ use crate::config::{DesyncConfig, MAX_FAKE_LEN, Marker, SplitPos};
 use crate::flow::L7;
 use crate::packet::checksum;
 use crate::packet::{L4, Packet, TCP_PSH, http, tls};
+use crate::rng::Rng;
 
 /// Больше частей разреза не заводим: по одной на позицию плюс остаток.
 pub const MAX_SPLIT_PARTS: usize = 9;
@@ -573,6 +574,153 @@ pub fn fakedsplit<'a>(
         put(fake, cfg.fake_repeats, true);
     }
     Some(written)
+}
+
+/// Опция TCP Fast Open в сегменте: новая (вид 34) или старая (вид 254 с сигнатурой).
+pub fn has_fastopen(pkt: &Packet<'_>) -> bool {
+    let Some(header) = pkt.tcp().map(|_| &pkt.buf[pkt.transport..pkt.payload]) else {
+        return false;
+    };
+    let mut at = 20;
+    while at + 2 <= header.len() {
+        match header[at] {
+            0 => break,
+            1 => at += 1,
+            34 => return true,
+            254 if header[at + 1] >= 4 && header.get(at + 2..at + 4) == Some(&[0xF9, 0x89]) => {
+                return true;
+            }
+            _ => at += usize::from(header[at + 1]).max(2),
+        }
+    }
+    false
+}
+
+/// Домены верхнего уровня для случайного чужого имени — как в zapret.
+const TLD: [&str; 6] = ["com", "org", "net", "edu", "gov", "biz"];
+
+fn letter(rng: &mut Rng) -> u8 {
+    b'a' + (rng.next_u64() % u64::from(b'z' - b'a')) as u8
+}
+
+fn alnum(rng: &mut Rng) -> u8 {
+    let pick = rng.next_u64() % 36;
+    if pick < 10 {
+        b'0' + pick as u8
+    } else {
+        b'a' + (pick - 10) as u8
+    }
+}
+
+/// Чужое имя хоста длиной с настоящее — для фейка `hostfakesplit`. Пишется в `out`
+/// и возвращается срезом; `None` — настоящее имя пустое или буфер короток.
+///
+/// С шаблоном (`hostfakesplit-host`) справа стоит он: имя длиннее шаблона
+/// дополняется слева случайными знаками через точку («www.networksolutions.com» →
+/// «h8xmdba4tv7a.google.com»), не длиннее — берётся конец шаблона («habr.com» →
+/// «gle.com»). Без шаблона имя случайное из `[a-z0-9]`, с точкой и известным TLD
+/// в конце, если влезает. Так генерирует zapret.
+pub fn fake_host<'a>(
+    host: &[u8],
+    template: Option<&[u8]>,
+    rng: &mut Rng,
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    let len = host.len();
+    let out = out.get_mut(..len)?;
+    match template {
+        Some(template) if len <= template.len() => {
+            out.copy_from_slice(&template[template.len() - len..]);
+        }
+        Some(template) => {
+            // Случайные знаки, точка, шаблон.
+            let random = len - template.len() - 1;
+            out[random] = b'.';
+            out[random + 1..].copy_from_slice(template);
+            if random > 0 {
+                out[0] = letter(rng);
+            }
+            for byte in &mut out[1..random.max(1)] {
+                *byte = alnum(rng);
+            }
+        }
+        None => {
+            out[0] = letter(rng);
+            for byte in &mut out[1..] {
+                *byte = alnum(rng);
+            }
+            if len >= 7 {
+                out[len - 4] = b'.';
+                let tld = TLD[(rng.next_u64() % TLD.len() as u64) as usize];
+                out[len - 3..].copy_from_slice(tld.as_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Больше элементов в серии `hostfakesplit`: начало, фейк имени, настоящее имя,
+/// фейк имени и хвост.
+pub const HOSTFAKESPLIT_SEGMENTS: usize = 5;
+
+/// Имя хоста в запросе: смещение и длина. `None` — имени нет.
+pub fn host_span(payload: &[u8], kind: L7) -> Option<(usize, usize)> {
+    let at = resolve_marker(payload, kind, SplitPos::at(Marker::Host))?;
+    let end = resolve_marker(payload, kind, SplitPos::at(Marker::EndHost))?;
+    Some((at, end - at))
+}
+
+/// Режим `hostfakesplit`: запрос режется на начало, имя хоста и хвост, а имя
+/// уходит отдельным сегментом вперемешку с фейком чужого имени той же длины.
+/// Серия: начало, фейк имени ×`repeats`, настоящее имя, снова фейк имени, хвост;
+/// с `hfs_altorder` хвост уходит раньше настоящего имени и без второго фейка.
+/// Фейки несут дурение профиля, части — нет.
+///
+/// `forged_host` — чужое имя длиной с настоящее ([`fake_host`]). `None` — имени
+/// в запросе нет или чужое имя другой длины.
+pub fn hostfakesplit<'a>(
+    pkt: &Packet<'a>,
+    cfg: &'a DesyncConfig,
+    kind: L7,
+    forged_host: &'a [u8],
+    out: &mut [Segment<'a>; HOSTFAKESPLIT_SEGMENTS],
+) -> Option<usize> {
+    let payload = pkt.payload();
+    let (at, len) = host_span(payload, kind)?;
+    if forged_host.len() != len {
+        return None;
+    }
+    let origin = pkt.tcp()?.seq;
+    // Часть запроса: исходные заголовки, номер последовательности со сдвигом части.
+    let original = |data: &'a [u8], offset: usize| Rewrite {
+        payload: Some(data),
+        seq: Some(origin.wrapping_add(offset as u32)),
+        ..Rewrite::default()
+    };
+    let forged = Rewrite {
+        seq: Some(origin.wrapping_add(at as u32)),
+        ..fake(pkt, cfg, Some(forged_host), None)
+    };
+    let mut count = 0;
+    let mut put = |rewrite: Rewrite<'a>, repeats: u8, is_fake: bool| {
+        out[count] = Segment {
+            rewrite,
+            repeats,
+            fake: is_fake,
+        };
+        count += 1;
+    };
+    put(original(&payload[..at], 0), 1, false);
+    put(forged, cfg.fake_repeats, true);
+    if cfg.hfs_altorder {
+        put(original(&payload[at + len..], at + len), 1, false);
+    }
+    put(original(&payload[at..at + len], at), 1, false);
+    if !cfg.hfs_altorder {
+        put(forged, cfg.fake_repeats, true);
+        put(original(&payload[at + len..], at + len), 1, false);
+    }
+    Some(count)
 }
 
 /// Сколько данных нагрузки влезает в сегмент, построенный по этому пакету:
@@ -1175,6 +1323,153 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn fast_open_is_recognized_in_the_options() {
+        let syn = |options: &[u8]| {
+            let mut bytes =
+                testutil::tcp_ipv4_flags([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, 0, 0x02, &[]);
+            bytes.splice(40..40, options.iter().copied());
+            let total = u16::from_be_bytes([bytes[2], bytes[3]]) + options.len() as u16;
+            bytes[2..4].copy_from_slice(&total.to_be_bytes());
+            bytes[32] = (((20 + options.len()) / 4) as u8) << 4;
+            testutil::fix_checksums(&mut bytes);
+            bytes
+        };
+        assert!(!has_fastopen(&Packet::parse(&packet(&[])).unwrap()));
+        assert!(!has_fastopen(
+            &Packet::parse(&syn(&[2, 4, 0x05, 0xB4, 1, 1, 1, 1])).unwrap()
+        ));
+        assert!(!has_fastopen(
+            &Packet::parse(&syn(&[254, 6, 0, 1, 2, 3, 1, 1])).unwrap()
+        ));
+        // Новая опция (вид 34) и старая (вид 254 с сигнатурой F9 89).
+        assert!(has_fastopen(
+            &Packet::parse(&syn(&[2, 4, 0x05, 0xB4, 34, 4, 0, 0, 1, 1])).unwrap()
+        ));
+        assert!(has_fastopen(
+            &Packet::parse(&syn(&[254, 4, 0xF9, 0x89, 1, 1, 1, 1])).unwrap()
+        ));
+    }
+
+    #[test]
+    fn fake_host_follows_the_template_or_is_random() {
+        let mut rng = Rng::new(42);
+        let mut out = [0u8; 64];
+        // Длиннее шаблона: случайные знаки, точка, шаблон.
+        let forged = fake_host(
+            b"www.networksolutions.com",
+            Some(b"google.com"),
+            &mut rng,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(forged.len(), 24);
+        assert_eq!(&forged[13..], b".google.com");
+        assert!(forged[..13].iter().all(|byte| byte.is_ascii_alphanumeric()));
+        assert!(forged[0].is_ascii_lowercase());
+        // Не длиннее шаблона — конец шаблона.
+        assert_eq!(
+            fake_host(b"habr.com", Some(b"google.com"), &mut rng, &mut out).unwrap(),
+            b"ogle.com"
+        );
+        assert_eq!(
+            fake_host(b"google.com", Some(b"google.com"), &mut rng, &mut out).unwrap(),
+            b"google.com"
+        );
+        // На один длиннее — пустой поддомен, на четыре — три знака перед точкой.
+        assert_eq!(
+            fake_host(b"googlle.com", Some(b"google.com"), &mut rng, &mut out).unwrap(),
+            b".google.com"
+        );
+        let forged = fake_host(b"www.google.com", Some(b"google.com"), &mut rng, &mut out).unwrap();
+        assert_eq!(&forged[3..], b".google.com");
+        assert!(forged[..3].iter().all(|byte| byte.is_ascii_alphanumeric()));
+        // Без шаблона имя случайное, с точкой и известным TLD в конце.
+        let forged = fake_host(b"www.youtube.com", None, &mut rng, &mut out).unwrap();
+        assert_eq!(forged.len(), 15);
+        assert_eq!(forged[11], b'.');
+        assert!(TLD.iter().any(|tld| tld.as_bytes() == &forged[12..]));
+        assert!(forged[..11].iter().all(|byte| byte.is_ascii_alphanumeric()));
+        assert!(forged[0].is_ascii_lowercase());
+        // Короткое имя — без TLD.
+        let forged = fake_host(b"ya.ru", None, &mut rng, &mut out).unwrap();
+        assert_eq!(forged.len(), 5);
+        assert!(forged.iter().all(|byte| byte.is_ascii_alphanumeric()));
+        // Буфер короче имени — ничего.
+        let mut short = [0u8; 3];
+        assert!(fake_host(b"ya.ru", None, &mut rng, &mut short).is_none());
+    }
+
+    #[test]
+    fn hostfakesplit_surrounds_the_host_with_a_forged_name() {
+        let hello = testutil::client_hello("www.youtube.com", 600);
+        let bytes = packet(&hello);
+        let pkt = Packet::parse(&bytes).unwrap();
+        let seq = pkt.tcp().unwrap().seq;
+        let (at, len) = host_span(&hello, L7::Tls).unwrap();
+        assert_eq!(&hello[at..at + len], b"www.youtube.com");
+        let cfg = DesyncConfig {
+            hostfakesplit: true,
+            fake_repeats: 4,
+            ..DesyncConfig::default()
+        };
+        // Чужое имя другой длины не годится; неизвестному протоколу имени нет.
+        let mut segments = [Segment::default(); HOSTFAKESPLIT_SEGMENTS];
+        assert!(hostfakesplit(&pkt, &cfg, L7::Tls, b"short", &mut segments).is_none());
+        assert!(
+            hostfakesplit(&pkt, &cfg, L7::Unknown, b"h8xmdba4tv7a.ya", &mut segments).is_none()
+        );
+        let forged = b"h8xmdba4tv7a.ya";
+        assert_eq!(
+            hostfakesplit(&pkt, &cfg, L7::Tls, forged, &mut segments),
+            Some(5)
+        );
+        // Начало, фейк имени ×4, настоящее имя, снова фейк ×4, хвост.
+        assert_eq!(segments[0].rewrite.payload, Some(&hello[..at]));
+        assert_eq!((segments[0].repeats, segments[0].fake), (1, false));
+        assert_eq!(segments[1].rewrite.payload, Some(&forged[..]));
+        assert_eq!((segments[1].repeats, segments[1].fake), (4, true));
+        assert_eq!(segments[2].rewrite.payload, Some(&hello[at..at + len]));
+        assert_eq!((segments[2].repeats, segments[2].fake), (1, false));
+        assert_eq!(segments[3].rewrite, segments[1].rewrite);
+        assert_eq!(segments[4].rewrite.payload, Some(&hello[at + len..]));
+        assert_eq!(
+            (segments[0].rewrite.seq, segments[1].rewrite.seq),
+            (Some(seq), Some(seq.wrapping_add(at as u32)))
+        );
+        assert_eq!(
+            (segments[2].rewrite.seq, segments[4].rewrite.seq),
+            (
+                Some(seq.wrapping_add(at as u32)),
+                Some(seq.wrapping_add((at + len) as u32))
+            )
+        );
+        // Другой порядок: хвост уходит раньше настоящего имени, второго фейка нет.
+        let alt = DesyncConfig {
+            hfs_altorder: true,
+            ..cfg
+        };
+        let mut segments = [Segment::default(); HOSTFAKESPLIT_SEGMENTS];
+        assert_eq!(
+            hostfakesplit(&pkt, &alt, L7::Tls, forged, &mut segments),
+            Some(4)
+        );
+        assert_eq!(segments[2].rewrite.payload, Some(&hello[at + len..]));
+        assert_eq!(segments[3].rewrite.payload, Some(&hello[at..at + len]));
+        // Имя в HTTP находится так же.
+        let req = testutil::http_request("www.youtube.com");
+        let request = packet(&req);
+        let req = Packet::parse(&request).unwrap();
+        let (at, len) = host_span(req.payload(), L7::Http).unwrap();
+        assert_eq!(&req.payload()[at..at + len], b"www.youtube.com");
+        assert_eq!(
+            hostfakesplit(&req, &alt, L7::Http, forged, &mut segments),
+            Some(4)
+        );
+        // Имени нет — имени нет.
+        assert!(host_span(&[0x16, 0x03, 0x01], L7::Tls).is_none());
     }
 
     #[test]

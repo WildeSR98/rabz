@@ -18,7 +18,7 @@ use crate::flow::{
 };
 use crate::lists::AutoList;
 use crate::packet::{L4, Packet, Tcp, http, l7, quic, tls};
-use crate::strategy::{DetectorConfig, L7Filter, Proto, Strategy};
+use crate::strategy::{DetectorConfig, L7Filter, Profile, Proto, Strategy};
 
 /// Сколько миллисекунд ждать продолжения задержанного запроса.
 pub const HOLD_MS: u64 = 150;
@@ -46,6 +46,9 @@ pub enum Action {
         udp: bool,
         mss: Option<u16>,
     },
+    /// Заменить SYN клиента SYN с приклеенными данными (режим `syndata` профиля);
+    /// исходный SYN не отправляется.
+    Syndata { profile: usize },
 }
 
 /// Событие для журнала.
@@ -130,10 +133,11 @@ impl<'a> Decider<'a> {
         flow.packets = flow.packets.wrapping_add(1);
         match pkt.l4 {
             L4::Tcp(tcp) => {
-                // SYN только отмечает начало нумерации; без данных — не наш пакет.
+                // SYN отмечает начало нумерации и может уйти с данными (`syndata`).
                 if tcp.flags & TCP_SYN != 0 {
                     flow.seq0 = tcp.seq;
                     flow.mss = crate::desync::tcp_mss(pkt);
+                    step.action = self.syndata(flow, pkt, tcp.seq);
                     return step;
                 }
                 if pkt.payload().is_empty() {
@@ -589,6 +593,34 @@ impl<'a> Decider<'a> {
         }
     }
 
+    /// SYN с данными: первый подходящий потоку профиль с режимом `syndata`.
+    ///
+    /// SYN с данными или с опцией TCP Fast Open не трогается: их изменение
+    /// ломает соединение. Профили без этого режима пропускаются — SYN без имени
+    /// хоста им всё равно не на что применить, а профиль с автолистом иначе
+    /// заслонял бы SYN на своих портах.
+    fn syndata(&self, flow: &Flow, pkt: &Packet<'_>, seq: u32) -> Action {
+        if !pkt.payload().is_empty() || crate::desync::has_fastopen(pkt) {
+            return Action::Pass;
+        }
+        let port = flow.key.map_or(0, |key| key.server_port);
+        self.strategy
+            .profiles
+            .iter()
+            .enumerate()
+            .find(|(_, profile)| {
+                self.matches(profile, flow, port, Proto::Tcp, L7::Unknown, None)
+                    && profile.desync.syndata
+                    && !profile
+                        .desync
+                        .cutoff
+                        .is_some_and(|cutoff| past_cutoff(cutoff, flow.packets, 0, seq, flow.seq0))
+            })
+            .map_or(Action::Pass, |(index, _)| Action::Syndata {
+                profile: index,
+            })
+    }
+
     /// Первый подошедший профиль — в порядке стратегии.
     fn find_profile(
         &self,
@@ -598,6 +630,24 @@ impl<'a> Decider<'a> {
         host: Option<&[u8]>,
     ) -> Option<u16> {
         let port = flow.key.map_or(0, |key| key.server_port);
+        self.strategy
+            .profiles
+            .iter()
+            .position(|profile| self.matches(profile, flow, port, proto, kind, host))
+            .map(|index| index as u16)
+    }
+
+    /// Подходит ли профиль потоку: транспорт, порт назначения, протокол
+    /// прикладного уровня, адрес назначения и листы.
+    fn matches(
+        &self,
+        profile: &Profile,
+        flow: &Flow,
+        port: u16,
+        proto: Proto,
+        kind: L7,
+        host: Option<&[u8]>,
+    ) -> bool {
         let filter = match kind {
             L7::Http => Some(L7Filter::Http),
             L7::Tls => Some(L7Filter::Tls),
@@ -608,22 +658,20 @@ impl<'a> Decider<'a> {
             // Известные протоколы, которые движок не трогает, не подходят ни под какой фильтр.
             L7::Wireguard | L7::Dht => None,
         };
-        let in_autolist = |host: &[u8]| {
-            self.autolist
-                .is_some_and(|autolist| autolist.contains(host))
-        };
-        self.strategy.profiles.iter().position(|profile| {
-            profile.proto == proto
-                && profile.matches_port(port)
-                && (profile.l7.is_empty() || filter.is_some_and(|filter| profile.matches_l7(filter)))
-                // Профиль с хостлистом не подходит, пока имя хоста неизвестно.
-                && ((profile.desync.autolist || host.is_some()) || !profile.has_hostlists())
-                && flow.key.is_some_and(|key| profile.matches_address(key.server))
-                && (profile.desync.autolist
-                    || !profile.has_hostlists()
-                    || host.is_some_and(|host| profile.lists_host(host, &in_autolist)))
-        })
-        .map(|index| index as u16)
+        profile.proto == proto
+            && profile.matches_port(port)
+            && (profile.l7.is_empty() || filter.is_some_and(|filter| profile.matches_l7(filter)))
+            // Профиль с хостлистом не подходит, пока имя хоста неизвестно.
+            && ((profile.desync.autolist || host.is_some()) || !profile.has_hostlists())
+            && flow.key.is_some_and(|key| profile.matches_address(key.server))
+            && (profile.desync.autolist
+                || !profile.has_hostlists()
+                || host.is_some_and(|host| {
+                    profile.lists_host(host, &|host| {
+                        self.autolist
+                            .is_some_and(|autolist| autolist.contains(host))
+                    })
+                }))
     }
 
     // --- Детектор --------------------------------------------------------------

@@ -485,3 +485,76 @@ fn split_modes_markers_and_hex_patterns() {
         assert!(error.contains(expected), "{bad:?} → {error}");
     }
 }
+
+#[test]
+fn syndata_and_hostfakesplit_are_read() {
+    let base = temp_dir("syndata");
+    std::fs::write(
+        base.join("lists/hosts.txt"),
+        "example.com
+",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("lists/ips.txt"),
+        "10.0.0.0/8
+",
+    )
+    .unwrap();
+    std::fs::write(base.join("bin/syn.bin"), [9u8; 20]).unwrap();
+    let text = r#"
+name = "syn"
+[[profile]]
+name = "syn"
+proto = "tcp"
+ipset = ["ips.txt"]
+[profile.desync]
+mode = ["syndata", "multidisorder"]
+fake-syndata = "0x0102"
+
+[[profile]]
+name = "forged"
+proto = "tcp"
+hostlist = ["hosts.txt"]
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+hostfakesplit-host = "www.google.com"
+hostfakesplit-altorder = true
+
+[[profile]]
+name = "from-file"
+proto = "tcp"
+ipset = ["ips.txt"]
+[profile.desync]
+mode = "syndata"
+fake-syndata = "bin/syn.bin"
+"#;
+    let strategy = Strategy::parse(text, &base, None).unwrap();
+    let d = &strategy.profiles[0].desync;
+    assert!(d.syndata && d.split && d.disorder && !d.fake);
+    assert_eq!(d.fake_syndata, [1, 2]);
+    assert!(describe(&strategy.profiles[0]).contains("SYN с данными 2 байт"));
+    let d = &strategy.profiles[1].desync;
+    assert!(d.hostfakesplit && d.fake && d.split);
+    assert_eq!(d.hfs_host.as_deref(), Some("www.google.com"));
+    assert!(d.hfs_altorder);
+    assert!(
+        describe(&strategy.profiles[1]).contains("разрез  с фейком имени хоста (www.google.com)")
+    );
+    // Данные SYN из файла.
+    assert!(strategy.profiles[2].desync.syndata);
+    assert_eq!(strategy.profiles[2].desync.fake_syndata, [9u8; 20]);
+    // Имя без значения — ошибка; неизвестный режим — ошибка с подсказкой.
+    let bad = text.replace("www.google.com", "");
+    assert!(
+        Strategy::parse(&bad, &base, None)
+            .unwrap_err()
+            .contains("чужое имя хоста")
+    );
+    let bad = text.replace("\"syndata\"", "\"synack\"");
+    assert!(
+        Strategy::parse(&bad, &base, None)
+            .unwrap_err()
+            .contains("неизвестное воздействие «synack»")
+    );
+}

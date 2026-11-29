@@ -1113,3 +1113,102 @@ fn retransmissions_redirects_and_silent_udp_count_as_failures() {
 const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
+
+#[test]
+fn syndata_replaces_the_client_syn() {
+    // Раньше профиля с syndata стоит профиль с автолистом: SYN без имени хоста
+    // ему не на что применить, и он не должен заслонять SYN.
+    let main = strategy(vec![
+        profile(
+            "domains",
+            Proto::Tcp,
+            &[80, 443],
+            Some(
+                "youtube.com
+",
+            ),
+            None,
+            DesyncConfig {
+                autolist: true,
+                ..DesyncConfig::default()
+            },
+        ),
+        profile(
+            "syndata",
+            Proto::Tcp,
+            &[443],
+            None,
+            Some(
+                "142.251.0.0/16
+",
+            ),
+            DesyncConfig {
+                syndata: true,
+                ..DesyncConfig::default()
+            },
+        ),
+    ]);
+    let (mut decider, mut flows) = harness(&main, None);
+    let syn = |client_port: u16, server: [u8; 4], seq: u32| {
+        testutil::tcp_ipv4_flags(CLIENT, server, client_port, 443, seq, 0, 0x02, &[])
+    };
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &syn(51_000, GOOGLE, 7),
+        true,
+        1_000,
+    );
+    assert_eq!(step.action, Action::Syndata { profile: 1 });
+    // Адрес вне ипсета — SYN как есть.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &syn(51_000, ELSEWHERE, 7),
+        true,
+        1_000,
+    );
+    assert_eq!(step.action, Action::Pass);
+    // SYN с данными не трогается: их изменение ломает соединение.
+    let with_data = testutil::tcp_ipv4_flags(CLIENT, GOOGLE, 51_001, 443, 7, 0, 0x02, &[1, 2, 3]);
+    let step = send(&mut decider, &mut flows, &with_data, true, 1_000);
+    assert_eq!(step.action, Action::Pass);
+    // SYN с опцией TCP Fast Open — тоже: данные в нём настоящие.
+    let mut tfo = syn(51_002, GOOGLE, 7);
+    tfo.splice(40..40, [2, 4, 0x05, 0xB4, 34, 4, 0, 0, 1, 1]);
+    let total = u16::from_be_bytes([tfo[2], tfo[3]]) + 8;
+    tfo[2..4].copy_from_slice(&total.to_be_bytes());
+    tfo[32] = 0x70;
+    testutil::fix_checksums(&mut tfo);
+    let step = send(&mut decider, &mut flows, &tfo, true, 1_000);
+    assert_eq!(step.action, Action::Pass);
+    // Предел n1 отсекает и SYN: это первый пакет потока.
+    let limited = strategy(vec![profile(
+        "syndata",
+        Proto::Tcp,
+        &[443],
+        None,
+        None,
+        DesyncConfig {
+            syndata: true,
+            cutoff: Some(Cutoff {
+                kind: CutoffKind::Packets,
+                value: 1,
+            }),
+            ..DesyncConfig::default()
+        },
+    )]);
+    let (mut limited, mut flows) = harness(&limited, None);
+    let step = send(
+        &mut limited,
+        &mut flows,
+        &syn(51_003, GOOGLE, 7),
+        true,
+        1_000,
+    );
+    assert_eq!(step.action, Action::Pass);
+    // Данные после SYN обрабатываются как обычно: SYN не закрепил за потоком профиль.
+    let hello = tcp(51_000, 443, 8, &client_hello("www.youtube.com"));
+    let step = send(&mut decider, &mut flows, &hello, true, 1_010);
+    assert_eq!(hit(&step), Some((0, L7::Tls)));
+}

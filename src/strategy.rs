@@ -21,7 +21,8 @@
 //! autolist = true                # профиль ведёт автолист
 //!
 //! [profile.desync]
-//! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]; ещё multidisorder и fakedsplit
+//! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]; ещё multidisorder, fakedsplit,
+//!                                # hostfakesplit и syndata (SYN с данными)
 //! repeats = 8
 //! fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
 //! fake-quic = ["bin/quic_initial_www_google_com.bin"]
@@ -32,6 +33,9 @@
 //! seqovl = 681
 //! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"   # или 0x… — байты прямо в значении
 //! fakedsplit-pattern = "0x00"    # чем заполнять фейки fakedsplit; по умолчанию нули
+//! hostfakesplit-host = "google.com"  # чужое имя хоста для hostfakesplit; без него — случайное
+//! hostfakesplit-altorder = true  # хвост запроса уходит раньше настоящего имени
+//! fake-syndata = "0x00"          # данные SYN для syndata; по умолчанию 16 нулей
 //! fooling = ["ts"]               # и ещё badseq, md5sig
 //! badseq-increment = 1000        # сдвиг номера последовательности фейка; по умолчанию −10000
 //! badack-increment = -66000     # сдвиг подтверждения фейка; по умолчанию −66000
@@ -449,14 +453,17 @@ pub fn describe(profile: &Profile) -> String {
         } else {
             format!(", перекрытие {} байт", desync.split_overlap.len())
         };
-        let flavor = if desync.fakedsplit {
-            " с фейками из шаблона"
-        } else if desync.disorder {
-            " в обратном порядке"
-        } else {
-            ""
+        let named = desync.hfs_host.as_deref().map(|host| format!(" ({host})"));
+        let flavor = match (desync.fakedsplit, desync.hostfakesplit, desync.disorder) {
+            (true, _, _) => " с фейками из шаблона".to_owned(),
+            (_, true, false) => format!(" с фейком имени хоста{}", named.unwrap_or_default()),
+            (_, _, true) => " в обратном порядке".to_owned(),
+            _ => String::new(),
         };
         action.push(format!("разрез {}{flavor}{overlap}", positions.join(",")));
+    }
+    if desync.syndata {
+        action.push(format!("SYN с данными {} байт", desync.fake_syndata.len()));
     }
     if desync.fooling_ts {
         action.push("дурение по таймштампу".to_owned());
@@ -652,10 +659,10 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     for mode in &modes {
         if !matches!(
             mode.as_str(),
-            "fake" | "multisplit" | "multidisorder" | "fakedsplit"
+            "fake" | "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit" | "syndata"
         ) {
             return Err(format!(
-                "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder и fakedsplit"
+                "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder, fakedsplit, hostfakesplit и syndata"
             ));
         }
     }
@@ -663,9 +670,14 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
         desync.fake = modes.iter().any(|mode| mode == "fake");
         desync.disorder = modes.iter().any(|mode| mode == "multidisorder");
         desync.fakedsplit = modes.iter().any(|mode| mode == "fakedsplit");
-        desync.split = modes
-            .iter()
-            .any(|mode| matches!(mode.as_str(), "multisplit" | "multidisorder" | "fakedsplit"));
+        desync.syndata = modes.iter().any(|mode| mode == "syndata");
+        desync.hostfakesplit = modes.iter().any(|mode| mode == "hostfakesplit");
+        desync.split = modes.iter().any(|mode| {
+            matches!(
+                mode.as_str(),
+                "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit"
+            )
+        });
     }
     desync.fake_repeats = count(table, "repeats")?.unwrap_or(1) as u8;
     desync.fake_ttl = count(table, "fake-ttl")?
@@ -694,10 +706,11 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
         })?;
         desync.split_positions.push(at);
     }
-    // `fakedsplit` без позиций режет первый байт — так в zapret; остальным разрезам
-    // без позиций достаётся второй байт.
+    // `fakedsplit` без позиций режет первый байт, `hostfakesplit` режет по имени
+    // хоста — так в zapret; остальным разрезам без позиций достаётся второй байт.
     if desync.split
         && !desync.fakedsplit
+        && !desync.hostfakesplit
         && desync.split_positions.is_empty()
         && desync.split_markers.is_empty()
     {
@@ -713,6 +726,11 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
         Some(spec) => blob_spec(&spec, base, "шаблон fakedsplit")?,
         None => Vec::new(),
     };
+    if let Some(spec) = string(table, "fake-syndata", "")? {
+        desync.fake_syndata = blob_spec(&spec, base, "данные SYN")?;
+    }
+    desync.hfs_host = string(table, "hostfakesplit-host", "")?;
+    desync.hfs_altorder = flag(table, "hostfakesplit-altorder", "")?.unwrap_or(false);
     for fooling in string_list(table, "fooling", "")? {
         match fooling.as_str() {
             "ts" => desync.fooling_ts = true,
