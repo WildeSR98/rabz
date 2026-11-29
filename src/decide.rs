@@ -663,7 +663,9 @@ impl<'a> Decider<'a> {
             && (profile.l7.is_empty() || filter.is_some_and(|filter| profile.matches_l7(filter)))
             // Профиль с хостлистом не подходит, пока имя хоста неизвестно.
             && ((profile.desync.autolist || host.is_some()) || !profile.has_hostlists())
-            && flow.key.is_some_and(|key| profile.matches_address(key.server))
+            && flow.key.is_some_and(|key| {
+                profile.matches_address(key.server) && profile.matches_l3(key.server)
+            })
             && (profile.desync.autolist
                 || !profile.has_hostlists()
                 || host.is_some_and(|host| {

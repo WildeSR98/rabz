@@ -99,11 +99,38 @@ impl L7Filter {
     }
 }
 
+/// Версия IP потока, к которой применяется профиль (`filter-l3` в zapret).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L3 {
+    Ipv4,
+    Ipv6,
+}
+
+impl L3 {
+    /// `ipv4` или `ipv6`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ipv4" => Some(Self::Ipv4),
+            "ipv6" => Some(Self::Ipv6),
+            _ => None,
+        }
+    }
+
+    pub fn matches(self, address: IpAddr) -> bool {
+        match self {
+            Self::Ipv4 => address.is_ipv4(),
+            Self::Ipv6 => address.is_ipv6(),
+        }
+    }
+}
+
 /// Один профиль: отбор потоков и воздействие на них.
 #[derive(Clone, Debug)]
 pub struct Profile {
     pub name: String,
     pub proto: Proto,
+    /// Только потоки этой версии IP; `None` — любая.
+    pub l3: Option<L3>,
     /// Порты назначения; пусто — любой порт.
     pub ports: Vec<PortRange>,
     /// Отбор датаграмм UDP по протоколу прикладного уровня; пусто — любой.
@@ -119,6 +146,11 @@ impl Profile {
     /// Есть ли у профиля хоть один хостлист — включающий или исключающий.
     pub fn has_hostlists(&self) -> bool {
         self.hostlist.is_some() || self.hostlist_exclude.is_some()
+    }
+
+    /// Версия IP адреса назначения подходит профилю.
+    pub fn matches_l3(&self, address: IpAddr) -> bool {
+        self.l3.is_none_or(|l3| l3.matches(address))
     }
 
     /// Порт назначения попадает под профиль.
@@ -293,6 +325,7 @@ impl Strategy {
                 profiles.push(Profile {
                     name: "tcp по хостлисту".to_owned(),
                     proto: Proto::Tcp,
+                    l3: None,
                     ports: tcp_ports.clone(),
                     l7: Vec::new(),
                     hostlist: hostlist.clone(),
@@ -306,6 +339,7 @@ impl Strategy {
                 profiles.push(Profile {
                     name: "tcp по адресу".to_owned(),
                     proto: Proto::Tcp,
+                    l3: None,
                     ports: tcp_ports.clone(),
                     l7: Vec::new(),
                     hostlist: None,
@@ -320,6 +354,7 @@ impl Strategy {
             profiles.push(Profile {
                 name: "quic по адресу".to_owned(),
                 proto: Proto::Udp,
+                l3: None,
                 ports: udp_ports,
                 l7: Vec::new(),
                 hostlist: None,
@@ -391,6 +426,11 @@ pub fn describe(profile: &Profile) -> String {
     }
     if let Some(set) = &profile.ipset_exclude {
         select.push(format!("кроме адресов из {} записей", set.len()));
+    }
+    match profile.l3 {
+        None => {}
+        Some(L3::Ipv4) => select.push("только ipv4".to_owned()),
+        Some(L3::Ipv6) => select.push("только ipv6".to_owned()),
     }
     if !profile.l7.is_empty() {
         let names: Vec<&str> = profile
@@ -613,6 +653,13 @@ fn profile(
         })?;
         Capture::add(&mut ports, range);
     }
+    let l3 = match string(table, "l3", "")?.as_deref() {
+        None => None,
+        Some(text) => Some(
+            L3::parse(text)
+                .ok_or_else(|| at(format!("неизвестная версия «{text}» в «l3»: ipv4 или ipv6")))?,
+        ),
+    };
     let mut l7 = Vec::new();
     for text in string_list(table, "l7", "")? {
         let filter = L7Filter::parse(&text).ok_or_else(|| {
@@ -627,8 +674,10 @@ fn profile(
     let hostlist_files = paths(table, "hostlist", lists)?;
     let inline = string_list(table, "hostlist-domains", "")?;
     let hostlist = cache.hostlist(&hostlist_files, &inline).map_err(&at)?;
+    // Исключения — файлами и доменами прямо в стратегии.
     let exclude = paths(table, "hostlist-exclude", lists)?;
-    let hostlist_exclude = cache.hostlist(&exclude, &[]).map_err(&at)?;
+    let inline_exclude = string_list(table, "hostlist-exclude-domains", "")?;
+    let hostlist_exclude = cache.hostlist(&exclude, &inline_exclude).map_err(&at)?;
     let ipset = cache.ipset(&paths(table, "ipset", lists)?).map_err(&at)?;
     let ipset_exclude = cache
         .ipset(&paths(table, "ipset-exclude", lists)?)
@@ -638,6 +687,7 @@ fn profile(
     Ok(Profile {
         name,
         proto,
+        l3,
         ports,
         l7,
         hostlist,
@@ -694,10 +744,11 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     desync.fake_discord = blobs(table, "fake-discord", base)?;
     desync.fake_stun = blobs(table, "fake-stun", base)?;
     desync.fake_unknown_udp = blobs(table, "fake-unknown-udp", base)?;
-    // Правки фейка TLS: `sni=` применяется к последней заготовке сразу, `rnd` и
-    // `dupsid` — к каждому запросу. Так в winws: `--dpi-desync-fake-tls-mod`
-    // меняет последний заданный фейк.
+    // Правки фейка TLS: `sni=` и `rndsni` применяются к последней заготовке
+    // сразу, `rnd` и `dupsid` — к каждому запросу. Так в winws:
+    // `--dpi-desync-fake-tls-mod` меняет последний заданный фейк.
     let mut sni = None;
+    let mut random_sni = false;
     for item in string_list(table, "fake-tls-mod", "")? {
         let (name, value) = item
             .split_once('=')
@@ -709,12 +760,25 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
             "rnd" => desync.tls_mod.rnd = true,
             "dupsid" => desync.tls_mod.dup_sid = true,
             "sni" => sni = Some(value),
+            "rndsni" => random_sni = true,
             other => {
                 return Err(format!(
-                    "неизвестная правка фейка «{other}»: есть none, rnd, dupsid и sni=имя"
+                    "неизвестная правка фейка «{other}»: есть none, rnd, rndsni, dupsid и sni=имя"
                 ));
             }
         }
+    }
+    if random_sni {
+        let fake = desync
+            .fake_tls
+            .last_mut()
+            .ok_or_else(|| "fake-tls-mod с rndsni, а fake-tls не задан".to_owned())?;
+        crate::tlsfake::random_sni(fake, &mut crate::rng::Rng::from_entropy()).ok_or_else(
+            || {
+                "rndsni в fake-tls-mod: последняя заготовка fake-tls — не ClientHello с именем"
+                    .to_owned()
+            },
+        )?;
     }
     if let Some(sni) = sni {
         let sni = sni
@@ -930,8 +994,8 @@ fn read_blob(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Список заготовок: файл относительно `base` или байты `0x…`; для TLS ещё
-/// `!` — встроенный фейк zapret.
+/// Список заготовок: файл относительно `base` или байты `0x…`; для TLS и HTTP
+/// ещё `!` — встроенный фейк zapret.
 fn blobs(table: &Table, key: &str, base: &Path) -> Result<Vec<Vec<u8>>, String> {
     string_list(table, key, "")?
         .into_iter()
@@ -939,7 +1003,8 @@ fn blobs(table: &Table, key: &str, base: &Path) -> Result<Vec<Vec<u8>>, String> 
             let what = format!("фейк {key}");
             match spec.trim() {
                 "!" if key == "fake-tls" => Ok(crate::tlsfake::BUILTIN.to_vec()),
-                "!" => Err("«!» — встроенный фейк — есть только для TLS, в fake-tls".to_owned()),
+                "!" if key == "fake-http" => Ok(crate::tlsfake::HTTP_BUILTIN.to_vec()),
+                "!" => Err("«!» — встроенный фейк — есть только для TLS и HTTP".to_owned()),
                 spec => blob_spec(spec, base, &what),
             }
         })

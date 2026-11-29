@@ -1,0 +1,161 @@
+# Стратегия «general (ALT3)» сборки zapret-discord-youtube — перенесена из general (ALT3).bat
+# tools/bundle2toml.py (ядро zapret 72.9). Профили — в порядке команды winws.exe.
+
+name = "general-alt3"
+
+[files]
+base = ".."
+
+[[profile]]
+name = "quic-hostlist"
+proto = "udp"
+ports = [443]
+hostlist = ["list-general.txt", "list-general-user.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 6
+fake-quic = ["bin/quic_initial_www_google_com.bin"]
+
+[[profile]]
+name = "discord-voice"
+proto = "udp"
+ports = ["19294-19344", "50000-50100"]
+l7 = ["discord", "stun"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 6
+fake-discord = ["bin/ACTIVE_DISCORD_UDP.bin"]
+fake-stun = ["bin/ACTIVE_DISCORD_UDP.bin"]
+
+[[profile]]
+name = "discord-media"
+proto = "tcp"
+ports = [2053, 2083, 2087, 2096, 8443]
+hostlist-domains = ["discord.media"]
+
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+fake-tls = ["!"]
+fake-http = ["!"]
+fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
+hostfakesplit-host = "www.google.com"
+hostfakesplit-altorder = true
+fooling = ["ts"]
+
+[[profile]]
+name = "youtube"
+proto = "tcp"
+ports = [443]
+hostlist = ["list-google.txt"]
+
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+fake-tls = ["!"]
+fake-http = ["!"]
+fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
+hostfakesplit-host = "www.google.com"
+hostfakesplit-altorder = true
+fooling = ["ts"]
+ip-id = "zero"
+
+[[profile]]
+name = "domain"
+proto = "tcp"
+ports = [80, 443]
+hostlist = ["list-general.txt", "list-general-user.txt"]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+# Профиль ведёт автолист: хосты из list-auto.txt обрабатываются как записанные в хостлисте.
+autolist = true
+
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+fake-tls = ["!"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+fake-tls-mod = ["rnd", "dupsid", "sni=ya.ru"]
+hostfakesplit-host = "ya.ru"
+hostfakesplit-altorder = true
+fooling = ["ts"]
+
+[[profile]]
+name = "quic-ipset"
+proto = "udp"
+ports = [443]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 6
+fake-quic = ["bin/quic_initial_www_google_com.bin"]
+
+[[profile]]
+name = "web-ipset"
+proto = "tcp"
+ports = [80, 443, 8443]
+hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+fake-tls = ["!"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+fake-tls-mod = ["rnd", "dupsid", "sni=ya.ru"]
+hostfakesplit-host = "ya.ru"
+hostfakesplit-altorder = true
+fooling = ["ts"]
+
+[[profile]]
+name = "tcp-any"
+proto = "tcp"
+ports = ["1024-65535"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake", "hostfakesplit"]
+fake-tls = ["!"]
+fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
+fake-unknown = ["bin/tls_clienthello_www_sferum_ru.bin"]
+fake-tls-mod = ["rnd", "dupsid", "sni=ya.ru"]
+hostfakesplit-host = "ya.ru"
+hostfakesplit-altorder = true
+fooling = ["ts"]
+any-protocol = true
+cutoff = "n4"
+
+[[profile]]
+name = "udp-any"
+proto = "udp"
+ports = ["1024-65535"]
+ipset = ["ipset-all.txt"]
+ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
+
+[profile.desync]
+mode = ["fake"]
+repeats = 10
+fake-unknown-udp = ["bin/ACTIVE_GAME_UDP.bin"]
+any-protocol = true
+cutoff = "n4"
+
+
+[detector]
+fail-threshold = 3
+fail-window = 60
+retrans-threshold = 3
+autolist = "list-auto.txt"
+
+
+[update]
+base-url = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main"
+"ipset-all.txt" = ".service/ipset-service.txt"
+"ipset-exclude.txt" = "lists/ipset-exclude.txt"
+"list-exclude.txt" = "lists/list-exclude.txt"
+"list-general.txt" = "lists/list-general.txt"
+"list-google.txt" = "lists/list-google.txt"

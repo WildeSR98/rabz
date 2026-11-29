@@ -616,7 +616,7 @@ fake-unknown = ["0x0102"]
     assert!(
         Strategy::parse(&bad, &base, None)
             .unwrap_err()
-            .contains("«!» — встроенный фейк — есть только для TLS")
+            .contains("«!» — встроенный фейк — есть только для TLS и HTTP")
     );
     // Неизвестная правка, sni без фейка, sni на не ClientHello, пустое имя.
     let cases = [
@@ -648,4 +648,54 @@ fake-unknown = ["0x0102"]
         let error = Strategy::parse(&bad, &base, None).unwrap_err();
         assert!(error.contains(expected), "{bad:?} → {error}");
     }
+}
+
+#[test]
+fn l3_and_inline_exclude_domains_are_read() {
+    let base = temp_dir("l3");
+    std::fs::write(
+        base.join("lists/ips.txt"),
+        "10.0.0.0/8
+",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("lists/exclude.txt"),
+        "bad.example.com
+",
+    )
+    .unwrap();
+    let text = r#"
+name = "отбор"
+[[profile]]
+name = "v4"
+proto = "tcp"
+ports = [80, 443]
+l3 = "ipv4"
+ipset = ["ips.txt"]
+hostlist-exclude = ["exclude.txt"]
+hostlist-exclude-domains = ["fonts.googleapis.com", "fonts.gstatic.com"]
+
+[[profile]]
+name = "any"
+proto = "tcp"
+"#;
+    let strategy = Strategy::parse(text, &base, None).unwrap();
+    let v4 = &strategy.profiles[0];
+    assert_eq!(v4.l3, Some(L3::Ipv4));
+    assert!(v4.matches_l3("10.0.0.1".parse().unwrap()));
+    assert!(!v4.matches_l3("2a00:1450:4001:1b::200e".parse().unwrap()));
+    // Домены прямо в стратегии попадают в тот же лист исключений, что и файл.
+    let exclude = v4.hostlist_exclude.as_ref().unwrap();
+    assert!(exclude.contains(b"fonts.googleapis.com"));
+    assert!(exclude.contains(b"fonts.gstatic.com"));
+    assert!(exclude.contains(b"bad.example.com"));
+    assert!(describe(v4).contains("только ipv4"));
+    assert_eq!(strategy.profiles[1].l3, None);
+    assert!(strategy.profiles[1].matches_l3("::1".parse().unwrap()));
+    let bad = Strategy::parse(&text.replace("\"ipv4\"", "\"ipx\""), &base, None).unwrap_err();
+    assert!(
+        bad.contains("неизвестная версия «ipx» в «l3»: ipv4 или ipv6"),
+        "{bad}"
+    );
 }

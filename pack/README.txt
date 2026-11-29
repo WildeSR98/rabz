@@ -11,11 +11,26 @@ rabz — движок обхода DPI для Windows 10 и 11 (x64), верси
 ЧТО В АРХИВЕ
 rabz.exe, WinDivert.dll, WinDivert64.sys  движок и драйвер
 rabz.toml                                 настройки: стратегия, папка листов, журнал
-strategies\                               файлы стратегий (TOML)
+strategies\                               23 файла стратегий (TOML) — см. ниже
 lists\                                    хостлисты и ипсеты
 bin\                                      заготовки фейков
 targets.txt                               цели для тестера
 LICENSE, licenses\                        лицензии: MIT для движка, LGPL/GPL для драйвера
+
+СТРАТЕГИИ
+strategies\zapret-discord-youtube-1.10.4.toml   девять профилей службы zapret
+                                                1.10.4 — стратегия по умолчанию
+general*.toml                                  22 стратегии сборки, по одной на
+                                                bat-файл: general, general-alt …
+                                                general-alt13, general-exp,
+                                                general-simple-fake(-alt, -alt2),
+                                                general-fake-tls-auto(-alt … -alt3)
+Стратегии сборки перенесены как есть; профиль общих доменов в каждой ведёт
+автолист, кроме general-alt5. Какая из них работает, зависит от провайдера:
+ rabz test --strategy strategies\general-alt.toml --targets targets.txt
+Несколько стратегий подряд — колонками (ключ можно повторять):
+ rabz test --no-baseline --strategy strategies\general.toml --strategy strategies\general-exp.toml
+Выбранную впишите в rabz.toml.
 
 БЫСТРЫЙ СТАРТ
 1. Распакуйте архив в постоянную папку, путь без кавычек и лишних пробелов.
@@ -50,8 +65,8 @@ LICENSE, licenses\                        лицензии: MIT для движ�
 обновления служба перезапускается сама, а движок в консоли — руками.
 
 ЕСЛИ ЦЕЛИ НЕ ОТКРЫВАЮТСЯ
-- Попробуйте другую стратегию: rabz test --strategy strategies\ИМЯ.toml,
-  затем впишите её в rabz.toml.
+- Попробуйте другую стратегию (см. раздел «Стратегии»), затем впишите её
+  в rabz.toml.
 - Дурение по таймштампу требует включённых TCP-таймштампов (в Windows они
   включены по умолчанию). Без них фейки не отправляются — смотрите счётчик
   «фейки без таймштампа» в отчёте движка.

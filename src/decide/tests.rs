@@ -21,6 +21,7 @@ fn profile(
     Profile {
         name: name.to_owned(),
         proto,
+        l3: None,
         ports: ports.iter().map(|port| PortRange::single(*port)).collect(),
         l7: Vec::new(),
         hostlist: hostlist.map(|text| Arc::new(HostList::from_text(text))),
@@ -1211,4 +1212,79 @@ fn syndata_replaces_the_client_syn() {
     let hello = tcp(51_000, 443, 8, &client_hello("www.youtube.com"));
     let step = send(&mut decider, &mut flows, &hello, true, 1_010);
     assert_eq!(hit(&step), Some((0, L7::Tls)));
+}
+
+#[test]
+fn l3_filter_keeps_the_other_ip_version_out() {
+    let plain = strategy(vec![profile(
+        "v4 only",
+        Proto::Tcp,
+        &[443],
+        None,
+        None,
+        DesyncConfig {
+            any_protocol: true,
+            ..DesyncConfig::default()
+        },
+    )]);
+    let v4 = Strategy {
+        profiles: vec![Profile {
+            l3: Some(crate::strategy::L3::Ipv4),
+            ..plain.profiles.into_iter().next().unwrap()
+        }],
+        ..plain
+    };
+    let (mut decider, mut flows) = harness(&v4, None);
+    let payload = [0x16u8, 0x03, 0x01, 0x00, 0x10];
+    // IPv4 подходит — неизвестный протокол с «любым протоколом» получает воздействие.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_000, 443, 7, &payload),
+        true,
+        1_000,
+    );
+    assert_eq!(hit(&step), Some((0, L7::Unknown)));
+    // IPv6 — нет.
+    let v6 = testutil::tcp_ipv6(&payload);
+    let step = send(&mut decider, &mut flows, &v6, true, 1_000);
+    assert_eq!(hit(&step), None);
+    // SYN с данными тоже подчиняется версии: IPv6 SYN профиль ipv4 не берёт.
+    let syn_strategy = strategy(vec![profile(
+        "v4 syn",
+        Proto::Tcp,
+        &[443],
+        None,
+        None,
+        DesyncConfig {
+            syndata: true,
+            ..DesyncConfig::default()
+        },
+    )]);
+    let strategy = Strategy {
+        profiles: vec![Profile {
+            l3: Some(crate::strategy::L3::Ipv4),
+            ..syn_strategy.profiles.into_iter().next().unwrap()
+        }],
+        ..syn_strategy
+    };
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let syn = testutil::tcp_ipv4_flags(CLIENT, GOOGLE, 51_000, 443, 7, 0, 0x02, &[]);
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn, true, 1_000).action,
+        Action::Syndata { profile: 0 }
+    );
+    assert_eq!(
+        send(&mut decider, &mut flows, &tcp_v6_syn(), true, 1_000).action,
+        Action::Pass
+    );
+}
+
+/// SYN без опций по IPv6.
+fn tcp_v6_syn() -> Vec<u8> {
+    let mut pkt = testutil::tcp_ipv6(&[]);
+    // Флаги лежат в 13-м байте TCP-заголовка; заголовок IPv6 с Hop-by-Hop — 48 байтов.
+    pkt[48 + 13] = 0x02;
+    testutil::fix_checksums(&mut pkt);
+    pkt
 }

@@ -4,7 +4,7 @@
 //! rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …] [настройки]   запустить движок
 //! rabz filters  [--strategy ФАЙЛ | --hostlist ФАЙЛ …]               напечатать фильтры шардов
 //! rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]                      проверить листы и замерить поиск
-//! rabz test     [--strategy ФАЙЛ] [--targets ФАЙЛ]                  таблица «цель × стратегия»
+//! rabz test     [--strategy ФАЙЛ | --hostlist ФАЙЛ …] [--targets ФАЙЛ] таблица «цель × стратегия»
 //! rabz update   [--strategy ФАЙЛ] [--check]                         обновить листы из репозитория запрета
 //! rabz install  [--strategy ФАЙЛ]                                   зарегистрировать службу Windows
 //! rabz remove                                                      удалить службу
@@ -36,7 +36,9 @@ rabz — движок обхода DPI
   rabz run      [--strategy ФАЙЛ | --hostlist ФАЙЛ …]   запустить движок по стратегии или одному профилю
   rabz filters  [как run]                        напечатать фильтры шардов
   rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]   проверить листы и замерить поиск
-  rabz test     [--strategy ФАЙЛ] [--targets ФАЙЛ] таблица «цель × стратегия»
+  rabz test     [--strategy ФАЙЛ | как один профиль] [--targets ФАЙЛ]
+                              таблица «цель × стратегия»: стратегии по --strategy (можно повторять),
+                              профиль из ключей либо стратегия из rabz.toml
   rabz update   [--strategy ФАЙЛ] [--check]      обновить листы из репозитория запрета
   rabz install  [--strategy ФАЙЛ]                зарегистрировать службу Windows
   rabz remove                                   удалить службу
@@ -71,6 +73,9 @@ rabz — движок обхода DPI
   --split-pos LIST         позиции разреза через запятую: числа, либо маркеры запроса со смещением
                            (method, host, endhost, sld, midsld, endsld, sniext), например 2,sniext+1;
                            без позиций — не резать
+  --mode LIST              воздействия через запятую — тот же список, что в файле стратегии:
+                           fake, multisplit, multidisorder, fakedsplit, hostfakesplit, syndata.
+                           Заменяет фейк по умолчанию; остальные ключи воздействия добавляются к списку
   --multidisorder          части разреза уходят в обратном порядке
   --fakedsplit             части разреза вперемешку с фейками из шаблона
   --fakedsplit-pattern F|0xHEX  шаблон фейков fakedsplit: файл или байты в значении (по умолчанию нули)
@@ -130,7 +135,6 @@ struct Options {
     duration_secs: u64,
     log: Option<PathBuf>,
     service_name: String,
-    strategies: Vec<PathBuf>,
     targets: PathBuf,
     attempts: usize,
     timeout: u64,
@@ -198,7 +202,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         duration_secs: 0,
         log: None,
         service_name: rabz::service::DEFAULT_NAME.to_owned(),
-        strategies: Vec::new(),
         targets: PathBuf::from("targets.txt"),
         attempts: 3,
         timeout: 10,
@@ -271,6 +274,38 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                         })?),
                     }
                 }
+            }
+            "--mode" => {
+                // Тот же список, что в файле стратегии: заменяет фейк по умолчанию.
+                let what = value(args, &mut i, flag)?;
+                let mut modes = Vec::new();
+                for mode in what.split(',') {
+                    if !matches!(
+                        mode,
+                        "fake"
+                            | "multisplit"
+                            | "multidisorder"
+                            | "fakedsplit"
+                            | "hostfakesplit"
+                            | "syndata"
+                    ) {
+                        return Err(format!(
+                            "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder, fakedsplit, hostfakesplit и syndata"
+                        ));
+                    }
+                    modes.push(mode);
+                }
+                d.fake = modes.contains(&"fake");
+                d.split = modes.iter().any(|mode| {
+                    matches!(
+                        *mode,
+                        "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit"
+                    )
+                });
+                d.disorder = modes.contains(&"multidisorder");
+                d.fakedsplit = modes.contains(&"fakedsplit");
+                d.hostfakesplit = modes.contains(&"hostfakesplit");
+                d.syndata = modes.contains(&"syndata");
             }
             "--multidisorder" => {
                 d.split = true;
@@ -455,7 +490,18 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
     let hostlist = (!opts.hostlists.is_empty()).then(|| HostList::from_text(&text));
     let text = strategy::read_files(&opts.ipsets, "ипсет")?;
     let ipset = (!opts.ipsets.is_empty()).then(|| IpSet::from_text(&text));
-    opts.desync.validate()?;
+    let mut desync = opts.desync.clone();
+    // Умолчание позиции — как в файле стратегии: разрезу без позиций достаётся
+    // второй байт, `fakedsplit` и `hostfakesplit` режут сами.
+    if desync.split
+        && !desync.fakedsplit
+        && !desync.hostfakesplit
+        && desync.split_positions.is_empty()
+        && desync.split_markers.is_empty()
+    {
+        desync.split_positions = vec![2];
+    }
+    desync.validate()?;
     let tcp_ports = opts.tcp_ports.clone();
     let udp_ports = if ipset.is_some() {
         opts.udp_ports.clone()
@@ -469,7 +515,7 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
         tcp_ports,
         opts.tcp_ipset,
         udp_ports,
-        opts.desync.clone(),
+        desync,
     );
     // Автолист ведёт профиль по хостлисту: ему подходят любые потоки на его портах.
     if let Some(path) = &opts.autolist {
@@ -673,18 +719,18 @@ fn cmd_run(args: &[String]) -> u8 {
 }
 
 fn cmd_test(args: &[String]) -> u8 {
-    let mut opts = match parse_options(args) {
+    let opts = match parse_options(args) {
         Ok(opts) => opts,
         Err(message) => return fail(&message),
     };
     // Несколько стратегий: --strategy в команде test можно повторять.
+    let mut paths = Vec::new();
     let mut i = 0;
-    let mut strategies = Vec::new();
     while i < args.len() {
         if args[i] == "--strategy" {
             i += 1;
             match args.get(i) {
-                Some(path) => strategies.push(PathBuf::from(path)),
+                Some(path) => paths.push(PathBuf::from(path)),
                 None => return fail("у параметра «--strategy» нет значения"),
             }
         }
@@ -694,15 +740,10 @@ fn cmd_test(args: &[String]) -> u8 {
         Ok(setup) => setup,
         Err(message) => return fail(&message),
     };
-    if strategies.is_empty() {
-        strategies.extend(setup.strategy.iter().cloned());
-    }
-    if strategies.is_empty() {
-        return fail(
-            "не задана стратегия: --strategy ФАЙЛ (можно несколько раз) или strategy в rabz.toml",
-        );
-    }
-    opts.strategies = strategies;
+    let strategies = match strategies_to_test(&opts, &paths, &setup) {
+        Ok(strategies) => strategies,
+        Err(message) => return fail(&message),
+    };
     if opts.attempts == 0 {
         return fail("--attempts должен быть больше нуля");
     }
@@ -728,8 +769,7 @@ fn cmd_test(args: &[String]) -> u8 {
         Err(message) => return fail(&message),
     };
     let settings = rabz::tester::Settings {
-        strategies: opts.strategies.clone(),
-        lists: setup.lists,
+        strategies,
         cfg: opts.cfg.clone(),
         attempts: opts.attempts,
         timeout: opts.timeout,
@@ -742,6 +782,36 @@ fn cmd_test(args: &[String]) -> u8 {
         Ok(()) => 0,
         Err(message) => fail(&message),
     }
+}
+
+/// Что проверять тестеру: стратегии из `--strategy`; без них — профиль из
+/// параметров командной строки, как у `run`; без них — стратегию из настроек.
+fn strategies_to_test(
+    opts: &Options,
+    paths: &[PathBuf],
+    setup: &Setup,
+) -> Result<Vec<Strategy>, String> {
+    if !paths.is_empty() {
+        if opts.single_profile() {
+            return Err(
+                "--strategy нельзя смешивать с параметрами профиля: задайте профили в файле"
+                    .to_owned(),
+            );
+        }
+        return paths
+            .iter()
+            .map(|path| Strategy::load(path, setup.lists.as_deref()))
+            .collect();
+    }
+    if opts.single_profile() {
+        let (strategy, _, _) = load_strategy(opts)?;
+        return Ok(vec![strategy]);
+    }
+    setup
+        .strategy
+        .iter()
+        .map(|path| Strategy::load(path, setup.lists.as_deref()))
+        .collect()
 }
 
 /// Обновляет листы стратегии из репозитория запрета.
@@ -1106,6 +1176,106 @@ mod tests {
             parse_options(&[arg("--strategy"), arg("flag.toml"), arg("--hostlist"), list]).unwrap();
         let error = load_strategy(&opts).err().unwrap_or_default();
         assert!(error.contains("--strategy нельзя смешивать с параметрами профиля"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tester_takes_the_profile_from_keys_like_run() {
+        let dir = std::env::temp_dir().join(format!("rabz-tester-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        std::fs::write(
+            dir.join("lists/hosts.txt"),
+            "example.com
+",
+        )
+        .unwrap();
+        // Файл настроек называет стратегию, которой нет: пока её заменяют ключи, она и не читается.
+        std::fs::write(
+            dir.join("rabz.toml"),
+            "strategy = 'from-file.toml'
+",
+        )
+        .unwrap();
+        let settings = arg(dir.join("rabz.toml").to_str().unwrap());
+        let list = arg(dir.join("lists/hosts.txt").to_str().unwrap());
+
+        let opts = parse_options(&[
+            arg("--settings"),
+            settings.clone(),
+            arg("--hostlist"),
+            list.clone(),
+        ])
+        .unwrap();
+        let chosen = strategies_to_test(&opts, &[], &setup(&opts).unwrap()).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].name, "командная строка");
+
+        // Ключи воздействия — как mode в файле: список заменяет фейк по умолчанию,
+        // разрезу без позиций достаётся второй байт.
+        let opts = parse_options(&[
+            arg("--settings"),
+            settings.clone(),
+            arg("--hostlist"),
+            list.clone(),
+            arg("--mode"),
+            arg("syndata,multidisorder"),
+        ])
+        .unwrap();
+        let chosen = strategies_to_test(&opts, &[], &setup(&opts).unwrap()).unwrap();
+        let desync = &chosen[0].profiles[0].desync;
+        assert!(desync.syndata && desync.split && desync.disorder && !desync.fake);
+        assert_eq!(desync.split_positions, [2]);
+        // Отдельный ключ добавляет разрез к фейку, позиция — своя.
+        let opts = parse_options(&[
+            arg("--settings"),
+            settings.clone(),
+            arg("--hostlist"),
+            list,
+            arg("--multidisorder"),
+            arg("--split-pos"),
+            arg("5"),
+        ])
+        .unwrap();
+        let chosen = strategies_to_test(&opts, &[], &setup(&opts).unwrap()).unwrap();
+        let desync = &chosen[0].profiles[0].desync;
+        assert!(desync.fake && desync.disorder && !desync.syndata);
+        assert_eq!(desync.split_positions, [5]);
+        let bad = parse_options(&[arg("--mode"), arg("fake,rst")]);
+        assert!(
+            bad.err()
+                .unwrap_or_default()
+                .contains("неизвестное воздействие «rst»")
+        );
+
+        let error = strategies_to_test(&opts, &[PathBuf::from("x.toml")], &setup(&opts).unwrap())
+            .unwrap_err();
+        assert!(error.contains("--strategy нельзя смешивать с параметрами профиля"));
+
+        // Ни того, ни другого — стратегия из файла настроек.
+        std::fs::write(
+            dir.join("from-file.toml"),
+            "name = \"из файла\"
+[files]
+base = \".\"
+[[profile]]
+name = \"p\"
+proto = \"tcp\"
+hostlist = [\"hosts.txt\"]
+",
+        )
+        .unwrap();
+        let opts = parse_options(&[arg("--settings"), settings]).unwrap();
+        let setup = setup(&opts).unwrap();
+        let chosen = strategies_to_test(&opts, &[], &setup).unwrap();
+        assert_eq!(chosen[0].name, "из файла");
+        let both = strategies_to_test(
+            &opts,
+            &[dir.join("from-file.toml"), dir.join("from-file.toml")],
+            &setup,
+        )
+        .unwrap();
+        assert_eq!(both.len(), 2, "ключ --strategy можно повторять");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

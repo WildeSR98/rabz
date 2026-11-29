@@ -2,9 +2,9 @@
 //!
 //! Байты взяты из исходника zapret 72.9 (`nfq/desync.c`,
 //! `fake_tls_clienthello_default`): так движок отправляет тот же фейк, что и
-//! `winws` с `--dpi-desync-fake-tls=!` или без своего фейка. Правки повторяют
-//! `fake-tls-mod`: `sni=` применяется один раз при загрузке стратегии, `rnd` и
-//! `dupsid` — к каждому запросу.
+//! `winws` с `--dpi-desync-fake-tls=!` или без своего фейка, и его фейк HTTP.
+//! Правки повторяют `fake-tls-mod`: `sni=` и `rndsni` применяются один раз при
+//! загрузке стратегии, `rnd` и `dupsid` — к каждому запросу.
 
 use crate::config::TlsFakeMod;
 use crate::packet::tls;
@@ -56,6 +56,40 @@ pub const BUILTIN: [u8; 680] = [
     0x8e, 0x72, 0x13, 0xb4, 0xd3, 0xcd, 0x63, 0xb6, 0xc4, 0x4a, 0x28, 0x3d, 0x45, 0x3e, 0x8b, 0xdb,
     0x84, 0x4f, 0x78, 0x64, 0x30, 0x69, 0xe2, 0x1b,
 ];
+
+/// Встроенный фейк HTTP: запрос к `www.iana.org`.
+pub const HTTP_BUILTIN: &[u8] = b"GET / HTTP/1.1\r\nHost: www.iana.org\r\n";
+
+/// Домены верхнего уровня для случайного имени — как в zapret.
+const TLD: [&str; 6] = ["com", "org", "net", "edu", "gov", "biz"];
+
+/// `rndsni`: случайное имя той же длины в SNI заготовки — один раз, при загрузке.
+/// Имя не короче семи знаков получает точку и известный TLD в конце.
+pub fn random_sni(blob: &mut [u8], rng: &mut Rng) -> Option<()> {
+    let layout = tls::client_hello_sni_layout(blob)?;
+    let name = blob.get_mut(layout.host_at..layout.host_at + layout.host_len)?;
+    name[0] = b'a' + (rng.next_u64() % u64::from(b'z' - b'a')) as u8;
+    let letters = if name.len() >= 7 {
+        name.len() - 5
+    } else {
+        name.len() - 1
+    };
+    for byte in &mut name[1..1 + letters] {
+        let pick = rng.next_u64() % 36;
+        *byte = if pick < 10 {
+            b'0' + pick as u8
+        } else {
+            b'a' + (pick - 10) as u8
+        };
+    }
+    if name.len() >= 7 {
+        let at = name.len() - 3;
+        name[at - 1] = b'.';
+        let tld = TLD[(rng.next_u64() % TLD.len() as u64) as usize];
+        name[at..].copy_from_slice(tld.as_bytes());
+    }
+    Some(())
+}
 
 /// Заменяет имя хоста в SNI заготовки, поправляя шесть полей длины — от записи
 /// TLS до самого имени. `None` — это не ClientHello с именем или длина не влезла.
@@ -243,5 +277,29 @@ mod tests {
         // Фейк без заголовка или буфер короток — ничего.
         assert!(runtime(&[0u8; 10], &request, dupsid, &mut rng, &mut out).is_none());
         assert!(runtime(&BUILTIN, &request, dupsid, &mut rng, &mut [0u8; 10]).is_none());
+    }
+
+    #[test]
+    fn rndsni_keeps_the_length_and_adds_a_tld_to_long_names() {
+        let mut rng = Rng::new(9);
+        let mut fake = BUILTIN.to_vec();
+        random_sni(&mut fake, &mut rng).unwrap();
+        let name = tls::client_hello_sni(&fake).unwrap();
+        assert_eq!(name.len(), 17);
+        assert_eq!(name.as_ptr() as usize, fake.as_ptr() as usize + 125);
+        assert_eq!(&name[13..14], b".");
+        assert!(TLD.iter().any(|tld| tld.as_bytes() == &name[14..]));
+        assert!(name[..13].iter().all(|byte| byte.is_ascii_alphanumeric()));
+        assert!(name[0].is_ascii_lowercase());
+        assert_ne!(name, b"www.microsoft.com");
+        lengths_agree(&fake);
+        // Короткое имя — без TLD, той же длины.
+        set_sni(&mut fake, b"ya.ru").unwrap();
+        random_sni(&mut fake, &mut rng).unwrap();
+        let name = tls::client_hello_sni(&fake).unwrap();
+        assert_eq!(name.len(), 5);
+        assert!(name.iter().all(|byte| byte.is_ascii_alphanumeric()));
+        assert!(!name.contains(&b'.'));
+        assert!(random_sni(&mut [0u8; 10], &mut rng).is_none());
     }
 }
