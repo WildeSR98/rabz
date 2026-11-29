@@ -63,7 +63,11 @@ rabz — движок обхода DPI
   --fake-ttl N             TTL фейка, 0 — как у запроса (по умолчанию 7)
   --fake-seq-offset N      сдвиг номера последовательности фейка (по умолчанию 0)
   --fake-len N             байт нагрузки во фейке-копии, 0 — весь (по умолчанию 0)
-  --fooling ts             фейк уходит с TSval, сдвинутым назад, и сервер его отбрасывает
+  --fooling ts|badseq|md5sig  как отбросить фейк на сервере (можно повторять):
+                           ts — TSval сдвинут назад; badseq — номера последовательности и подтверждения
+                           сдвинуты за пределы окна; md5sig — TCP-опция MD5 signature
+  --badseq-increment N     сдвиг номера последовательности фейка для badseq (по умолчанию −10000)
+  --badack-increment N     сдвиг подтверждения фейка для badseq (по умолчанию −66000)
   --split-pos LIST         позиции разреза через запятую, например 1; без — не резать
   --seqovl N               перекрытие номера последовательности первого сегмента (по умолчанию 0)
   --seqovl-pattern FILE    шаблон перекрытия; без него — нули
@@ -233,11 +237,19 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--fake-len" => d.fake_len = number(args, &mut i, flag)?,
             "--fooling" => {
                 let what = value(args, &mut i, flag)?;
-                if what != "ts" {
-                    return Err(format!("неизвестное дурение «{what}»: есть только ts"));
+                match what {
+                    "ts" => d.fooling_ts = true,
+                    "badseq" => d.fooling_badseq = true,
+                    "md5sig" => d.fooling_md5sig = true,
+                    _ => {
+                        return Err(format!(
+                            "неизвестное дурение «{what}»: есть ts, badseq и md5sig"
+                        ));
+                    }
                 }
-                d.fooling_ts = true;
             }
+            "--badseq-increment" => d.badseq_increment = number(args, &mut i, flag)?,
+            "--badack-increment" => d.badack_increment = number(args, &mut i, flag)?,
             "--split-pos" => {
                 d.split = true;
                 d.split_positions = numbers(args, &mut i, flag)?;

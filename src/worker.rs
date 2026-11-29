@@ -18,6 +18,7 @@ use crate::desync::{self, MAX_SPLIT_PARTS};
 use crate::flow::{FlowTable, L7};
 use crate::lists::AutoList;
 use crate::packet::{self, Packet};
+use crate::rng::Rng;
 use crate::stats::Stats;
 use crate::strategy::Strategy;
 use crate::windivert::{Address, Error, Handle, MTU_MAX, Received, RecvOp};
@@ -25,8 +26,9 @@ use crate::windivert::{Address, Error, Handle, MTU_MAX, Received, RecvOp};
 /// Бюджет на типичный пакет при расчёте размеров буферов; более крупные пакеты
 /// просто отправляются раньше.
 const PACKET_CELL: usize = 1600;
-/// Бюджет на заголовки IP и TCP в одном пакете: IPv4 с опциями и TCP с опциями.
-const HEADER_CELL: usize = 60;
+/// Бюджет на заголовки IP и TCP в одном пакете: IPv4 с опциями и TCP с опциями,
+/// включая опцию MD5 signature дурения `md5sig`.
+const HEADER_CELL: usize = 80;
 
 /// Столько ошибок приёма подряд считаем неисправимыми.
 const MAX_RECV_ERRORS: u32 = 64;
@@ -164,6 +166,8 @@ struct Hot<'a> {
     send_addr: Box<[Address]>,
     /// Сюда пишется очередная изменённая копия пакета.
     scratch: Box<[u8]>,
+    /// Случайные байты для сгенерированных пакетов.
+    rng: Rng,
 }
 
 impl<'a> Worker<'a> {
@@ -203,6 +207,7 @@ impl<'a> Worker<'a> {
                 send_buf: vec![0; send_len].into_boxed_slice(),
                 send_addr: vec![Address::default(); BATCH_MAX].into_boxed_slice(),
                 scratch: vec![0; scratch_len].into_boxed_slice(),
+                rng: Rng::from_entropy(),
             },
             recv_errors: 0,
         })
@@ -305,6 +310,7 @@ impl<'a> Worker<'a> {
             &mut hot.send_buf,
             &mut hot.send_addr,
             &mut hot.scratch,
+            &mut hot.rng,
         );
         for (held, action) in expired {
             let addr = Address::from_bytes(held.addr);
@@ -386,6 +392,7 @@ impl<'a> Worker<'a> {
             &mut hot.send_buf,
             &mut hot.send_addr,
             &mut hot.scratch,
+            &mut hot.rng,
         );
         // Быстрый путь: менять ничего не нужно — возвращаем прямо из буфера приёма.
         if untouched {
@@ -451,6 +458,8 @@ struct Sender<'a> {
     stats: &'a Stats,
     out: SendBatch<'a>,
     scratch: &'a mut [u8],
+    /// Случайные байты для сгенерированных пакетов.
+    rng: &'a mut Rng,
     send_failures: u32,
     /// Последняя отправка провалилась (учтена в счётчиках).
     last_send_failed: bool,
@@ -465,6 +474,7 @@ impl<'a> Sender<'a> {
         send_buf: &'a mut [u8],
         send_addr: &'a mut [Address],
         scratch: &'a mut [u8],
+        rng: &'a mut Rng,
     ) -> Self {
         Self {
             handle,
@@ -477,6 +487,7 @@ impl<'a> Sender<'a> {
                 count: 0,
             },
             scratch,
+            rng,
             send_failures: 0,
             last_send_failed: false,
         }
@@ -599,7 +610,13 @@ impl<'a> Sender<'a> {
                 .unwrap_or(usize::MAX);
                 let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
                 for index in 0..fakes.len() {
-                    let rewrite = desync::fake(&pkt, d, fakes.blob(index), None);
+                    // Подпись опции MD5 signature своя у каждого фейка; повторы — те же байты.
+                    let mut rewrite = desync::fake(&pkt, d, fakes.blob(index), None);
+                    if d.fooling_md5sig {
+                        let mut digest = [0u8; 16];
+                        self.rng.fill(&mut digest);
+                        rewrite.md5sig = Some(digest);
+                    }
                     for piece in desync::segment(&rewrite, origin, mss) {
                         let piece = desync::Rewrite {
                             ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),

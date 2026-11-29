@@ -176,6 +176,15 @@ pub struct DesyncConfig {
     pub fooling_ts: bool,
     /// Сдвиг TSval фейка.
     pub ts_increment: i32,
+    /// Дурение по неверному номеру: у фейка номер последовательности сдвинут на
+    /// `badseq_increment`, а подтверждение — на `badack_increment`; так фейк
+    /// падает вне окна TCP и сервер его отбрасывает.
+    pub fooling_badseq: bool,
+    pub badseq_increment: i32,
+    pub badack_increment: i32,
+    /// Дурение подписью: фейк несёт TCP-опцию MD5 signature с случайной
+    /// подписью; серверы на Linux такой сегмент отбрасывают.
+    pub fooling_md5sig: bool,
     /// Позиции разреза нагрузки; пусто — без разреза.
     pub split_positions: Vec<usize>,
     /// Шаблон перекрытия первого сегмента, развёрнутый на всю длину
@@ -213,6 +222,10 @@ impl Default for DesyncConfig {
             fake_len: 0,
             fooling_ts: false,
             ts_increment: -600_000,
+            fooling_badseq: false,
+            badseq_increment: -10_000,
+            badack_increment: -66_000,
+            fooling_md5sig: false,
             split_positions: Vec::new(),
             split_overlap: Vec::new(),
             mtu: 1500,

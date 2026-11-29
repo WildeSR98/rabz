@@ -380,3 +380,28 @@ impl Profile {
         }
     }
 }
+
+#[test]
+fn fooling_is_a_list_and_shifts_are_signed() {
+    let base = temp_dir("fooling");
+    std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
+    let text = "\nname = \"дурение\"\n[[profile]]\nname = \"a\"\nproto = \"tcp\"\nhostlist = [\"hosts.txt\"]\n\
+        [profile.desync]\nfooling = [\"ts\", \"badseq\", \"md5sig\"]\nbadseq-increment = 10000000\n";
+    let d = &Strategy::parse(text, &base, None).unwrap().profiles[0].desync;
+    assert!(d.fooling_ts && d.fooling_badseq && d.fooling_md5sig);
+    assert_eq!(d.badseq_increment, 10_000_000);
+    // Подтверждение не задано — умолчание zapret.
+    assert_eq!(d.badack_increment, -66_000);
+    // Сдвиг бывает и отрицательным, и нулевым.
+    let negative = text.replace("10000000", "-10000") + "badack-increment = 0\n";
+    let d = &Strategy::parse(&negative, &base, None).unwrap().profiles[0].desync;
+    assert_eq!((d.badseq_increment, d.badack_increment), (-10_000, 0));
+    // Неизвестное дурение — ошибка с подсказкой; только badseq, без ts.
+    let unknown = text.replace("\"md5sig\"", "\"datanoack\"");
+    let error = Strategy::parse(&unknown, &base, None).unwrap_err();
+    assert!(error.contains("неизвестное дурение «datanoack»: есть ts, badseq и md5sig"));
+    let only =
+        "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nfooling = \"badseq\"\n";
+    let d = &Strategy::parse(only, &base, None).unwrap().profiles[0].desync;
+    assert!(d.fooling_badseq && !d.fooling_ts && !d.fooling_md5sig);
+}

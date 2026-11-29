@@ -30,7 +30,9 @@
 //! split-pos = [1]                # в режиме multisplit по умолчанию 2
 //! seqovl = 681
 //! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"
-//! fooling = ["ts"]
+//! fooling = ["ts"]               # и ещё badseq, md5sig
+//! badseq-increment = 1000        # сдвиг номера последовательности фейка; по умолчанию −10000
+//! badack-increment = -66000     # сдвиг подтверждения фейка; по умолчанию −66000
 //! ip-id = "zero"                 # seq или zero
 //! any-protocol = true
 //! cutoff = "n4"                  # n — пакеты, d — пакеты с данными, s — относительный номер
@@ -447,6 +449,15 @@ pub fn describe(profile: &Profile) -> String {
     if desync.fooling_ts {
         action.push("дурение по таймштампу".to_owned());
     }
+    if desync.fooling_badseq {
+        action.push(format!(
+            "дурение по номеру: {:+} к последовательности, {:+} к подтверждению",
+            desync.badseq_increment, desync.badack_increment
+        ));
+    }
+    if desync.fooling_md5sig {
+        action.push("дурение подписью MD5".to_owned());
+    }
     if desync.ip_id == IpIdMode::Zero {
         action.push("ip_id zero".to_owned());
     }
@@ -664,9 +675,18 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     for fooling in string_list(table, "fooling", "")? {
         match fooling.as_str() {
             "ts" => desync.fooling_ts = true,
-            other => return Err(format!("неизвестное дурение «{other}»: есть только ts")),
+            "badseq" => desync.fooling_badseq = true,
+            "md5sig" => desync.fooling_md5sig = true,
+            other => {
+                return Err(format!(
+                    "неизвестное дурение «{other}»: есть ts, badseq и md5sig"
+                ));
+            }
         }
     }
+    // Сдвиги badseq — как у zapret: −10000 к номеру последовательности, −66000 к подтверждению.
+    desync.badseq_increment = signed(table, "badseq-increment")?.unwrap_or(desync.badseq_increment);
+    desync.badack_increment = signed(table, "badack-increment")?.unwrap_or(desync.badack_increment);
     desync.ip_id = match string(table, "ip-id", "")?.as_deref() {
         None | Some("seq") => IpIdMode::Seq,
         Some("zero") => IpIdMode::Zero,
@@ -751,6 +771,17 @@ fn count(table: &Table, key: &str) -> Result<Option<usize>, String> {
         Some(Entry::Value(Value::Int(value))) => usize::try_from(*value)
             .map(Some)
             .map_err(|_| format!("ключ «{key}»: нужно неотрицательное число")),
+        Some(_) => Err(type_error(key, "", "целое число")),
+    }
+}
+
+/// Целое со знаком — сдвиги дурения бывают и отрицательными.
+fn signed(table: &Table, key: &str) -> Result<Option<i32>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(Entry::Value(Value::Int(value))) => i32::try_from(*value)
+            .map(Some)
+            .map_err(|_| format!("ключ «{key}»: нужно целое число в пределах i32")),
         Some(_) => Err(type_error(key, "", "целое число")),
     }
 }

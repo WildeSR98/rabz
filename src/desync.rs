@@ -20,6 +20,10 @@ use crate::packet::{L4, Packet, TCP_PSH};
 /// Больше частей разреза не заводим: по одной на позицию плюс остаток.
 pub const MAX_SPLIT_PARTS: usize = 9;
 
+/// На сколько растёт TCP-заголовок с опцией MD5 signature: 18 байтов опции и
+/// два NOP до границы слова.
+pub const MD5SIG_ROOM: usize = 20;
+
 /// Как назначать `ip_id` сгенерированным пакетам.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IpIdMode {
@@ -112,12 +116,17 @@ pub struct Rewrite<'a> {
     pub ttl: Option<u8>,
     /// Новый номер последовательности TCP.
     pub seq: Option<u32>,
+    /// Новый номер подтверждения TCP.
+    pub ack: Option<u32>,
     /// Новый признак PSH.
     pub psh: Option<bool>,
     /// Новое значение TSval TCP-таймштампа; без опции в пакете игнорируется.
     pub tsval: Option<u32>,
     /// Новый идентификатор IPv4; для IPv6 игнорируется.
     pub ip_id: Option<u16>,
+    /// Добавить в TCP-заголовок опцию MD5 signature (вид 19, длина 18) с этой
+    /// подписью: заголовок растёт на 18 байтов и выравнивание NOP.
+    pub md5sig: Option<[u8; 16]>,
 }
 
 /// Результат копирования.
@@ -134,12 +143,24 @@ pub struct Rewritten {
 /// `None` — буфера не хватило.
 pub fn rewrite(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>) -> Option<Rewritten> {
     let payload = rw.payload.unwrap_or_else(|| pkt.payload());
-    let header_len = pkt.payload;
+    // Заголовок растёт только ради опции MD5 signature.
+    let md5sig = rw.md5sig.filter(|_| matches!(pkt.l4, L4::Tcp(_)));
+    let header_len = pkt.payload + usize::from(md5sig.is_some()) * MD5SIG_ROOM;
     let len = header_len
         .checked_add(rw.prefix.len())?
         .checked_add(payload.len())?;
     let out = out.get_mut(..len)?;
-    out[..header_len].copy_from_slice(&pkt.buf[..header_len]);
+    out[..pkt.payload].copy_from_slice(&pkt.buf[..pkt.payload]);
+    if let Some(digest) = md5sig {
+        // Опция ставится после имеющихся опций, до границы 32-битных слов — NOP.
+        let at = pkt.payload;
+        out[at] = 19;
+        out[at + 1] = 18;
+        out[at + 2..at + 18].copy_from_slice(&digest);
+        out[at + 18..header_len].fill(1);
+        // Опции всегда кратны четырём, поэтому с опцией в 18 байтов и двумя NOP заголовок растёт на 20.
+        out[pkt.transport + 12] = (((header_len - pkt.transport) / 4) as u8) << 4;
+    }
     out[header_len..header_len + rw.prefix.len()].copy_from_slice(rw.prefix);
     out[header_len + rw.prefix.len()..].copy_from_slice(payload);
 
@@ -190,6 +211,9 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
     if let Some(seq) = rw.seq {
         out[at + 4..at + 8].copy_from_slice(&seq.to_be_bytes());
     }
+    if let Some(ack) = rw.ack {
+        out[at + 8..at + 12].copy_from_slice(&ack.to_be_bytes());
+    }
     if let Some(psh) = rw.psh {
         let flags = if psh {
             tcp.flags | TCP_PSH
@@ -207,6 +231,8 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
     }
     // Сегмент не менялся — сумма и её флаг остаются исходными.
     if rw.seq.is_none()
+        && rw.ack.is_none()
+        && rw.md5sig.is_none()
         && rw.psh.is_none()
         && !tsval_written
         && rw.prefix.is_empty()
@@ -240,6 +266,7 @@ fn rewrite_udp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
 ///
 /// `blob` — содержимое фейка; `None` — копия самого запроса, укороченная до
 /// `fake_len` из настроек. `ip_id` — что записать в идентификатор IPv4.
+/// Опцию MD5 signature ставит воркер: подпись случайная.
 pub fn fake<'a>(
     pkt: &Packet<'a>,
     cfg: &'a DesyncConfig,
@@ -251,9 +278,18 @@ pub fn fake<'a>(
         None if cfg.fake_len == 0 => None,
         None => Some(pkt.payload().get(..cfg.fake_len).unwrap_or(pkt.payload())),
     };
-    let seq = (cfg.fake_seq_offset != 0).then(|| {
+    let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
+    let mut seq = (cfg.fake_seq_offset != 0).then(|| origin.wrapping_add(cfg.fake_seq_offset));
+    if cfg.fooling_badseq {
+        // Номер последовательности и подтверждение уходят за пределы окна TCP.
+        seq = Some(
+            seq.unwrap_or(origin)
+                .wrapping_add(cfg.badseq_increment as u32),
+        );
+    }
+    let ack = cfg.fooling_badseq.then(|| {
         pkt.tcp()
-            .map_or(0, |tcp| tcp.seq.wrapping_add(cfg.fake_seq_offset))
+            .map_or(0, |tcp| tcp.ack.wrapping_add(cfg.badack_increment as u32))
     });
     // Дурение по таймштампу: сервер отбрасывает пакет со старым TSval.
     let tsval = cfg
@@ -265,9 +301,11 @@ pub fn fake<'a>(
         prefix: &[],
         ttl: cfg.fake_ttl,
         seq,
+        ack,
         psh: None,
         tsval,
         ip_id,
+        md5sig: None,
     }
 }
 
@@ -581,6 +619,92 @@ mod tests {
         // Всё влезает — один сегмент; исходная нагрузка не делится.
         assert_eq!(segment(&fake, seq, 1460).count(), 1);
         assert_eq!(segment(&Rewrite::default(), seq, 536).count(), 1);
+    }
+
+    #[test]
+    fn badseq_shifts_sequence_and_acknowledgement_of_the_fake() {
+        let payload = [0x16, 0x03, 0x01];
+        let bytes = packet(&payload);
+        let pkt = Packet::parse(&bytes).unwrap();
+        let tcp = pkt.tcp().unwrap();
+        let cfg = DesyncConfig {
+            fooling_badseq: true,
+            badseq_increment: 1000,
+            badack_increment: -66_000,
+            ..DesyncConfig::default()
+        };
+        let shifted = fake(&pkt, &cfg, Some(&payload), None);
+        assert_eq!(shifted.seq, Some(tcp.seq.wrapping_add(1000)));
+        assert_eq!(shifted.ack, Some(tcp.ack.wrapping_sub(66_000)));
+        assert_eq!(shifted.md5sig, None, "подпись ставит воркер");
+        // Без дурения номера исходные; сдвиг заданного смещения складывается со сдвигом badseq.
+        let defaults = DesyncConfig::default();
+        let plain = fake(&pkt, &defaults, None, None);
+        assert_eq!((plain.seq, plain.ack), (None, None));
+        let both = DesyncConfig {
+            fake_seq_offset: 5,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            fake(&pkt, &both, None, None).seq,
+            Some(tcp.seq.wrapping_add(1005))
+        );
+        // Умолчания сдвигов — как у zapret.
+        assert_eq!(
+            (defaults.badseq_increment, defaults.badack_increment),
+            (-10_000, -66_000)
+        );
+    }
+
+    #[test]
+    fn md5sig_option_grows_the_tcp_header() {
+        let payload = [0x16, 0x03, 0x01];
+        // Заголовок 20 (IP) + 20 (TCP) + 12 опций (NOP, NOP, Timestamps) = 52.
+        let bytes = testutil::tcp_ipv4_with_timestamp(
+            [10, 0, 0, 2],
+            [1, 2, 3, 4],
+            51_000,
+            443,
+            7,
+            1,
+            0,
+            true,
+            &payload,
+        );
+        let pkt = Packet::parse(&bytes).unwrap();
+        let digest = [0xABu8; 16];
+        let rewrite_with = Rewrite {
+            md5sig: Some(digest),
+            ..Rewrite::default()
+        };
+        let mut out = [0u8; 128];
+        let result = rewrite(&pkt, &mut out, rewrite_with).unwrap();
+        assert_eq!(result.len, bytes.len() + MD5SIG_ROOM);
+        let copy = Packet::parse(&out[..result.len]).unwrap();
+        assert_eq!(copy.payload(), &payload);
+        assert_eq!(copy.tcp().unwrap().header_len, 52);
+        // Опция 19/18 с подписью идёт после исходных опций, затем два NOP до границы слова.
+        assert_eq!(&out[52..54], &[19, 18]);
+        assert_eq!(&out[54..70], &[0xAB; 16]);
+        assert_eq!(&out[70..72], &[1, 1]);
+        // Смещение данных в TCP — в байте 32: 13 слов по 4 байта.
+        assert_eq!(out[32] >> 4, 13);
+        assert_eq!(u16::from_be_bytes([out[2], out[3]]) as usize, result.len);
+        assert_eq!(
+            result.checksums,
+            Checksums {
+                ip: Some(true),
+                tcp: Some(true),
+                udp: None
+            }
+        );
+        // Без опции заголовок прежний, подпись не влияет на UDP-заголовок.
+        let unchanged = rewrite(&pkt, &mut out, Rewrite::default()).unwrap();
+        assert_eq!(unchanged.len, bytes.len());
+        let udp = testutil::udp_ipv4([1, 1, 1, 1], [2, 2, 2, 2], 1, 443, &payload);
+        let udp = Packet::parse(&udp).unwrap();
+        let result = rewrite(&udp, &mut out, rewrite_with).unwrap();
+        assert_eq!(result.len, udp.buf.len());
     }
 
     #[test]
