@@ -405,3 +405,83 @@ fn fooling_is_a_list_and_shifts_are_signed() {
     let d = &Strategy::parse(only, &base, None).unwrap().profiles[0].desync;
     assert!(d.fooling_badseq && !d.fooling_ts && !d.fooling_md5sig);
 }
+
+#[test]
+fn split_modes_markers_and_hex_patterns() {
+    let base = temp_dir("modes");
+    std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
+    let text = "\nname = \"режимы\"\n[[profile]]\nname = \"a\"\nproto = \"tcp\"\nhostlist = [\"hosts.txt\"]\n\
+        [profile.desync]\nmode = [\"fake\", \"multidisorder\"]\nsplit-pos = [1, \"midsld\", \"sniext+1\"]\n\
+        fakedsplit-pattern = \"0x00ff\"\n";
+    let strategy = Strategy::parse(text, &base, None).unwrap();
+    let d = &strategy.profiles[0].desync;
+    assert!(d.fake && d.split && d.disorder && !d.fakedsplit);
+    assert_eq!(d.split_positions, [1]);
+    assert_eq!(
+        d.split_markers,
+        [
+            SplitPos::at(Marker::MidSld),
+            SplitPos {
+                marker: Marker::SniExt,
+                offset: 1
+            },
+        ]
+    );
+    assert_eq!(d.fakedsplit_pattern, [0x00, 0xff]);
+    assert!(
+        describe(&strategy.profiles[0]).contains("разрез 1,midsld,sniext+1 в обратном порядке")
+    );
+
+    // Шаблон перекрытия тоже можно задать hex-значением.
+    let overlapped = format!("{text}seqovl = 4\nseqovl-pattern = \"0x0102\"\n");
+    let d = &Strategy::parse(&overlapped, &base, None).unwrap().profiles[0].desync;
+    assert_eq!(d.split_overlap, [1, 2, 1, 2]);
+
+    // `fakedsplit` умолчания «второй байт» не получает: без позиций он режет первый байт сам.
+    let forged = text
+        .replace("multidisorder", "fakedsplit")
+        .replace("split-pos = [1, \"midsld\", \"sniext+1\"]\n", "");
+    let strategy = Strategy::parse(&forged, &base, None).unwrap();
+    let d = &strategy.profiles[0].desync;
+    assert!(d.fakedsplit && d.split && !d.disorder);
+    assert!(d.split_positions.is_empty() && d.split_markers.is_empty());
+    assert!(describe(&strategy.profiles[0]).contains("разрез  с фейками"));
+    // Обычному разрезу без позиций достаётся второй байт.
+    let plain = forged.replace("fakedsplit", "multisplit");
+    let d = &Strategy::parse(&plain, &base, None).unwrap().profiles[0].desync;
+    assert_eq!(d.split_positions, [2]);
+
+    // Ошибки называют причину.
+    let cases = [
+        (
+            text.replace("\"multidisorder\"", "\"fakeddisorder\""),
+            "неизвестное воздействие «fakeddisorder»",
+        ),
+        (
+            text.replace(
+                "split-pos = [1, \"midsld\", \"sniext+1\"]",
+                "split-pos = [\"nosuch+1\"]",
+            ),
+            "не разобрать позицию разреза «nosuch+1»: число или маркер (method, host",
+        ),
+        (
+            text.replace(
+                "split-pos = [1, \"midsld\", \"sniext+1\"]",
+                "split-pos = [-1]",
+            ),
+            "не разобрать позицию разреза «-1»",
+        ),
+        (
+            text.replace("\"0x00ff\"", "\"0x0\""),
+            "шаблон fakedsplit: не разобрать hex «0x0»",
+        ),
+        (
+            text.replace("\"0x00ff\"", "\"0xzz\""),
+            "шаблон fakedsplit: не разобрать hex «0xzz»",
+        ),
+    ];
+    for (bad, expected) in cases {
+        let error = Strategy::parse(&bad, &base, None).unwrap_err();
+        assert!(error.contains(expected), "{bad:?} → {error}");
+    }
+}

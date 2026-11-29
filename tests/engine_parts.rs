@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rabz::config::DesyncConfig;
 use rabz::desync::{self, IpIdMode, MAX_SPLIT_PARTS, tcp_tsval};
+use rabz::flow::L7;
 use rabz::lists::{HostList, IpSet, Lists};
 use rabz::packet::{self, L4, Packet, TCP_PSH};
 use rabz::testutil;
@@ -407,7 +408,7 @@ fn multisplit_matches_the_captured_zapret_layout() {
     let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 1000, true, &hello);
     let pkt = Packet::parse(&bytes).unwrap();
     let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &cfg, None, &mut parts).unwrap();
+    let count = desync::multisplit(&pkt, &cfg, L7::Unknown, None, &mut parts).unwrap();
     assert_eq!(count, 2);
     let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
     let first = desync::rewrite(&pkt, &mut a, parts[0]).unwrap();
@@ -447,7 +448,7 @@ fn multisplit_positions_are_sorted_and_bounded() {
         ..DesyncConfig::default()
     };
     let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &cfg, None, &mut parts).unwrap();
+    let count = desync::multisplit(&pkt, &cfg, L7::Unknown, None, &mut parts).unwrap();
     assert_eq!(count, 3);
     let mut buffer = [0u8; 2048];
     let mut reassembled = Vec::new();
@@ -468,7 +469,7 @@ fn multisplit_positions_are_sorted_and_bounded() {
         split_positions: vec![0, 100_000],
         ..DesyncConfig::default()
     };
-    assert!(desync::multisplit(&pkt, &none, None, &mut parts).is_none());
+    assert!(desync::multisplit(&pkt, &none, L7::Unknown, None, &mut parts).is_none());
 }
 
 #[test]
@@ -483,7 +484,7 @@ fn overlap_is_cancelled_when_it_would_not_fit_the_mtu() {
         ..DesyncConfig::default()
     };
     let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &tight, None, &mut parts).unwrap();
+    let count = desync::multisplit(&pkt, &tight, L7::Unknown, None, &mut parts).unwrap();
     assert_eq!(count, 2);
     // Заголовки 40 + перекрытие 1480 + 1 байт = 1521 > 1500: перекрытие отменено.
     assert!(parts[0].prefix.is_empty());
@@ -494,7 +495,7 @@ fn overlap_is_cancelled_when_it_would_not_fit_the_mtu() {
         mtu: 1600,
         ..tight.clone()
     };
-    let count = desync::multisplit(&pkt, &roomy, None, &mut parts).unwrap();
+    let count = desync::multisplit(&pkt, &roomy, L7::Unknown, None, &mut parts).unwrap();
     assert_eq!(count, 2);
     assert_eq!(parts[0].prefix.len(), 1480);
     assert_eq!(parts[0].seq, Some(7u32.wrapping_sub(1480)));

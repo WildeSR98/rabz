@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabz::config::{Config, Cutoff, DesyncConfig, PortRange};
+use rabz::config::{Config, Cutoff, DesyncConfig, PortRange, SplitPos};
 use rabz::desync::IpIdMode;
 use rabz::lists::{HostList, IpSet};
 use rabz::settings::{Level, Settings};
@@ -68,7 +68,12 @@ rabz — движок обхода DPI
                            сдвинуты за пределы окна; md5sig — TCP-опция MD5 signature
   --badseq-increment N     сдвиг номера последовательности фейка для badseq (по умолчанию −10000)
   --badack-increment N     сдвиг подтверждения фейка для badseq (по умолчанию −66000)
-  --split-pos LIST         позиции разреза через запятую, например 1; без — не резать
+  --split-pos LIST         позиции разреза через запятую: числа, либо маркеры запроса со смещением
+                           (method, host, endhost, sld, midsld, endsld, sniext), например 2,sniext+1;
+                           без позиций — не резать
+  --multidisorder          части разреза уходят в обратном порядке
+  --fakedsplit             части разреза вперемешку с фейками из шаблона
+  --fakedsplit-pattern F|0xHEX  шаблон фейков fakedsplit: файл или байты в значении (по умолчанию нули)
   --seqovl N               перекрытие номера последовательности первого сегмента (по умолчанию 0)
   --seqovl-pattern FILE    шаблон перекрытия; без него — нули
   --ip-id seq|zero         идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
@@ -252,7 +257,39 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--badack-increment" => d.badack_increment = number(args, &mut i, flag)?,
             "--split-pos" => {
                 d.split = true;
-                d.split_positions = numbers(args, &mut i, flag)?;
+                let text = value(args, &mut i, flag)?;
+                for part in text.split(',') {
+                    match SplitPos::parse(part) {
+                        Some(pos) => d.split_markers.push(pos),
+                        None => d.split_positions.push(part.trim().parse::<usize>().map_err(|_| {
+                            format!("после «{flag}» должна быть позиция — число или маркер, а идёт «{part}»")
+                        })?),
+                    }
+                }
+            }
+            "--multidisorder" => {
+                d.split = true;
+                d.disorder = true;
+            }
+            "--fakedsplit" => {
+                d.split = true;
+                d.fakedsplit = true;
+            }
+            "--fakedsplit-pattern" => {
+                let spec = value(args, &mut i, flag)?;
+                let bad = || format!("не разобрать шаблон fakedsplit «{spec}»");
+                d.fakedsplit_pattern = match spec.strip_prefix("0x") {
+                    Some(hex) if !hex.is_empty() && hex.len() % 2 == 0 && hex.is_ascii() => hex
+                        .as_bytes()
+                        .chunks(2)
+                        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16))
+                        .collect::<Result<Vec<u8>, _>>()
+                        .map_err(|_| bad())?,
+                    Some(_) => return Err(bad()),
+                    None => std::fs::read(spec).map_err(|error| {
+                        format!("не удалось прочитать шаблон fakedsplit {spec}: {error}")
+                    })?,
+                };
             }
             "--seqovl" => opts.seqovl = number(args, &mut i, flag)?,
             "--seqovl-pattern" => {
@@ -303,23 +340,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let pattern = opts.seqovl_pattern.as_deref().unwrap_or(&[]);
     opts.desync.split_overlap = DesyncConfig::overlap_from(pattern, opts.seqovl);
     Ok(opts)
-}
-
-/// Список чисел через запятую.
-fn numbers(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<usize>, String> {
-    let text = value(args, i, flag)?;
-    let mut values = Vec::new();
-    for part in text.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let number: usize = part
-            .parse()
-            .map_err(|_| format!("после «{flag}» должно быть число, а идёт «{part}»"))?;
-        values.push(number);
-    }
-    Ok(values)
 }
 
 /// Значение параметра — следующий аргумент.

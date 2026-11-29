@@ -1,4 +1,5 @@
-//! Воздействия: фейки и разрез TCP (`multisplit`) с перекрытием номера последовательности.
+//! Воздействия: фейки и разрез TCP (`multisplit`, `multidisorder`, `fakedsplit`)
+//! с перекрытием номера последовательности.
 //!
 //! Всё сводится к одному копированию — [`rewrite`]: заголовки, приставка и новая
 //! нагрузка пишутся в готовый буфер, длины и контрольные суммы пересчитываются.
@@ -10,12 +11,17 @@
 //!   исходным TTL, а сервер отбрасывает их по таймштампу (TSval сдвинут назад);
 //! * запрос режется на части; первой части предшествует перекрытие с номером
 //!   последовательности, сдвинутым назад, заполненное шаблоном;
+//! * `multidisorder` отправляет те же части с последней; `fakedsplit` окружает
+//!   каждую часть фейками из шаблона — с её смещением внутри шаблона и её длиной;
+//! * позиции разреза задаются числом или [`Marker`] — логическим местом в запросе
+//!   (`midsld`, `sniext+1`), которое [`resolve_marker`] превращает в смещение;
 //! * у сгенерированных пакетов `ip_id` назначается по выбранному режиму, а сам
 //!   запрос затем уходит без изменений.
 
-use crate::config::DesyncConfig;
+use crate::config::{DesyncConfig, MAX_FAKE_LEN, Marker, SplitPos};
+use crate::flow::L7;
 use crate::packet::checksum;
-use crate::packet::{L4, Packet, TCP_PSH};
+use crate::packet::{L4, Packet, TCP_PSH, http, tls};
 
 /// Больше частей разреза не заводим: по одной на позицию плюс остаток.
 pub const MAX_SPLIT_PARTS: usize = 9;
@@ -325,7 +331,76 @@ pub fn fakes_possible(cfg: &DesyncConfig, pkt: &Packet<'_>) -> bool {
     !cfg.fooling_ts || tcp_tsval(pkt).is_some()
 }
 
+/// Смещение маркера в нагрузке запроса вида `kind`.
+///
+/// `None` — маркер к этому запросу неприменим (не тот протокол, имени хоста
+/// нет) или вышел за пределы нагрузки. Так считает zapret: маркеры имени хоста
+/// работают в HTTP и TLS, `sniext` — только в TLS, `method` — только в HTTP.
+pub fn resolve_marker(payload: &[u8], kind: L7, pos: SplitPos) -> Option<usize> {
+    // Нулевая и лежащие за нагрузкой позиции не годятся.
+    let inside = |at: usize| (0 < at && at < payload.len()).then_some(at);
+    // Начало имени хоста и его длина.
+    let host = || -> Option<(usize, usize)> {
+        match kind {
+            L7::Http => http::request_host_at(payload),
+            // Имени нет — маркеры имени неприменимы, даже если расширение на месте.
+            L7::Tls => tls::client_hello_sni_at(payload)
+                .filter(|(_, host)| !host.is_empty())
+                .map(|(_, host)| {
+                    (
+                        host.as_ptr() as usize - payload.as_ptr() as usize,
+                        host.len(),
+                    )
+                }),
+            _ => None,
+        }
+    };
+    match pos.marker {
+        Marker::Method if kind == L7::Http => http::method_offset(payload)?
+            .checked_add_signed(pos.offset as isize)
+            .and_then(inside),
+        Marker::SniExt if kind == L7::Tls => tls::client_hello_sni_at(payload)?
+            .0
+            .checked_add_signed(pos.offset as isize)
+            .and_then(inside),
+        Marker::Method | Marker::SniExt => None,
+        marker => {
+            let (at, len) = host()?;
+            let base = match marker {
+                Marker::Host => at,
+                Marker::EndHost => at + len,
+                // Домена второго уровня нет — маркер неприменим.
+                _ => {
+                    let (start, len) = second_level(&payload[at..at + len])?;
+                    match marker {
+                        Marker::Sld => at + start,
+                        Marker::EndSld => at + start + len,
+                        // Середина домена; из одной буквы — байт за ней.
+                        _ if len == 1 => at + start + 1,
+                        _ => at + start + len / 2,
+                    }
+                }
+            };
+            base.checked_add_signed(pos.offset as isize)
+                .and_then(inside)
+        }
+    }
+}
+
+/// Домен второго уровня в имени хоста: смещение и длина. `None` — точки нет.
+fn second_level(host: &[u8]) -> Option<(usize, usize)> {
+    let end = host.iter().rposition(|&byte| byte == b'.')?;
+    let start = host[..end]
+        .iter()
+        .rposition(|&byte| byte == b'.')
+        .map_or(0, |at| at + 1);
+    Some((start, end - start))
+}
+
 /// Разрезает нагрузку TCP-сегмента на части и складывает их в `out`.
+///
+/// Позиции — числовые и найденные в запросе маркеры; сортируются, повторы и
+/// позиции за пределами нагрузки отбрасываются.
 ///
 /// Первая часть получает перекрытие: перед ней пишутся байты шаблона, а номер
 /// последовательности сдвигается назад на длину перекрытия. Когда MSS потока
@@ -338,39 +413,56 @@ pub fn fakes_possible(cfg: &DesyncConfig, pkt: &Packet<'_>) -> bool {
 pub fn multisplit<'a>(
     pkt: &Packet<'a>,
     cfg: &'a DesyncConfig,
+    kind: L7,
     mss: Option<u16>,
     out: &mut [Rewrite<'a>; MAX_SPLIT_PARTS],
 ) -> Option<usize> {
-    let tcp = pkt.tcp()?;
     let payload = pkt.payload();
-    // Позиции сортируются; повторы и позиции за пределами нагрузки отбрасываются.
     let mut positions: [usize; MAX_SPLIT_PARTS - 1] = [0; MAX_SPLIT_PARTS - 1];
     let mut count = 0;
-    for &pos in &cfg.split_positions {
-        if pos == 0 || pos >= payload.len() || positions[..count].contains(&pos) {
+    for pos in cfg.split_positions.iter().copied().map(Some).chain(
+        cfg.split_markers
+            .iter()
+            .map(|&pos| resolve_marker(payload, kind, pos)),
+    ) {
+        let Some(pos) = pos.filter(|&pos| 0 < pos && pos < payload.len()) else {
+            continue;
+        };
+        if positions[..count].contains(&pos) {
             continue;
         }
         positions[count] = pos;
         count += 1;
     }
     positions[..count].sort_unstable();
-    if count == 0 {
-        return None;
-    }
-    let positions = &positions[..count];
+    split_at(pkt, cfg, mss, &positions[..count], out)
+}
+
+/// Разрезает нагрузку в заданных позициях — общий случай для [`multisplit`] и
+/// [`fakedsplit`]. Число частей или `None`, если позиций нет.
+fn split_at<'a>(
+    pkt: &Packet<'a>,
+    cfg: &'a DesyncConfig,
+    mss: Option<u16>,
+    positions: &[usize],
+    out: &mut [Rewrite<'a>; MAX_SPLIT_PARTS],
+) -> Option<usize> {
+    let tcp = pkt.tcp()?;
+    let payload = pkt.payload();
+    let first_pos = *positions.first()?;
 
     // Без MSS потока негабаритную часть нечем разрезать — перекрытие отменяется, если
     // первая часть вместе с ним не влезает в MTU. С MSS часть уйдёт сегментами по [`segment`].
     let overlap = match mss {
         Some(_) => cfg.split_overlap.len(),
-        None if pkt.payload + cfg.split_overlap.len() + positions[0] <= cfg.mtu => {
+        None if pkt.payload + cfg.split_overlap.len() + first_pos <= cfg.mtu => {
             cfg.split_overlap.len()
         }
         None => 0,
     };
 
     let mut start = 0usize;
-    for (index, part) in out.iter_mut().enumerate().take(count + 1) {
+    for (index, part) in out.iter_mut().enumerate().take(positions.len() + 1) {
         let end = positions.get(index).copied().unwrap_or(payload.len());
         let first = index == 0;
         *part = Rewrite {
@@ -385,7 +477,102 @@ pub fn multisplit<'a>(
         };
         start = end;
     }
-    Some(count + 1)
+    Some(positions.len() + 1)
+}
+
+/// Больше элементов в серии `fakedsplit`: фейк, оригинал и снова фейк на каждую из двух частей.
+pub const FAKEDSPLIT_SEGMENTS: usize = 6;
+
+/// Один элемент серии воздействия: изменение пакета и сколько раз его отправить.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment<'a> {
+    pub rewrite: Rewrite<'a>,
+    /// Число отправок; повторы уходят одними и теми же байтами.
+    pub repeats: u8,
+    /// Это фейк: считается счётчиком фейков.
+    pub fake: bool,
+}
+
+/// Заполняет `out` шаблоном по кругу; пустой шаблон даёт нули.
+pub fn fill_pattern(out: &mut [u8], pattern: &[u8]) {
+    if pattern.is_empty() {
+        out.fill(0);
+        return;
+    }
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = pattern[index % pattern.len()];
+    }
+}
+
+/// Позиция разреза для [`fakedsplit`]: первый подошедший маркер, иначе первая
+/// подошедшая числовая позиция, иначе — весь запрос. Так ищет zapret.
+fn fakedsplit_position(payload: &[u8], kind: L7, cfg: &DesyncConfig) -> usize {
+    let fits = |pos: usize| 0 < pos && pos < payload.len();
+    cfg.split_markers
+        .iter()
+        .filter_map(|&pos| resolve_marker(payload, kind, pos))
+        .find(|pos| fits(*pos))
+        .or_else(|| cfg.split_positions.iter().copied().find(|pos| fits(*pos)))
+        .unwrap_or(1)
+}
+
+/// Режим `fakedsplit`: разрез в одной позиции, а вокруг каждой части — фейки
+/// из шаблона той же длины и с тем же смещением внутри шаблона. Серия для
+/// разреза в позиции `p`: фейк первой части ×`repeats`, первая часть, снова
+/// фейк, затем так же вторая часть. Фейки несут дурение профиля, части — нет.
+///
+/// `pattern` — шаблон, развёрнутый на длину нагрузки ([`fill_pattern`]).
+/// Запрос длиннее [`MAX_FAKE_LEN`] не режется — как в zapret.
+///
+/// Возвращает число элементов; `None` — запрос пуст или не тот размер шаблона.
+pub fn fakedsplit<'a>(
+    pkt: &Packet<'a>,
+    cfg: &'a DesyncConfig,
+    kind: L7,
+    mss: Option<u16>,
+    pattern: &'a [u8],
+    out: &mut [Segment<'a>; FAKEDSPLIT_SEGMENTS],
+) -> Option<usize> {
+    let payload = pkt.payload();
+    pkt.tcp()?;
+    if payload.is_empty() || payload.len() > MAX_FAKE_LEN || pattern.len() != payload.len() {
+        return None;
+    }
+    let at = fakedsplit_position(payload, kind, cfg);
+    let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+    // Целиком, без разреза: один запрос.
+    let count = if at >= payload.len() {
+        parts[0] = Rewrite {
+            payload: Some(payload),
+            ..Rewrite::default()
+        };
+        1
+    } else {
+        split_at(pkt, cfg, mss, &[at], &mut parts)?
+    };
+    let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
+    let mut written = 0;
+    let mut put = |rewrite: Rewrite<'a>, repeats: u8, fake: bool| {
+        out[written] = Segment {
+            rewrite,
+            repeats,
+            fake,
+        };
+        written += 1;
+    };
+    for (index, part) in parts[..count].iter().enumerate() {
+        // Смещение части в запросе: у первой — ноль, у второй — позиция разреза.
+        let from = if index == 0 { 0 } else { at };
+        let len = part.payload.unwrap_or(&[]).len();
+        let fake = Rewrite {
+            seq: Some(origin.wrapping_add(from as u32)),
+            ..fake(pkt, cfg, Some(&pattern[from..from + len]), None)
+        };
+        put(fake, cfg.fake_repeats, true);
+        put(*part, 1, false);
+        put(fake, cfg.fake_repeats, true);
+    }
+    Some(written)
 }
 
 /// Сколько данных нагрузки влезает в сегмент, построенный по этому пакету:
@@ -510,7 +697,7 @@ mod tests {
         // Перекрытие 681 байт и первая часть в 1 байт, как в профиле youtube.
         fn first<'a>(pkt: &Packet<'a>, cfg: &'a DesyncConfig, mss: Option<u16>) -> Rewrite<'a> {
             let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
-            assert_eq!(multisplit(pkt, cfg, mss, &mut parts), Some(2));
+            assert_eq!(multisplit(pkt, cfg, L7::Unknown, mss, &mut parts), Some(2));
             parts[0]
         }
         let payload = [0x16u8; 200];
@@ -573,7 +760,10 @@ mod tests {
         let pkt = Packet::parse(&bytes).unwrap();
         let seq = pkt.tcp().unwrap().seq;
         let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
-        assert_eq!(multisplit(&pkt, &cfg, Some(536), &mut parts), Some(2));
+        assert_eq!(
+            multisplit(&pkt, &cfg, L7::Unknown, Some(536), &mut parts),
+            Some(2)
+        );
 
         // Часть с перекрытием: 681 + 1 байт — два сегмента, как их разбил бы стек при MSS 536.
         let pieces: Vec<Rewrite<'_>> = segment(&parts[0], seq, 536).collect();
@@ -705,6 +895,286 @@ mod tests {
         let udp = Packet::parse(&udp).unwrap();
         let result = rewrite(&udp, &mut out, rewrite_with).unwrap();
         assert_eq!(result.len, udp.buf.len());
+    }
+
+    #[test]
+    fn markers_resolve_against_the_request() {
+        let hello = testutil::client_hello("www.networksolutions.com", 600);
+        let at = |bytes: &[u8], part: &[u8]| part.as_ptr() as usize - bytes.as_ptr() as usize;
+        // Данные расширения SNI — начало списка имён.
+        let (ext, host) = tls::client_hello_sni_at(&hello).unwrap();
+        assert_eq!(host, b"www.networksolutions.com");
+        assert_eq!(&hello[ext..ext + 2], &(host.len() as u16 + 3).to_be_bytes());
+        let host_at = at(&hello, host);
+        let marker = |marker, offset| SplitPos { marker, offset };
+        // sld — «networksolutions» (16 букв) на 4 байта правее начала имени.
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::SniExt, 0)),
+            Some(ext)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::SniExt, 1)),
+            Some(ext + 1)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::Host, 0)),
+            Some(host_at)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::EndHost, 0)),
+            Some(host_at + 24)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::EndHost, -2)),
+            Some(host_at + 22)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::Sld, 0)),
+            Some(host_at + 4)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::EndSld, 0)),
+            Some(host_at + 20)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::MidSld, 0)),
+            Some(host_at + 12)
+        );
+        // Маркер другого протокола неприменим; позиция в ноль и за края не годится.
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::Method, 0)),
+            None
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Unknown, marker(Marker::Host, 0)),
+            None
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::EndHost, 100)),
+            Some(host_at + 124)
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::EndHost, 10_000)),
+            None
+        );
+        assert_eq!(
+            resolve_marker(&hello, L7::Tls, marker(Marker::Host, -(host_at as i32))),
+            None
+        );
+        // Имени нет — маркеры имени не применяются.
+        let bare = testutil::client_hello("", 600);
+        assert_eq!(
+            resolve_marker(&bare, L7::Tls, marker(Marker::Host, 0)),
+            None
+        );
+
+        // HTTP: значение Host целиком, метод — с ведущими переводами строки.
+        let req = testutil::http_request("www.networksolutions.com");
+        let (req_host, req_len) = http::request_host_at(&req).unwrap();
+        assert_eq!(
+            &req[req_host..req_host + req_len],
+            b"www.networksolutions.com"
+        );
+        assert_eq!(
+            resolve_marker(&req, L7::Http, marker(Marker::Host, 0)),
+            Some(req_host)
+        );
+        assert_eq!(
+            resolve_marker(&req, L7::Http, marker(Marker::MidSld, 0)),
+            Some(req_host + 12)
+        );
+        assert_eq!(
+            resolve_marker(&req, L7::Http, marker(Marker::Method, 0)),
+            None
+        );
+        assert_eq!(
+            resolve_marker(&req, L7::Http, marker(Marker::Method, 4)),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_marker(&req, L7::Http, marker(Marker::SniExt, 0)),
+            None
+        );
+        assert_eq!(http::method_offset(&req), Some(0));
+        // Имя без точки: домена второго уровня нет, маркеры домена не применяются.
+        let local = testutil::http_request("localhost");
+        let (at_local, _) = http::request_host_at(&local).unwrap();
+        assert_eq!(
+            resolve_marker(&local, L7::Http, marker(Marker::MidSld, 0)),
+            None
+        );
+        assert_eq!(
+            resolve_marker(&local, L7::Http, marker(Marker::EndHost, 0)),
+            Some(at_local + 9)
+        );
+        // request_host по-прежнему без порта.
+        let ported = testutil::http_request("example.com:8080");
+        assert_eq!(http::request_host(&ported), Some(&b"example.com"[..]));
+        let (at_ported, len_ported) = http::request_host_at(&ported).unwrap();
+        assert_eq!(
+            &ported[at_ported..at_ported + len_ported],
+            b"example.com:8080"
+        );
+    }
+
+    #[test]
+    fn multisplit_cuts_at_markers_too() {
+        let hello = testutil::client_hello("www.youtube.com", 600);
+        let bytes = packet(&hello);
+        let pkt = Packet::parse(&bytes).unwrap();
+        let (ext, host) = tls::client_hello_sni_at(&hello).unwrap();
+        let host_at = host.as_ptr() as usize - hello.as_ptr() as usize;
+        assert!(ext < host_at, "расширение раньше имени внутри него");
+        let cfg = DesyncConfig {
+            split: true,
+            split_positions: vec![1],
+            split_markers: vec![SplitPos::at(Marker::Host), SplitPos::at(Marker::SniExt)],
+            ..DesyncConfig::default()
+        };
+        let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+        // Позиции отсортированы: байт, до расширения, до имени, остаток.
+        assert_eq!(multisplit(&pkt, &cfg, L7::Tls, None, &mut parts), Some(4));
+        assert_eq!(parts[0].payload.unwrap().len(), 1);
+        assert_eq!(parts[1].payload.unwrap().len(), ext - 1);
+        assert_eq!(parts[2].payload.unwrap().len(), host_at - ext);
+        assert_eq!(parts[3].payload.unwrap(), &hello[host_at..]);
+        let seq = pkt.tcp().unwrap().seq;
+        assert_eq!(parts[2].seq, Some(seq.wrapping_add(ext as u32)));
+        // Не тот протокол — маркеры отброшены, осталась числовая позиция.
+        assert_eq!(
+            multisplit(&pkt, &cfg, L7::Unknown, None, &mut parts),
+            Some(2)
+        );
+        // Маркер вне запроса и без числовых позиций — разрезать нечего.
+        let stray = DesyncConfig {
+            split_positions: Vec::new(),
+            split_markers: vec![SplitPos::at(Marker::Method)],
+            ..cfg.clone()
+        };
+        let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+        assert_eq!(multisplit(&pkt, &stray, L7::Tls, None, &mut parts), None);
+    }
+
+    #[test]
+    fn fakedsplit_interleaves_pattern_fakes_with_parts() {
+        let mut pattern = vec![0u8; 64];
+        fill_pattern(&mut pattern, &[0xAA, 0xBB]);
+        assert_eq!(&pattern[..5], &[0xAA, 0xBB, 0xAA, 0xBB, 0xAA]);
+        fill_pattern(&mut pattern, &[]);
+        assert!(
+            pattern.iter().all(|&byte| byte == 0),
+            "пустой шаблон даёт нули"
+        );
+
+        // Разрез в позиции 10, повторы 6: фейк, часть, снова фейк — для обеих частей.
+        {
+            let mut segments = [Segment::default(); FAKEDSPLIT_SEGMENTS];
+            let payload: Vec<u8> = (0..40u8).collect();
+            let bytes = packet(&payload);
+            let pkt = Packet::parse(&bytes).unwrap();
+            let seq = pkt.tcp().unwrap().seq;
+            let mut pattern = vec![0u8; payload.len()];
+            fill_pattern(&mut pattern, &[0xAA, 0xBB]);
+            let cfg = DesyncConfig {
+                fakedsplit: true,
+                fake_repeats: 6,
+                split_positions: vec![10],
+                ..DesyncConfig::default()
+            };
+            assert_eq!(
+                fakedsplit(&pkt, &cfg, L7::Unknown, None, &pattern, &mut segments),
+                Some(6)
+            );
+            let (first, part, again) = (&segments[0], &segments[1], &segments[2]);
+            // Фейк первой части — шаблон с её смещения и длиной; повторён шесть раз.
+            assert_eq!(first.rewrite.payload, Some(&pattern[..10]));
+            assert_eq!((first.repeats, first.fake), (6, true));
+            assert_eq!(part.rewrite.payload, Some(&payload[..10]));
+            assert_eq!((part.repeats, part.fake), (1, false));
+            assert_eq!(again.rewrite, first.rewrite);
+            assert_eq!(segments[3].rewrite.payload, Some(&pattern[10..]));
+            assert_eq!(segments[4].rewrite.payload, Some(&payload[10..]));
+            assert_eq!(segments[5].rewrite.payload, Some(&pattern[10..]));
+            assert_eq!(
+                (first.rewrite.seq, part.rewrite.seq),
+                (Some(seq), Some(seq))
+            );
+            assert_eq!(
+                (segments[3].rewrite.seq, segments[4].rewrite.seq),
+                (Some(seq + 10), Some(seq + 10))
+            );
+            assert_eq!(segments[3].repeats, 6);
+        }
+
+        // Маркер важнее числовой позиции; в неизвестном протоколе остаётся число.
+        {
+            let mut segments = [Segment::default(); FAKEDSPLIT_SEGMENTS];
+            let hello = testutil::client_hello("www.youtube.com", 600);
+            let bytes = packet(&hello);
+            let pkt = Packet::parse(&bytes).unwrap();
+            let ext = tls::client_hello_sni_at(&hello).unwrap().0;
+            let pattern = vec![0u8; hello.len()];
+            let cfg = DesyncConfig {
+                fakedsplit: true,
+                split_positions: vec![10],
+                split_markers: vec![SplitPos {
+                    marker: Marker::SniExt,
+                    offset: 5,
+                }],
+                ..DesyncConfig::default()
+            };
+            assert_eq!(
+                fakedsplit(&pkt, &cfg, L7::Tls, None, &pattern, &mut segments),
+                Some(6)
+            );
+            assert_eq!(segments[1].rewrite.payload.unwrap().len(), ext + 5);
+            assert_eq!(
+                fakedsplit(&pkt, &cfg, L7::Unknown, None, &pattern, &mut segments),
+                Some(6)
+            );
+            assert_eq!(segments[1].rewrite.payload.unwrap().len(), 10);
+        }
+
+        // Без позиций — первый байт; запрос в один байт не режется: фейк, запрос, фейк.
+        {
+            let mut segments = [Segment::default(); FAKEDSPLIT_SEGMENTS];
+            let cfg = DesyncConfig {
+                fakedsplit: true,
+                ..DesyncConfig::default()
+            };
+            let two = packet(&[0x16, 0x03]);
+            let pkt = Packet::parse(&two).unwrap();
+            let one = packet(&[0x16]);
+            let single = Packet::parse(&one).unwrap();
+            assert_eq!(
+                fakedsplit(&pkt, &cfg, L7::Unknown, None, &[0, 0], &mut segments),
+                Some(6)
+            );
+            assert_eq!(segments[1].rewrite.payload.unwrap().len(), 1);
+            assert_eq!(
+                fakedsplit(&single, &cfg, L7::Unknown, None, &[0x55], &mut segments),
+                Some(3)
+            );
+            assert_eq!(segments[0].rewrite.payload, Some(&[0x55][..]));
+            assert_eq!(segments[1].rewrite.payload, Some(&[0x16][..]));
+            assert!(!segments[1].fake);
+            assert_eq!(segments[2].rewrite.payload, Some(&[0x55][..]));
+            // Длиннее MAX_FAKE_LEN или шаблон не того размера — не режется.
+            let big = packet(&vec![0; MAX_FAKE_LEN + 1]);
+            let big = Packet::parse(&big).unwrap();
+            assert!(fakedsplit(&big, &cfg, L7::Unknown, None, &[], &mut segments).is_none());
+            assert!(
+                fakedsplit(
+                    &single,
+                    &cfg,
+                    L7::Unknown,
+                    None,
+                    &[0x55, 0x56],
+                    &mut segments
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

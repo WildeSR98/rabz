@@ -21,15 +21,17 @@
 //! autolist = true                # профиль ведёт автолист
 //!
 //! [profile.desync]
-//! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]
+//! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]; ещё multidisorder и fakedsplit
 //! repeats = 8
 //! fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
 //! fake-quic = ["bin/quic_initial_www_google_com.bin"]
 //! fake-http = ["…"]              # и ещё fake-unknown, fake-discord, fake-stun, fake-unknown-udp
 //! fake-ttl = 0                   # 0 — как у запроса
-//! split-pos = [1]                # в режиме multisplit по умолчанию 2
+//! split-pos = [1, "midsld"]      # числа и маркеры запроса: method, host, endhost, sld, midsld,
+//!                                # endsld, sniext — со смещением, например sniext+1
 //! seqovl = 681
-//! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"
+//! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"   # или 0x… — байты прямо в значении
+//! fakedsplit-pattern = "0x00"    # чем заполнять фейки fakedsplit; по умолчанию нули
 //! fooling = ["ts"]               # и ещё badseq, md5sig
 //! badseq-increment = 1000        # сдвиг номера последовательности фейка; по умолчанию −10000
 //! badack-increment = -66000     # сдвиг подтверждения фейка; по умолчанию −66000
@@ -52,7 +54,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::{Capture, Cutoff, CutoffKind, DesyncConfig, MAX_FAKE_LEN, PortRange};
+use crate::config::{
+    Capture, Cutoff, CutoffKind, DesyncConfig, MAX_FAKE_LEN, Marker, PortRange, SplitPos,
+};
 use crate::desync::IpIdMode;
 use crate::lists::{HostList, IpSet};
 use crate::toml::{Entry, Table, Value};
@@ -434,17 +438,25 @@ pub fn describe(profile: &Profile) -> String {
         }
     }
     if desync.split {
-        let positions: Vec<String> = desync
+        let mut positions: Vec<String> = desync
             .split_positions
             .iter()
             .map(ToString::to_string)
             .collect();
+        positions.extend(desync.split_markers.iter().map(ToString::to_string));
         let overlap = if desync.split_overlap.is_empty() {
             String::new()
         } else {
             format!(", перекрытие {} байт", desync.split_overlap.len())
         };
-        action.push(format!("разрез {}{overlap}", positions.join(",")));
+        let flavor = if desync.fakedsplit {
+            " с фейками из шаблона"
+        } else if desync.disorder {
+            " в обратном порядке"
+        } else {
+            ""
+        };
+        action.push(format!("разрез {}{flavor}{overlap}", positions.join(",")));
     }
     if desync.fooling_ts {
         action.push("дурение по таймштампу".to_owned());
@@ -638,15 +650,22 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     };
     let modes = string_list(table, "mode", "")?;
     for mode in &modes {
-        if !matches!(mode.as_str(), "fake" | "multisplit") {
+        if !matches!(
+            mode.as_str(),
+            "fake" | "multisplit" | "multidisorder" | "fakedsplit"
+        ) {
             return Err(format!(
-                "неизвестное воздействие «{mode}»: есть fake и multisplit"
+                "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder и fakedsplit"
             ));
         }
     }
     if !modes.is_empty() {
         desync.fake = modes.iter().any(|mode| mode == "fake");
-        desync.split = modes.iter().any(|mode| mode == "multisplit");
+        desync.disorder = modes.iter().any(|mode| mode == "multidisorder");
+        desync.fakedsplit = modes.iter().any(|mode| mode == "fakedsplit");
+        desync.split = modes
+            .iter()
+            .any(|mode| matches!(mode.as_str(), "multisplit" | "multidisorder" | "fakedsplit"));
     }
     desync.fake_repeats = count(table, "repeats")?.unwrap_or(1) as u8;
     desync.fake_ttl = count(table, "fake-ttl")?
@@ -661,17 +680,39 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     desync.fake_discord = blobs(table, "fake-discord", base)?;
     desync.fake_stun = blobs(table, "fake-stun", base)?;
     desync.fake_unknown_udp = blobs(table, "fake-unknown-udp", base)?;
-    desync.split_positions = numbers(table, "split-pos")?;
-    if desync.split && desync.split_positions.is_empty() {
-        // Как в zapret: без позиций разрез приходится на второй байт.
+    // Позиции разреза — числа и маркеры запроса в одном списке.
+    for item in string_list(table, "split-pos", "")? {
+        if let Some(pos) = SplitPos::parse(&item) {
+            desync.split_markers.push(pos);
+            continue;
+        }
+        let at = item.trim().parse::<usize>().map_err(|_| {
+            format!(
+                "не разобрать позицию разреза «{item}»: число или маркер ({}) со смещением, например midsld+1",
+                Marker::names().collect::<Vec<_>>().join(", ")
+            )
+        })?;
+        desync.split_positions.push(at);
+    }
+    // `fakedsplit` без позиций режет первый байт — так в zapret; остальным разрезам
+    // без позиций достаётся второй байт.
+    if desync.split
+        && !desync.fakedsplit
+        && desync.split_positions.is_empty()
+        && desync.split_markers.is_empty()
+    {
         desync.split_positions = vec![2];
     }
     let overlap = count(table, "seqovl")?.unwrap_or(0);
     let pattern = match string(table, "seqovl-pattern", "")? {
-        Some(file) => read_blob(&base.join(file), "шаблон перекрытия")?,
+        Some(spec) => blob_spec(&spec, base, "шаблон перекрытия")?,
         None => Vec::new(),
     };
     desync.split_overlap = DesyncConfig::overlap_from(&pattern, overlap);
+    desync.fakedsplit_pattern = match string(table, "fakedsplit-pattern", "")? {
+        Some(spec) => blob_spec(&spec, base, "шаблон fakedsplit")?,
+        None => Vec::new(),
+    };
     for fooling in string_list(table, "fooling", "")? {
         match fooling.as_str() {
             "ts" => desync.fooling_ts = true,
@@ -814,30 +855,6 @@ fn string_list(table: &Table, key: &str, context: &str) -> Result<Vec<String>, S
         .collect()
 }
 
-/// Список неотрицательных целых: массив или одно значение.
-fn numbers(table: &Table, key: &str) -> Result<Vec<usize>, String> {
-    let items: &[Value] = match table.get(key) {
-        None => return Ok(Vec::new()),
-        Some(Entry::Value(Value::Int(value))) => {
-            return Ok(vec![
-                usize::try_from(*value)
-                    .map_err(|_| type_error(key, "", "неотрицательное целое"))?,
-            ]);
-        }
-        Some(Entry::Value(Value::Array(items))) => items,
-        Some(_) => return Err(type_error(key, "", "массив целых чисел")),
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            Value::Int(value) => {
-                usize::try_from(*value).map_err(|_| type_error(key, "", "неотрицательное целое"))
-            }
-            _ => Err(type_error(key, "", "массив целых чисел")),
-        })
-        .collect()
-}
-
 /// Пути из списка строк, присоединённые к `dir` (абсолютный берётся как есть).
 fn paths(table: &Table, key: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(string_list(table, key, "")?
@@ -864,6 +881,31 @@ fn blobs(table: &Table, key: &str, base: &Path) -> Result<Vec<Vec<u8>>, String> 
         .into_iter()
         .map(|file| read_blob(&base.join(file), "фейк"))
         .collect()
+}
+
+/// Заготовка: файл относительно `base` либо байты прямо в значении — `0x…`,
+/// как у zapret.
+fn blob_spec(spec: &str, base: &Path, what: &str) -> Result<Vec<u8>, String> {
+    let Some(hex) = spec.trim().strip_prefix("0x") else {
+        return read_blob(&base.join(spec.trim()), what);
+    };
+    let bad = || format!("{what}: не разобрать hex «{spec}»");
+    if !hex.is_ascii() || hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16))
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad())?;
+    if bytes.len() > MAX_FAKE_LEN {
+        return Err(format!(
+            "{what} длиной {} байт больше {MAX_FAKE_LEN}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

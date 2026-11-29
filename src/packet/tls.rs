@@ -18,6 +18,13 @@ const NAME_HOST_NAME: u8 = 0;
 /// Срез ссылается на `payload`; аллокаций нет. `None` — если записи нет, она
 /// усечена или имя в ней не найдено.
 pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
+    client_hello_sni_at(payload).map(|(_, host)| host)
+}
+
+/// То же смещениями: начало данных расширения `server_name` и само имя — от
+/// начала `payload`. Так считает позиции разреза zapret: маркер `sniext`
+/// указывает на данные расширения, за двухбайтовыми полями вида и длины.
+pub fn client_hello_sni_at(payload: &[u8]) -> Option<(usize, &[u8])> {
     // Заголовок записи: тип, версия (старший байт всегда 3), длина.
     let header = payload.get(..5)?;
     if header[0] != CONTENT_HANDSHAKE || header[1] != 3 {
@@ -27,7 +34,8 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
     let record_len = u16_at(header, 3)? as usize;
     let fragment = payload.get(5..)?;
     let fragment = &fragment[..fragment.len().min(record_len)];
-    handshake_sni(fragment)
+    let (at, host) = handshake_sni_at(fragment)?;
+    Some((5 + at, host))
 }
 
 /// Возвращает имя хоста (SNI) из сообщения рукопожатия в начале `message`.
@@ -35,6 +43,11 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
 /// Так ClientHello лежит в кадре CRYPTO пакета QUIC — без заголовка записи.
 /// Усечённое сообщение разбирается до места усечения.
 pub fn handshake_sni(message: &[u8]) -> Option<&[u8]> {
+    handshake_sni_at(message).map(|(_, host)| host)
+}
+
+/// [`handshake_sni`] со смещением данных расширения от начала `message`.
+fn handshake_sni_at(message: &[u8]) -> Option<(usize, &[u8])> {
     // Заголовок сообщения рукопожатия: тип, длина в трёх байтах.
     let handshake = message.get(..4)?;
     if handshake[0] != HANDSHAKE_CLIENT_HELLO {
@@ -55,7 +68,9 @@ pub fn handshake_sni(message: &[u8]) -> Option<&[u8]> {
         let ext_type = extensions.u16()?;
         let data = extensions.vec16()?;
         if ext_type == EXT_SERVER_NAME {
-            return host_name(data);
+            let host = host_name(data)?;
+            let at = data.as_ptr() as usize - message.as_ptr() as usize;
+            return Some((at, host));
         }
     }
     None

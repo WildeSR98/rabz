@@ -111,6 +111,106 @@ impl std::fmt::Display for Cutoff {
     }
 }
 
+/// Логическое место в запросе, от которого отсчитывается позиция разреза.
+///
+/// Маркеры, привязанные к имени хоста, работают только там, где движок нашёл
+/// имя; `sniext` — только в TLS; в остальных протоколах остаётся один вид
+/// «смещение» — это [`SplitPos::at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marker {
+    /// Начало метода HTTP.
+    Method,
+    /// Начало имени хоста.
+    Host,
+    /// Байт за последним байтом имени хоста.
+    EndHost,
+    /// Начало домена второго уровня в имени хоста.
+    Sld,
+    /// Середина домена второго уровня в имени хоста.
+    MidSld,
+    /// Байт за доменом второго уровня в имени хоста.
+    EndSld,
+    /// Начало данных расширения SNI в TLS: за двухбайтовыми полями вида и длины.
+    SniExt,
+}
+
+impl Marker {
+    const ALL: [Self; 7] = [
+        Self::Method,
+        Self::Host,
+        Self::EndHost,
+        Self::Sld,
+        Self::MidSld,
+        Self::EndSld,
+        Self::SniExt,
+    ];
+
+    /// Маркер по имени в файле стратегии — как в zapret.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|marker| marker.name() == name)
+    }
+
+    /// Имя маркера — как в zapret.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Method => "method",
+            Self::Host => "host",
+            Self::EndHost => "endhost",
+            Self::Sld => "sld",
+            Self::MidSld => "midsld",
+            Self::EndSld => "endsld",
+            Self::SniExt => "sniext",
+        }
+    }
+
+    /// Имена всех маркеров — для сообщений об ошибке.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(Self::name)
+    }
+}
+
+/// Позиция разреза по маркеру со смещением: `midsld`, `sniext+1`, `endhost-2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitPos {
+    pub marker: Marker,
+    /// Смещение от маркера в байтах.
+    pub offset: i32,
+}
+
+impl SplitPos {
+    /// Позиция по маркеру без смещения.
+    pub const fn at(marker: Marker) -> Self {
+        Self { marker, offset: 0 }
+    }
+
+    /// Разбирает `midsld`, `sniext+1`, `host-2`. `None` — это не маркер
+    /// (числовые позиции разбираются отдельно).
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        // Число — не маркер, даже отрицательное: от конца нагрузки zapret считает иначе.
+        if text.parse::<i64>().is_ok() {
+            return None;
+        }
+        let (name, offset) = match text.find(['+', '-']).filter(|&at| at > 0) {
+            Some(at) => (&text[..at], text[at..].parse().ok()?),
+            None => (text, 0),
+        };
+        Some(Self {
+            marker: Marker::parse(name)?,
+            offset,
+        })
+    }
+}
+
+impl std::fmt::Display for SplitPos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.offset {
+            0 => write!(f, "{}", self.marker.name()),
+            offset => write!(f, "{}{offset:+}", self.marker.name()),
+        }
+    }
+}
+
 /// Границы значений — из `windivert.h`; очередь занимает память только тогда,
 /// когда пакеты реально копятся.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,11 +285,21 @@ pub struct DesyncConfig {
     /// Дурение подписью: фейк несёт TCP-опцию MD5 signature с случайной
     /// подписью; серверы на Linux такой сегмент отбрасывают.
     pub fooling_md5sig: bool,
-    /// Позиции разреза нагрузки; пусто — без разреза.
+    /// Позиции разреза нагрузки в байтах от начала; пусто — без разреза.
     pub split_positions: Vec<usize>,
+    /// Позиции разреза по маркерам запроса: `midsld`, `sniext+1`. Маркер, не
+    /// найденный в запросе, пропускается.
+    pub split_markers: Vec<SplitPos>,
     /// Шаблон перекрытия первого сегмента, развёрнутый на всю длину
     /// перекрытия; пусто — без перекрытия.
     pub split_overlap: Vec<u8>,
+    /// Режим `multidisorder`: части разреза уходят в обратном порядке.
+    pub disorder: bool,
+    /// Режим `fakedsplit`: части разреза перемежаются фейками из шаблона той же
+    /// длины — с тем же смещением внутри шаблона.
+    pub fakedsplit: bool,
+    /// Шаблон фейков `fakedsplit`, повторяемый по кругу; пусто — нули.
+    pub fakedsplit_pattern: Vec<u8>,
     /// MTU пути; от него зависит, влезет ли перекрытие в первый сегмент.
     pub mtu: usize,
     /// Как назначать `ip_id` сгенерированным пакетам.
@@ -227,7 +337,11 @@ impl Default for DesyncConfig {
             badack_increment: -66_000,
             fooling_md5sig: false,
             split_positions: Vec::new(),
+            split_markers: Vec::new(),
             split_overlap: Vec::new(),
+            disorder: false,
+            fakedsplit: false,
+            fakedsplit_pattern: Vec::new(),
             mtu: 1500,
             ip_id: IpIdMode::Seq,
             any_protocol: false,
@@ -407,14 +521,20 @@ impl DesyncConfig {
         if self.fake_ttl == Some(0) {
             return Err("TTL фейка должен быть не меньше 1".to_owned());
         }
-        if self.split_positions.len() > MAX_SPLIT_POSITIONS {
+        let positions = self.split_positions.len() + self.split_markers.len();
+        if positions > MAX_SPLIT_POSITIONS {
             return Err(format!(
-                "число позиций разреза {} больше {MAX_SPLIT_POSITIONS}",
-                self.split_positions.len()
+                "число позиций разреза {positions} больше {MAX_SPLIT_POSITIONS}",
             ));
         }
         if self.split_positions.contains(&0) {
             return Err("позиция разреза должна быть не меньше 1".to_owned());
+        }
+        if self.fakedsplit_pattern.len() > MAX_FAKE_LEN {
+            return Err(format!(
+                "шаблон fakedsplit длиной {} байт больше {MAX_FAKE_LEN}",
+                self.fakedsplit_pattern.len()
+            ));
         }
         if self.split_overlap.len() > MAX_OVERLAP {
             return Err(format!(
@@ -643,5 +763,36 @@ mod tests {
         assert_eq!(Cutoff::parse("n0"), None);
         assert_eq!(Cutoff::parse("x4"), None);
         assert_eq!(Cutoff::parse("n"), None);
+    }
+
+    #[test]
+    fn split_positions_carry_markers_with_offsets() {
+        assert_eq!(
+            SplitPos::parse("midsld"),
+            Some(SplitPos::at(Marker::MidSld))
+        );
+        assert_eq!(SplitPos::parse("host"), Some(SplitPos::at(Marker::Host)));
+        assert_eq!(SplitPos::parse(" sniext+1 ").unwrap().offset, 1);
+        assert_eq!(SplitPos::parse("endhost-2").unwrap().offset, -2);
+        assert_eq!(SplitPos::parse("host+0"), Some(SplitPos::at(Marker::Host)));
+        // Числа, отрицательные числа и неизвестные имена — не маркеры.
+        for text in ["5", "-10", "nosuch+1", "sniext+", "sniext+a", "host+"] {
+            assert!(SplitPos::parse(text).is_none(), "{text}");
+        }
+        assert_eq!(SplitPos::at(Marker::Host).to_string(), "host");
+        assert_eq!(
+            SplitPos {
+                marker: Marker::SniExt,
+                offset: 1
+            }
+            .to_string(),
+            "sniext+1"
+        );
+        assert_eq!(
+            Marker::names().collect::<Vec<_>>(),
+            [
+                "method", "host", "endhost", "sld", "midsld", "endsld", "sniext"
+            ]
+        );
     }
 }

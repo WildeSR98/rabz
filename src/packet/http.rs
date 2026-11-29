@@ -36,6 +36,15 @@ fn request_line(payload: &[u8]) -> Option<(&[u8], usize)> {
 ///
 /// Имя — без порта и без точки на конце; срез ссылается на `payload`.
 pub fn request_host(payload: &[u8]) -> Option<&[u8]> {
+    let (at, len) = request_host_at(payload)?;
+    Some(strip_port(&payload[at..at + len]))
+}
+
+/// Значение заголовка Host запроса — смещением от начала `payload` и длиной.
+///
+/// Так считает позиции разреза zapret: значение целиком, с портом, до конца
+/// строки заголовка.
+pub fn request_host_at(payload: &[u8]) -> Option<(usize, usize)> {
     let (_, start) = request_line(payload)?;
     let mut rest = &payload[start..payload.len().min(start + HEADERS_MAX)];
     while !rest.is_empty() {
@@ -48,11 +57,25 @@ pub fn request_host(payload: &[u8]) -> Option<&[u8]> {
         let colon = header.iter().position(|&byte| byte == b':')?;
         let (name, value) = (&header[..colon], header[colon + 1..].trim_ascii());
         if name.eq_ignore_ascii_case(b"host") {
-            return Some(strip_port(value));
+            let at = value.as_ptr() as usize - payload.as_ptr() as usize;
+            return Some((at, value.len()));
         }
         rest = &rest[end + 1..];
     }
     None
+}
+
+/// Начало метода запроса — смещением от начала `payload`: ноль, если перед
+/// методом нет ничего, иначе за ведущими переводами строки.
+pub fn method_offset(payload: &[u8]) -> Option<usize> {
+    request_line(payload)?;
+    Some(
+        payload
+            .iter()
+            .take(2)
+            .take_while(|&&byte| byte == b'\r' || byte == b'\n')
+            .count(),
+    )
 }
 
 /// Ответ HTTP с редиректом на чужой домен — признак подмены провайдером.
