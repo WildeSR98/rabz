@@ -171,13 +171,23 @@ pub fn drive(
 
     let mut previous: Vec<WorkerReport> = Vec::new();
     let mut last = Instant::now();
+    // Процессорное время: за окно строки состояния и за всю работу.
+    let (cpu_start, wall_start) = (crate::cpu::sample(), Instant::now());
+    let mut cpu_last = cpu_start;
     let deadline = duration.map(|duration| Instant::now() + duration);
     while !stop() && !engine.is_failed() && deadline.is_none_or(|at| Instant::now() < at) {
         std::thread::sleep(Duration::from_millis(200));
         if last.elapsed() >= Duration::from_secs(5) {
             let now = engine.stats();
-            output.debug(rates(&now, &previous, last.elapsed()));
+            let window = last.elapsed();
+            let (cpu_now, packets) = (crate::cpu::sample(), packets_since(&previous, &now));
+            let mut line = rates(&now, &previous, window);
+            if let Some(spend) = spend_between(cpu_last, cpu_now, window, packets) {
+                line.push_str(&format!("  {spend}"));
+            }
+            output.debug(line);
             previous = now;
+            cpu_last = cpu_now;
             last = Instant::now();
         }
     }
@@ -187,7 +197,14 @@ pub fn drive(
         .iter()
         .map(|profile| profile.name.clone())
         .collect();
-    report(&outcome, &names, &output);
+    let totals = outcome.totals();
+    let spend = spend_between(
+        cpu_start,
+        crate::cpu::sample(),
+        wall_start.elapsed(),
+        totals.recv + totals.inbound,
+    );
+    report(&outcome, &names, spend.as_ref(), &output);
     if let Some(error) = &outcome.error {
         return Err(error.clone());
     }
@@ -197,10 +214,42 @@ pub fn drive(
     Ok(outcome)
 }
 
-/// Итог работы: счётчики, сборка, детектор, профили, шарды.
-pub fn report(outcome: &Outcome, profile_names: &[String], output: &Output) {
+/// Число пакетов между двумя отчётами: исходящие и входящие.
+fn packets_since(previous: &[WorkerReport], now: &[WorkerReport]) -> u64 {
+    let sum = |workers: &[WorkerReport]| -> u64 {
+        workers
+            .iter()
+            .map(|worker| worker.stats.recv + worker.stats.inbound)
+            .sum()
+    };
+    sum(now).saturating_sub(sum(previous))
+}
+
+/// Расход процессорного времени между показаниями; `None` — система времени не дала.
+fn spend_between(
+    earlier: Option<crate::cpu::Sample>,
+    later: Option<crate::cpu::Sample>,
+    wall: Duration,
+    packets: u64,
+) -> Option<crate::cpu::Spend> {
+    Some(crate::cpu::Spend::between(earlier?, later?, wall, packets))
+}
+
+/// Итог работы: счётчики, сборка, детектор, профили, шарды, процессорное время.
+pub fn report(
+    outcome: &Outcome,
+    profile_names: &[String],
+    spend: Option<&crate::cpu::Spend>,
+    output: &Output,
+) {
     let totals = outcome.totals();
     output.line("Движок остановлен.");
+    if let Some(spend) = spend {
+        output.line(format!(
+            "Процессорное время: {spend} ({} пакетов)",
+            totals.recv + totals.inbound
+        ));
+    }
     output.line(format!(
         "Всего: исходящих {} пакетов, входящих {}, пачек {}, отправлено {}, фейков {}, разрезов {}",
         totals.recv, totals.inbound, totals.batches, totals.sent, totals.fakes, totals.splits
