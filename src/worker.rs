@@ -21,6 +21,7 @@ use crate::packet::{self, Packet};
 use crate::rng::Rng;
 use crate::stats::Stats;
 use crate::strategy::Strategy;
+use crate::tlsfake;
 use crate::windivert::{Address, Error, Handle, MTU_MAX, Received, RecvOp};
 
 /// Бюджет на типичный пакет при расчёте размеров буферов; более крупные пакеты
@@ -628,31 +629,57 @@ impl<'a> Sender<'a> {
                 .unwrap_or(usize::MAX);
                 let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
                 for index in 0..fakes.len() {
-                    // Подпись опции MD5 signature своя у каждого фейка; повторы — те же байты.
-                    let mut rewrite = desync::fake(&pkt, d, fakes.blob(index), None);
-                    if d.fooling_md5sig {
-                        let mut digest = [0u8; 16];
-                        self.rng.fill(&mut digest);
-                        rewrite.md5sig = Some(digest);
-                    }
-                    for piece in desync::segment(&rewrite, origin, mss) {
-                        let piece = desync::Rewrite {
-                            ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),
-                            ..piece
-                        };
-                        if let Some(result) = desync::rewrite(&pkt, self.scratch, piece) {
-                            // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
-                            let fake: Vec<u8> = self.scratch[..result.len].to_vec();
-                            for _ in 0..repeats {
-                                self.queue(&fake, addr)?;
+                    // Пакеты фейка: пока они строятся, правеная заготовка занимает буфер шаблона.
+                    let (built, failures) = {
+                        // Правки фейка TLS на каждый запрос — у последней заготовки списка.
+                        let mut source = fakes.blob(index);
+                        if kind == L7::Tls
+                            && !d.fake_tls.is_empty()
+                            && index + 1 == d.fake_tls.len()
+                        {
+                            if let Some(len) = source.and_then(|blob| {
+                                tlsfake::runtime(
+                                    blob,
+                                    pkt.payload(),
+                                    d.tls_mod,
+                                    self.rng,
+                                    self.pattern,
+                                )
+                            }) {
+                                source = Some(&self.pattern[..len]);
                             }
-                            Stats::add(&self.stats.fakes, repeats as u64);
-                        } else {
-                            // Буфера не хватило — фейк пропускается, запрос не страдает.
-                            Stats::add(&self.stats.errors, 1);
                         }
+                        // Подпись опции MD5 signature своя у каждого фейка; повторы — те же байты.
+                        let mut rewrite = desync::fake(&pkt, d, source, None);
+                        if d.fooling_md5sig {
+                            let mut digest = [0u8; 16];
+                            self.rng.fill(&mut digest);
+                            rewrite.md5sig = Some(digest);
+                        }
+                        let mut built = Vec::new();
+                        let mut failures = 0;
+                        for piece in desync::segment(&rewrite, origin, mss) {
+                            let piece = desync::Rewrite {
+                                ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),
+                                ..piece
+                            };
+                            // Буфера не хватило — фейк пропускается, запрос не страдает.
+                            match desync::rewrite(&pkt, self.scratch, piece) {
+                                Some(result) => built.push(self.scratch[..result.len].to_vec()),
+                                None => failures += 1,
+                            }
+                        }
+                        (built, failures)
+                    };
+                    // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
+                    for fake in built {
+                        for _ in 0..repeats {
+                            self.queue(&fake, addr)?;
+                        }
+                        Stats::add(&self.stats.fakes, repeats as u64);
                         generated += 1;
                     }
+                    Stats::add(&self.stats.errors, failures);
                 }
             } else {
                 Stats::add(&self.stats.fakes_skipped, 1);

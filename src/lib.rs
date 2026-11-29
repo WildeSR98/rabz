@@ -21,6 +21,7 @@
 //! | [`rng`] | Случайные байты для заполнения сгенерированных пакетов |
 //! | [`toml`], [`strategy`] | Файл стратегии и его разбор |
 //! | [`settings`] | Файл настроек: активная стратегия, папка листов, уровень журнала |
+//! | [`tlsfake`] | Встроенный фейк zapret для TLS и его правки (`rnd`, `dupsid`, `sni=`) |
 //! | [`engine`] | Воркеры с циклом `recv_ex` / `send_ex`, запуск и остановка |
 //! | [`config`] | Настройки движка и параметры воздействия |
 //! | [`update`] | Обновление листов из репозитория запрета |
@@ -52,6 +53,7 @@ pub mod strategy;
 pub mod tester;
 #[cfg(feature = "testutil")]
 pub mod testutil;
+pub mod tlsfake;
 pub mod toml;
 #[cfg(windows)]
 pub mod update;

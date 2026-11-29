@@ -25,6 +25,28 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<&[u8]> {
 /// начала `payload`. Так считает позиции разреза zapret: маркер `sniext`
 /// указывает на данные расширения, за двухбайтовыми полями вида и длины.
 pub fn client_hello_sni_at(payload: &[u8]) -> Option<(usize, &[u8])> {
+    let layout = client_hello_sni_layout(payload)?;
+    Some((
+        layout.ext_at,
+        payload.get(layout.host_at..layout.host_at + layout.host_len)?,
+    ))
+}
+
+/// Где в ClientHello лежат расширения и имя хоста — смещениями от начала записи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SniLayout {
+    /// Поле длины списка расширений — два байта.
+    pub ext_len_at: usize,
+    /// Данные расширения `server_name`: начало списка имён.
+    pub ext_at: usize,
+    /// Само имя хоста и его длина.
+    pub host_at: usize,
+    pub host_len: usize,
+}
+
+/// Расположение расширений и имени хоста в ClientHello в начале `payload`.
+/// `None` — записи нет, она усечена или имени в ней нет.
+pub fn client_hello_sni_layout(payload: &[u8]) -> Option<SniLayout> {
     // Заголовок записи: тип, версия (старший байт всегда 3), длина.
     let header = payload.get(..5)?;
     if header[0] != CONTENT_HANDSHAKE || header[1] != 3 {
@@ -34,8 +56,13 @@ pub fn client_hello_sni_at(payload: &[u8]) -> Option<(usize, &[u8])> {
     let record_len = u16_at(header, 3)? as usize;
     let fragment = payload.get(5..)?;
     let fragment = &fragment[..fragment.len().min(record_len)];
-    let (at, host) = handshake_sni_at(fragment)?;
-    Some((5 + at, host))
+    let layout = handshake_sni_layout(fragment)?;
+    Some(SniLayout {
+        ext_len_at: layout.ext_len_at + 5,
+        ext_at: layout.ext_at + 5,
+        host_at: layout.host_at + 5,
+        host_len: layout.host_len,
+    })
 }
 
 /// Возвращает имя хоста (SNI) из сообщения рукопожатия в начале `message`.
@@ -43,11 +70,13 @@ pub fn client_hello_sni_at(payload: &[u8]) -> Option<(usize, &[u8])> {
 /// Так ClientHello лежит в кадре CRYPTO пакета QUIC — без заголовка записи.
 /// Усечённое сообщение разбирается до места усечения.
 pub fn handshake_sni(message: &[u8]) -> Option<&[u8]> {
-    handshake_sni_at(message).map(|(_, host)| host)
+    let layout = handshake_sni_layout(message)?;
+    message.get(layout.host_at..layout.host_at + layout.host_len)
 }
 
-/// [`handshake_sni`] со смещением данных расширения от начала `message`.
-fn handshake_sni_at(message: &[u8]) -> Option<(usize, &[u8])> {
+/// [`handshake_sni`] со смещениями от начала `message`.
+fn handshake_sni_layout(message: &[u8]) -> Option<SniLayout> {
+    let at = |part: &[u8]| part.as_ptr() as usize - message.as_ptr() as usize;
     // Заголовок сообщения рукопожатия: тип, длина в трёх байтах.
     let handshake = message.get(..4)?;
     if handshake[0] != HANDSHAKE_CLIENT_HELLO {
@@ -63,14 +92,20 @@ fn handshake_sni_at(message: &[u8]) -> Option<(usize, &[u8])> {
     cur.vec8()?; // legacy_session_id
     cur.vec16()?; // cipher_suites
     cur.vec8()?; // legacy_compression_methods
-    let mut extensions = Cursor { rest: cur.vec16()? };
+    let extensions = cur.vec16()?;
+    let ext_len_at = at(extensions) - 2;
+    let mut extensions = Cursor { rest: extensions };
     while !extensions.is_empty() {
         let ext_type = extensions.u16()?;
         let data = extensions.vec16()?;
         if ext_type == EXT_SERVER_NAME {
             let host = host_name(data)?;
-            let at = data.as_ptr() as usize - message.as_ptr() as usize;
-            return Some((at, host));
+            return Some(SniLayout {
+                ext_len_at,
+                ext_at: at(data),
+                host_at: at(host),
+                host_len: host.len(),
+            });
         }
     }
     None

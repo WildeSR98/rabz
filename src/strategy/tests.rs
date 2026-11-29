@@ -558,3 +558,94 @@ fake-syndata = "bin/syn.bin"
             .contains("неизвестное воздействие «synack»")
     );
 }
+
+#[test]
+fn fake_specs_and_tls_mods_are_read() {
+    let base = temp_dir("tlsmod");
+    std::fs::write(
+        base.join("lists/hosts.txt"),
+        "example.com
+",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("lists/ips.txt"),
+        "10.0.0.0/8
+",
+    )
+    .unwrap();
+    let text = r#"
+name = "фейки"
+[[profile]]
+name = "a"
+proto = "tcp"
+hostlist = ["hosts.txt"]
+[profile.desync]
+mode = ["fake"]
+fake-tls = ["0x00000000", "!"]
+fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
+fake-unknown = ["0x0102"]
+"#;
+    let strategy = Strategy::parse(text, &base, None).unwrap();
+    let d = &strategy.profiles[0].desync;
+    assert_eq!(d.fake_tls.len(), 2);
+    assert_eq!(d.fake_tls[0], [0, 0, 0, 0]);
+    // Встроенный фейк с новым именем: «www.microsoft.com» (17) → «www.google.com» (14).
+    assert_eq!(d.fake_tls[1].len(), crate::tlsfake::BUILTIN.len() - 3);
+    assert_eq!(d.fake_tls[1][..3], crate::tlsfake::BUILTIN[..3]);
+    assert_eq!(
+        u16::from_be_bytes([d.fake_tls[1][3], d.fake_tls[1][4]]) as usize + 5,
+        d.fake_tls[1].len(),
+        "длина записи сходится с размером"
+    );
+    assert_eq!(d.fake_tls[1][5], 1, "рукопожатие");
+    assert_eq!(
+        crate::packet::tls::client_hello_sni(&d.fake_tls[1]).unwrap(),
+        b"www.google.com"
+    );
+    assert_eq!(
+        d.tls_mod,
+        crate::config::TlsFakeMod {
+            rnd: true,
+            dup_sid: true
+        }
+    );
+    assert_eq!(d.fake_unknown, [[1, 2]]);
+    // Встроенный фейк — только для TLS.
+    let bad = text.replace("fake-unknown = [\"0x0102\"]", "fake-unknown = [\"!\"]");
+    assert!(
+        Strategy::parse(&bad, &base, None)
+            .unwrap_err()
+            .contains("«!» — встроенный фейк — есть только для TLS")
+    );
+    // Неизвестная правка, sni без фейка, sni на не ClientHello, пустое имя.
+    let cases = [
+        (
+            text.replace("\"rnd\"", "\"padencap\""),
+            "неизвестная правка фейка «padencap»",
+        ),
+        (
+            text.replace(
+                "fake-tls = [\"0x00000000\", \"!\"]
+",
+                "",
+            ),
+            "sni= в fake-tls-mod, а fake-tls не задан",
+        ),
+        (
+            text.replace(
+                "fake-tls = [\"0x00000000\", \"!\"]",
+                "fake-tls = [\"!\", \"0x00000000\"]",
+            ),
+            "не ClientHello с именем",
+        ),
+        (
+            text.replace("sni=www.google.com", "sni="),
+            "имя хоста из 1..=63",
+        ),
+    ];
+    for (bad, expected) in cases {
+        let error = Strategy::parse(&bad, &base, None).unwrap_err();
+        assert!(error.contains(expected), "{bad:?} → {error}");
+    }
+}

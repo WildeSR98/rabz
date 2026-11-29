@@ -24,7 +24,9 @@
 //! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]; ещё multidisorder, fakedsplit,
 //!                                # hostfakesplit и syndata (SYN с данными)
 //! repeats = 8
-//! fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
+//! fake-tls = ["bin/tls_clienthello_www_google_com.bin", "0x00", "!"]   # файл, байты в значении
+//!                                                                     # или встроенный фейк zapret
+//! fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]  # правки последней заготовки fake-tls
 //! fake-quic = ["bin/quic_initial_www_google_com.bin"]
 //! fake-http = ["…"]              # и ещё fake-unknown, fake-discord, fake-stun, fake-unknown-udp
 //! fake-ttl = 0                   # 0 — как у запроса
@@ -692,6 +694,40 @@ fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
     desync.fake_discord = blobs(table, "fake-discord", base)?;
     desync.fake_stun = blobs(table, "fake-stun", base)?;
     desync.fake_unknown_udp = blobs(table, "fake-unknown-udp", base)?;
+    // Правки фейка TLS: `sni=` применяется к последней заготовке сразу, `rnd` и
+    // `dupsid` — к каждому запросу. Так в winws: `--dpi-desync-fake-tls-mod`
+    // меняет последний заданный фейк.
+    let mut sni = None;
+    for item in string_list(table, "fake-tls-mod", "")? {
+        let (name, value) = item
+            .split_once('=')
+            .map_or((item.as_str(), None), |(name, value)| {
+                (name, Some(value.to_owned()))
+            });
+        match name {
+            "none" => {}
+            "rnd" => desync.tls_mod.rnd = true,
+            "dupsid" => desync.tls_mod.dup_sid = true,
+            "sni" => sni = Some(value),
+            other => {
+                return Err(format!(
+                    "неизвестная правка фейка «{other}»: есть none, rnd, dupsid и sni=имя"
+                ));
+            }
+        }
+    }
+    if let Some(sni) = sni {
+        let sni = sni
+            .filter(|sni| !sni.is_empty() && sni.len() <= 63 && sni.is_ascii())
+            .ok_or_else(|| "sni= в fake-tls-mod: имя хоста из 1..=63 знаков ASCII".to_owned())?;
+        let fake = desync
+            .fake_tls
+            .last_mut()
+            .ok_or_else(|| "sni= в fake-tls-mod, а fake-tls не задан".to_owned())?;
+        crate::tlsfake::set_sni(fake, sni.as_bytes()).ok_or_else(|| {
+            "sni= в fake-tls-mod: последняя заготовка fake-tls — не ClientHello с именем".to_owned()
+        })?;
+    }
     // Позиции разреза — числа и маркеры запроса в одном списке.
     for item in string_list(table, "split-pos", "")? {
         if let Some(pos) = SplitPos::parse(&item) {
@@ -894,10 +930,19 @@ fn read_blob(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Список заготовок: файл относительно `base` или байты `0x…`; для TLS ещё
+/// `!` — встроенный фейк zapret.
 fn blobs(table: &Table, key: &str, base: &Path) -> Result<Vec<Vec<u8>>, String> {
     string_list(table, key, "")?
         .into_iter()
-        .map(|file| read_blob(&base.join(file), "фейк"))
+        .map(|spec| {
+            let what = format!("фейк {key}");
+            match spec.trim() {
+                "!" if key == "fake-tls" => Ok(crate::tlsfake::BUILTIN.to_vec()),
+                "!" => Err("«!» — встроенный фейк — есть только для TLS, в fake-tls".to_owned()),
+                spec => blob_spec(spec, base, &what),
+            }
+        })
         .collect()
 }
 

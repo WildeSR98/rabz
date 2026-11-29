@@ -242,6 +242,15 @@ impl QueueConfig {
     pub const SIZE_MAX: u32 = 33_554_432;
 }
 
+/// Правки заготовки фейка TLS на каждый запрос — часть `fake-tls-mod` zapret.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlsFakeMod {
+    /// `rnd`: случайные `random` и session id в ClientHello фейка.
+    pub rnd: bool,
+    /// `dupsid`: session id из ClientHello запроса — если той же длины.
+    pub dup_sid: bool,
+}
+
 /// Воздействие профиля: фейки перед запросом и разрез.
 ///
 /// По умолчанию — один фейк-копия запроса с TTL 7 без разреза.
@@ -257,6 +266,9 @@ pub struct DesyncConfig {
     /// Фейки по виду запроса; пусто — берётся `fake_blobs`, а если и его нет —
     /// умолчание zapret для этого вида.
     pub fake_tls: Vec<Vec<u8>>,
+    /// Правки последней заготовки `fake_tls` на каждый запрос; разовая правка
+    /// `sni=` применяется к заготовке ещё при загрузке стратегии.
+    pub tls_mod: TlsFakeMod,
     pub fake_http: Vec<Vec<u8>>,
     pub fake_unknown: Vec<Vec<u8>>,
     pub fake_quic: Vec<Vec<u8>>,
@@ -334,6 +346,7 @@ impl Default for DesyncConfig {
             split: false,
             fake_blobs: Vec::new(),
             fake_tls: Vec::new(),
+            tls_mod: TlsFakeMod::default(),
             fake_http: Vec::new(),
             fake_unknown: Vec::new(),
             fake_quic: Vec::new(),
