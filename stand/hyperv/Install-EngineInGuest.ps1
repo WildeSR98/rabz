@@ -1,6 +1,8 @@
 # Install-EngineInGuest.ps1 - put the engine, the strategy and the reference files into the guest.
 #
 # * rabz.exe comes from the host build (target\release) over the shared folder.
+# * WebProbe.ps1 (the request measurer of every check) and send-probe.ps1 go
+#   next to it in C:\rabz.
 # * Lists, fake blobs and the WinDivert files come from the zapret bundle that is
 #   installed on the host - the running winws.exe tells where it is - so the
 #   engine works with exactly what the original uses. The driver is verified
@@ -97,8 +99,10 @@ try {
     [IO.File]::WriteAllText("$stage\strategies\nine.toml", $strategyText, (New-Object Text.UTF8Encoding $false))
     [IO.File]::WriteAllText("$stage\strategies\autolist.toml", $autolistText, (New-Object Text.UTF8Encoding $false))
     [IO.File]::WriteAllText("$stage\rabz.toml", $settingsText, (New-Object Text.UTF8Encoding $false))
-    # The probe sender for Compare-Probes.ps1.
+    # The probe sender for Compare-Probes.ps1 and the request measurer for every
+    # check of the stand (the guest's curl may not know --write-out).
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Send-Probe.ps1') -Destination "$stage\send-probe.ps1" -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'WebProbe.ps1') -Destination "$stage\WebProbe.ps1" -Force
     $targets = Join-Path $Bundle 'utils\targets.txt'
     if (Test-Path -LiteralPath $targets) { Copy-Item -LiteralPath $targets -Destination "$stage\targets.txt" -Force }
     # Test datagrams (QUIC Initial with a ClientHello): every file of the folder.
@@ -121,6 +125,7 @@ $place = {
     Move-Item -LiteralPath "$stage\rabz.exe" -Destination "$dir\rabz.exe" -Force
     Move-Item -LiteralPath "$stage\rabz.toml" -Destination "$dir\rabz.toml" -Force
     Move-Item -LiteralPath "$stage\send-probe.ps1" -Destination "$dir\send-probe.ps1" -Force
+    Move-Item -LiteralPath "$stage\WebProbe.ps1" -Destination "$dir\WebProbe.ps1" -Force
     # The driver file is locked while the WinDivert driver stays loaded after a run.
     & sc.exe stop WinDivert | Out-Null
     foreach ($name in 'WinDivert.dll', 'WinDivert64.sys') {

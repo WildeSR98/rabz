@@ -5,9 +5,12 @@
 //! останавливается.
 //!
 //! Пробы делает системный `curl.exe` (HTTPS) и `ping.exe`; своих сетевых
-//! зависимостей у движка нет.
+//! зависимостей у движка нет. В curl 8.8.0 — а это системный curl Windows Server
+//! 2025 и Windows 11 24H2 первой сборки — итог пробы через `-w` обрывает
+//! HTTPS-запрос с кодом 43; такой curl распознаётся по первой же пробе и дальше
+//! работает без `-w`, по одному коду завершения.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,19 +123,37 @@ fn chars(text: &str) -> usize {
     text.chars().count()
 }
 
+/// Системный `curl.exe`, которым делаются пробы.
+struct Curl {
+    path: PathBuf,
+    /// Умеет ли этот curl печатать итог пробы через `-w`. В curl 8.8.0 — он в
+    /// Windows Server 2025 и в Windows 11 24H2 первой сборки — `-w` обрывает
+    /// каждый HTTPS-запрос с кодом 43, не дойдя до ответа (известная ошибка
+    /// curl № 13845, исправлена в следующих версиях). Такой curl распознаётся
+    /// по первой же пробе и дальше запускается без `-w`.
+    writeout: std::cell::Cell<bool>,
+}
+
+impl Curl {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            writeout: std::cell::Cell::new(true),
+        }
+    }
+}
+
 /// Проводит проверки и печатает таблицу.
 pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<(), String> {
     let names: Vec<String> = targets.iter().map(|target| target.name.clone()).collect();
     let mut rows: Vec<Row> = Vec::new();
+    let curl = Curl::new(settings.curl.clone());
+    let mut noted = false;
 
     if settings.baseline {
         output.line("проверка без движка ...");
-        let cells = probe_all(
-            &targets,
-            settings.attempts,
-            settings.timeout,
-            &settings.curl,
-        );
+        let cells = probe_all(&targets, settings.attempts, settings.timeout, &curl);
+        note_broken_writeout(&curl, &mut noted, output);
         rows.push(Row {
             label: "без движка".to_owned(),
             cells,
@@ -172,12 +193,8 @@ pub fn run(settings: Settings, targets: Vec<Target>, output: &Output) -> Result<
             .map_err(|error| error.to_string())?;
             // Драйвер ставится при первом вызове: даём ему время до первой пробы.
             std::thread::sleep(Duration::from_millis(700));
-            let cells = probe_all(
-                &targets,
-                settings.attempts,
-                settings.timeout,
-                &settings.curl,
-            );
+            let cells = probe_all(&targets, settings.attempts, settings.timeout, &curl);
+            note_broken_writeout(&curl, &mut noted, output);
             engine.request_stop();
             let outcome = engine.wait();
             let totals = outcome.totals();
@@ -253,7 +270,7 @@ fn table(names: &[String], rows: &[Row]) -> (Vec<String>, usize) {
 }
 
 /// Пробует каждую цель `attempts` раз подряд.
-fn probe_all(targets: &[Target], attempts: usize, timeout: u64, curl: &Path) -> Vec<Cell> {
+fn probe_all(targets: &[Target], attempts: usize, timeout: u64, curl: &Curl) -> Vec<Cell> {
     targets
         .iter()
         .map(|target| {
@@ -278,8 +295,40 @@ fn probe_all(targets: &[Target], attempts: usize, timeout: u64, curl: &Path) -> 
         .collect()
 }
 
+/// Говорит один раз, что этот curl не печатает итог пробы.
+fn note_broken_writeout(curl: &Curl, noted: &mut bool, output: &Output) {
+    if !curl.writeout.get() && !*noted {
+        *noted = true;
+        output.line(
+            "этот curl завершает HTTPS-запрос с -w кодом 43 (ошибка curl 8.8.0): время рукопожатия не измеряется",
+        );
+    }
+}
+
+/// Исход пробы с `-w`.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// curl оборвал запрос кодом 43: известная ошибка `-w`, а не ответ сети.
+    BrokenWriteout,
+    Unreachable,
+    /// Сервер ответил; внутри — время рукопожатия, если curl его назвал.
+    Reached(Option<u64>),
+}
+
+fn verdict(succeeded: bool, code: Option<i32>, stdout: &str) -> Verdict {
+    // Код 43 — «функции библиотеки передан неверный аргумент»: исправный curl
+    // так запрос не завершает.
+    if code == Some(43) {
+        return Verdict::BrokenWriteout;
+    }
+    match curl_result(succeeded, stdout) {
+        Some(reached) => Verdict::Reached(reached),
+        None => Verdict::Unreachable,
+    }
+}
+
 /// Одна проба: `Some(мс рукопожатия)` при успехе (`None` внутри — время неизвестно).
-pub fn probe(target: &Target, timeout: u64, curl: &Path) -> Option<Option<u64>> {
+fn probe(target: &Target, timeout: u64, curl: &Curl) -> Option<Option<u64>> {
     match &target.kind {
         TargetKind::Ping(host) => Command::new("ping.exe")
             .args(["-n", "1", "-w", "2000", host])
@@ -288,7 +337,10 @@ pub fn probe(target: &Target, timeout: u64, curl: &Path) -> Option<Option<u64>> 
             .filter(|output| output.status.success())
             .map(|_| None),
         TargetKind::Url(url) => {
-            let output = Command::new(curl)
+            if !curl.writeout.get() {
+                return plain(url, timeout, curl);
+            }
+            let output = Command::new(&curl.path)
                 .args([
                     "-s".to_owned(),
                     "-o".to_owned(),
@@ -301,12 +353,31 @@ pub fn probe(target: &Target, timeout: u64, curl: &Path) -> Option<Option<u64>> 
                 ])
                 .output()
                 .ok()?;
-            curl_result(
+            match verdict(
                 output.status.success(),
+                output.status.code(),
                 &String::from_utf8_lossy(&output.stdout),
-            )
+            ) {
+                Verdict::BrokenWriteout => {
+                    curl.writeout.set(false);
+                    plain(url, timeout, curl)
+                }
+                Verdict::Unreachable => None,
+                Verdict::Reached(ms) => Some(ms),
+            }
         }
     }
+}
+
+/// Проба без `-w`: цель доступна, если curl завершился успешно, — сервер ответил
+/// любым кодом. Время рукопожатия остаётся неизвестным.
+fn plain(url: &str, timeout: u64, curl: &Curl) -> Option<Option<u64>> {
+    let status = Command::new(&curl.path)
+        .args(["-s", "-o", "NUL", "-m", &timeout.to_string(), url])
+        .output()
+        .ok()?
+        .status;
+    status.success().then_some(None)
 }
 
 /// Разбирает ответ `curl -w "%{http_code} %{time_appconnect}"`: цель доступна,
@@ -405,5 +476,28 @@ mod tests {
         assert_eq!(curl_result(true, "000 0.000000\n"), None);
         assert_eq!(curl_result(false, "000 0.000000\n"), None);
         assert_eq!(curl_result(true, "garbage"), None);
+    }
+
+    #[test]
+    fn curl_without_writeout_is_recognised_by_its_error() {
+        // Код 43 у curl с -w — ошибка самого curl (8.8.0), а не блокировка: проба
+        // повторяется без -w. Остальные исходы читаются как раньше.
+        assert_eq!(
+            verdict(false, Some(43), "000 0.000000\n"),
+            Verdict::BrokenWriteout
+        );
+        assert_eq!(
+            verdict(false, Some(28), "000 0.000000\n"),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            verdict(false, Some(35), "000 0.000000\n"),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            verdict(true, Some(0), "200 0.150000\n"),
+            Verdict::Reached(Some(150))
+        );
+        assert_eq!(verdict(false, None, ""), Verdict::Unreachable);
     }
 }

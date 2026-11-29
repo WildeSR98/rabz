@@ -98,9 +98,11 @@ $service = {
     }
     Start-Sleep -Seconds 4
     $log += "status: $((& .\rabz.exe status 2>&1) -join ' ')"
+    # Measured by the stand's WebProbe.ps1: the guest's curl may not know --write-out.
+    . C:\rabz\WebProbe.ps1
     foreach ($i in 1..2) {
-        $out = & curl.exe -s -o NUL -m 10 -w '%{http_code} tls=%{time_appconnect}s' https://www.youtube.com 2>&1
-        $log += "through the service: exit $LASTEXITCODE $($out -join ' ')"
+        $p = Get-WebProbe -Url https://www.youtube.com -TimeoutSec 10
+        $log += "through the service: exit $($p.Exit) $($p.Code) tls=$($p.TlsMs)ms"
     }
     $log += "service command line: " + ((Get-CimInstance Win32_Service -Filter "Name='rabz'" | ForEach-Object { $_.PathName }) -join '')
     # The real update while the service runs: files change, the service restarts.
@@ -110,8 +112,8 @@ $service = {
         $log += $out | ForEach-Object { "    $_" }
         Start-Sleep -Seconds 4
         $log += "status after update: $((& .\rabz.exe status 2>&1) -join ' ')"
-        $out = & curl.exe -s -o NUL -m 10 -w '%{http_code} tls=%{time_appconnect}s' https://www.youtube.com 2>&1
-        $log += "through the restarted service: exit $LASTEXITCODE $($out -join ' ')"
+        $p = Get-WebProbe -Url https://www.youtube.com -TimeoutSec 10
+        $log += "through the restarted service: exit $($p.Exit) $($p.Code) tls=$($p.TlsMs)ms"
         $log += "lists after update:"
         $log += Get-ChildItem -LiteralPath .\lists -File | Sort-Object Name |
             ForEach-Object { "    {0,-28} {1,8}" -f $_.Name, $_.Length }

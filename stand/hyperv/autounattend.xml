@@ -9,16 +9,20 @@
     * задаёт встроенному Administrator временный пароль — серверная установка
       требует его при первом входе в систему; больше он нигде не нужен;
     * создаёт локальную учётную запись Admin со временным паролем и входит ею автоматически;
-    * первой же командой после входа сбрасывает пароль Admin в пустой — напрямую
-      пустой пароль задать нельзя: такую учётную запись Windows помечает
-      «сменить пароль при первом входе» и не пускает;
+    * первой же командой после входа отключает требование сложности пароля, а второй
+      сбрасывает пароль Admin в пустой — напрямую пустой пароль задать нельзя: такую
+      учётную запись Windows помечает «сменить пароль при первом входе» и не пускает.
+      Без первой команды вторая на серверной редакции отклоняется с ошибкой 2245:
+      сложность пароля здесь включена по умолчанию, на клиентской Windows — нет;
     * включает удалённый рабочий стол без NLA и открывает его в брандмауэре;
     * разрешает сетевой вход с пустым паролем — иначе RDP и общая папка не работают;
     * расшаривает папку C:\Share, переводит сеть в «частную», отключает спящий режим и гибернацию.
 
-  Оценочная версия работает 180 дней с установки и продлевается командой
-  slmgr /rearm до пяти раз. Язык системы en-US, раскладки en-US и ru-RU,
-  часовой пояс — московский.
+  Оценочная версия работает 180 дней с момента активации, а не установки: до
+  активации система находится в 10-дневном начальном льготном периоде и по его
+  истечении выключается каждый час. Активацию встроенным ключом (slmgr /ato)
+  делает монитор установки Wait-Install.ps1. Язык системы en-US, раскладки
+  en-US и ru-RU, часовой пояс — московский.
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
@@ -172,27 +176,33 @@
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
+          <Description>Turn off the password complexity requirement: Windows Server enables it by default and rejects a blank password</Description>
+          <!-- Требование сложности выключается только через локальную политику: выгрузить, поправить, применить. -->
+          <CommandLine>cmd.exe /c powershell.exe -NoProfile -Command "secedit /export /cfg $env:TEMP\secpol.cfg | Out-Null; (Get-Content $env:TEMP\secpol.cfg) -replace 'PasswordComplexity\s*=\s*\d', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 0' | Set-Content $env:TEMP\secpol.cfg; secedit /configure /db $env:windir\security\local.sdb /cfg $env:TEMP\secpol.cfg | Out-Null"</CommandLine>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
           <Description>Make the Admin password blank and permanent</Description>
           <!-- wmic в Windows Server 2025 нет: срок действия пароля снимает PowerShell. -->
           <CommandLine>cmd.exe /c net user Admin "" &amp; net user Admin /logonpasswordchg:no &amp; powershell.exe -NoProfile -Command "Set-LocalUser -Name Admin -PasswordNeverExpires $true"</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
-          <Order>2</Order>
+          <Order>3</Order>
           <Description>Autologon without a password on later boots</Description>
           <CommandLine>cmd.exe /c reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultUserName /t REG_SZ /d Admin /f &amp; reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultPassword /t REG_SZ /d "" /f &amp; reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 1 /f</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
-          <Order>3</Order>
+          <Order>4</Order>
           <Description>Create the exchange folder</Description>
           <CommandLine>cmd.exe /c md C:\Share</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
-          <Order>4</Order>
+          <Order>5</Order>
           <Description>Share the exchange folder with Everyone</Description>
           <CommandLine>cmd.exe /c net share Share=C:\Share /grant:Everyone,FULL &amp; icacls C:\Share /grant "*S-1-1-0:(OI)(CI)F"</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
-          <Order>5</Order>
+          <Order>6</Order>
           <Description>Open file sharing in Windows Firewall and mark the network private</Description>
           <CommandLine>cmd.exe /c netsh advfirewall firewall set rule group="File and Printer Sharing" new enable=Yes &amp; powershell.exe -NoProfile -Command "Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private"</CommandLine>
         </SynchronousCommand>

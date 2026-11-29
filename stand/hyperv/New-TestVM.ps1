@@ -3,12 +3,17 @@
 # Usage:
 #   powershell -File New-TestVM.ps1      # create and start the installation
 #   powershell -File Remove-TestVM.ps1   # delete the VM and all its files, to start over
-#   powershell -File New-TestVM.ps1 -VmName WinDivert-New -Root E:\VMs\TestWinDivertNew
+#   powershell -File New-TestVM.ps1 -VmName WinDivert-New -Root E:\VMs\TestWinDivertFresh
 #                                        # build under another name while the old VM still works
 #
-# The image is Windows Server 2025 Standard Evaluation (Desktop Experience): the
-# evaluation runs 180 days and can be rearmed five times. The earlier Windows 10
-# LTSC 2021 Evaluation image expired and shut the VM down every hour.
+# The image is Windows Server 2025 Standard Evaluation (Desktop Experience). The
+# evaluation runs 180 days from the activation, not from the installation:
+# Wait-Install.ps1 activates it at the end. The earlier Windows 10 LTSC 2021
+# Evaluation image had expired and shut the VM down every hour.
+#
+# The machine of the stand lives in E:\VMs\TestWinDivertNew: it was built under
+# the name WinDivert-New on 29.11.2026, while the LTSC machine still existed,
+# and renamed after its checks.
 #
 # Secure Boot is off: the host's trust base rejects the image's boot loader
 # ("The boot loader failed") - as it did with the LTSC 2021 image before. The
@@ -20,7 +25,7 @@
 
 param(
     [string]$VmName = 'WinDivert-Test',
-    [string]$Root = 'E:\VMs\TestWinDivert',
+    [string]$Root = 'E:\VMs\TestWinDivertNew',
     [string]$Iso = 'E:\VMs\ISO\26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso',
     [string]$Answer = 'E:\VMs\ISO\unattend\unattend.iso',
     [ValidateSet('On', 'Off')][string]$SecureBoot = 'Off',

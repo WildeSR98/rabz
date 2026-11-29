@@ -1,4 +1,4 @@
-# Remove-TestVM.ps1 - delete the WinDivert-Test VM and everything under E:\VMs\TestWinDivert.
+# Remove-TestVM.ps1 - delete the WinDivert-Test VM and everything under E:\VMs\TestWinDivertNew.
 #
 # Checkpoints go too. Nothing outside the VM's own folder is touched: if the VM
 # keeps any file elsewhere, the script refuses. A VM built under another name
@@ -6,13 +6,16 @@
 
 param(
     [string]$VmName = 'WinDivert-Test',
-    [string]$Root = 'E:\VMs\TestWinDivert'
+    [string]$Root = 'E:\VMs\TestWinDivertNew'
 )
 
 $ErrorActionPreference = 'Stop'
 
 $vmName = $VmName
 $root   = $Root
+
+# Checked before anything is deleted: only the stand's own folders are cleaned.
+if ($root -notlike 'E:\VMs\TestWinDivert*') { throw "Refusing to clean unexpected folder $root" }
 
 $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
 if ($vm) {
@@ -25,8 +28,7 @@ if ($vm) {
     "removed VM $vmName"
 }
 
-if ($root -notlike 'E:\VMs\TestWinDivert*') { throw "Refusing to clean unexpected folder $root" }
 if (Test-Path -LiteralPath $root) {
-    Get-ChildItem -LiteralPath $root -Force | Remove-Item -Recurse -Force
+    Remove-Item -LiteralPath $root -Recurse -Force
 }
 "cleaned $root"

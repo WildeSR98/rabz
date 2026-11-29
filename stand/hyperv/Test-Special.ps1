@@ -44,17 +44,17 @@ if ($Check -eq 'mtu') {
 
 $measure = {
     param($a)
+    . C:\rabz\WebProbe.ps1
     foreach ($url in $a.urls) {
         $ok = 0
         $codes = @()
         $tls = @()
         for ($i = 0; $i -lt $a.n; $i++) {
-            $out = & curl.exe -s -o NUL -m 10 -w '%{http_code} %{time_appconnect}' $url 2>&1
-            $p = "$out" -split ' '
-            $codes += $p[0]
-            if ($LASTEXITCODE -eq 0 -and $p[0] -match '^[23]') { $ok++; $tls += [double]::Parse($p[1], [Globalization.CultureInfo]::InvariantCulture) }
+            $p = Get-WebProbe -Url $url -TimeoutSec 10
+            $codes += $p.Code
+            if ($p.Exit -eq 0 -and "$($p.Code)" -match '^[23]') { $ok++; if ($null -ne $p.TlsMs) { $tls += $p.TlsMs } }
         }
-        "{0,-30} {1}/{2}  [{3}]  tls {4}" -f $url, $ok, $a.n, ($codes -join ' '), (($tls | ForEach-Object { [int]($_ * 1000) }) -join ' ')
+        "{0,-30} {1}/{2}  [{3}]  tls {4}" -f $url, $ok, $a.n, ($codes -join ' '), ($tls -join ' ')
     }
 }
 $urls = if ($Check -eq 'http') { @('http://discord.com', 'http://www.youtube.com', 'http://example.com') } else { @('https://www.youtube.com', 'https://discord.com', 'https://example.com') }

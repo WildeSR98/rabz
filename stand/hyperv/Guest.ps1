@@ -102,25 +102,22 @@ function Show-Totals {
 }
 
 # HTTPS GET of each URL from the guest: HTTP code, timings, curl's exit code.
+# Measured by WebProbe.ps1 - the copy next to the engine, put there by
+# Install-EngineInGuest.ps1: curl's --write-out is not used (see that file).
 function Probe {
     param([string[]]$Urls, [int]$TimeoutSec = 10)
     In-Guest {
         param($a)
-        foreach ($url in $a.urls) {
-            $out = & curl.exe -s -o NUL -m $a.timeout `
-                -w '%{http_code} connect=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s' $url 2>&1
-            "{0,-30} curl exit {1}  {2}" -f $url, $LASTEXITCODE, ($out -join ' ')
-        }
+        . C:\rabz\WebProbe.ps1
+        foreach ($url in $a.urls) { Format-WebProbe (Get-WebProbe -Url $url -TimeoutSec $a.timeout) }
     } @{ urls = $Urls; timeout = $TimeoutSec }
 }
 
 function Speed {
     In-Guest {
-        $out = & curl.exe -s -o NUL -m 120 -w '%{speed_download} %{time_total} %{http_code}' `
-            'https://speed.cloudflare.com/__down?bytes=25000000' 2>&1
-        $parts = "$out" -split ' '
-        "download 25 MB: {0:N1} Mbit/s in {1} s (HTTP {2}, curl exit {3})" -f `
-            (([double]$parts[0] * 8) / 1e6), $parts[1], $parts[2], $LASTEXITCODE
+        . C:\rabz\WebProbe.ps1
+        $p = Get-WebProbe -Url 'https://speed.cloudflare.com/__down?bytes=25000000' -TimeoutSec 120
+        "download 25 MB: {0:N1} Mbit/s in {1:0.0} s (HTTP {2}, curl exit {3})" -f $p.MbitS, ($p.TotalMs / 1000), $p.Code, $p.Exit
     }
 }
 

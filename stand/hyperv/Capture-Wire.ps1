@@ -49,8 +49,9 @@ try {
             foreach ($url in $Listed) {
                 In-Guest {
                     param($a)
-                    $out = & curl.exe -s -o NUL -m 10 -w '%{http_code} ip=%{remote_ip} tls=%{time_appconnect}s' $a.url 2>&1
-                    "{0,-26} exit {1}  {2}" -f $a.url, $LASTEXITCODE, ($out -join ' ')
+                    . C:\rabz\WebProbe.ps1
+                    $p = Get-WebProbe -Url $a.url -TimeoutSec 10
+                    "{0,-26} exit {1}  {2:000} ip={3} tls={4}ms" -f $a.url, $p.Exit, $p.Code, $p.Ip, $p.TlsMs
                 } @{ url = $url } | ForEach-Object { "  $_" }
             }
         }

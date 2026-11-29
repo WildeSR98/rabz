@@ -51,7 +51,8 @@ rabz — движок обхода DPI
                            уровень журнала (по умолчанию info: запуск, автолист, итог; debug — ещё
                            строка состояния каждые 5 секунд)
 
-Один профиль без файла (листы можно указывать несколько раз — записи объединяются):
+Один профиль без файла (листы можно указывать несколько раз — записи объединяются;
+ключи профиля сильнее стратегии из rabz.toml, а с явным --strategy их сочетать нельзя):
   --hostlist FILE          хостлист в формате запрета
   --ipset FILE             ипсет в формате запрета
   --tcp-ports 80,443       порты назначения TCP (по умолчанию 443)
@@ -349,30 +350,39 @@ struct Setup {
     /// Папка листов движка; `None` — `lists` от `base` стратегии.
     lists: Option<PathBuf>,
     level: Level,
+    /// Стратегия из файла настроек, которую заменяют параметры профиля в ключах.
+    replaced: Option<PathBuf>,
 }
 
 /// Читает файл настроек и накладывает на него ключи запуска.
 fn setup(opts: &Options) -> Result<Setup, String> {
     let settings = Settings::find(opts.settings.as_deref())?;
+    // Параметры профиля в командной строке — тоже ключи, и они сильнее файла:
+    // стратегия из rabz.toml тогда не берётся.
+    let replaced = match (&opts.strategy, &settings.strategy) {
+        (None, Some(from_file)) if opts.single_profile() => Some(from_file.clone()),
+        _ => None,
+    };
     Ok(Setup {
         strategy: opts.strategy.clone().or_else(|| settings.strategy.clone()),
         lists: opts.lists.clone().or_else(|| settings.lists.clone()),
         level: opts.log_level.unwrap_or(settings.level),
         settings,
+        replaced,
     })
 }
 
 /// Стратегия из файла или из параметров одного профиля.
 fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
     let setup = setup(opts)?;
-    if let Some(path) = &setup.strategy {
+    if let Some(path) = setup.strategy.clone().filter(|_| setup.replaced.is_none()) {
         if opts.single_profile() {
             return Err(
                 "--strategy нельзя смешивать с параметрами профиля: задайте профили в файле"
                     .to_owned(),
             );
         }
-        let strategy = Strategy::load(path, setup.lists.as_deref())?;
+        let strategy = Strategy::load(&path, setup.lists.as_deref())?;
         let cfg = Config {
             capture: strategy.capture(),
             ..opts.cfg.clone()
@@ -593,6 +603,12 @@ fn cmd_run(args: &[String]) -> u8 {
     if !ctrl_c.is_installed() {
         output.line("Ctrl+C не перехватывается: остановка — закрытием окна.");
     }
+    if let Some(path) = &setup.replaced {
+        output.line(format!(
+            "Профиль задан ключами: стратегия {} из файла настроек не используется.",
+            path.display()
+        ));
+    }
     let duration = (opts.duration_secs > 0).then(|| Duration::from_secs(opts.duration_secs));
     let stop = Arc::new(rabz::console::stop_requested);
     match rabz::app::drive(strategy, cfg, autolist, output, duration, stop) {
@@ -768,6 +784,12 @@ fn cmd_install(args: &[String]) -> u8 {
         Ok(loaded) => loaded,
         Err(message) => return fail(&message),
     };
+    // Профиль ключами службу не запускает: службе передаются только файлы.
+    if setup.replaced.is_some() {
+        return fail(
+            "для службы нужна стратегия из файла (--strategy ФАЙЛ или strategy в rabz.toml): профиль ключами службе не передать",
+        );
+    }
     let Some(from_settings) = &setup.strategy else {
         return fail("для службы нужна стратегия: --strategy ФАЙЛ или strategy в rabz.toml");
     };
@@ -981,6 +1003,7 @@ mod tests {
             strategy: None,
             lists: None,
             level: Level::Info,
+            replaced: None,
         };
         assert_eq!(
             home_dir(&bare, &dir.join("strategies").join("s.toml")),
@@ -990,5 +1013,44 @@ mod tests {
         // Неизвестный уровень журнала — ошибка с подсказкой.
         assert!(parse_options(&[arg("--log-level"), arg("trace")]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_keys_replace_the_file_strategy() {
+        let dir = std::env::temp_dir().join(format!("rabz-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rabz.toml");
+        // Стратегии из файла нет на диске: пока её заменяют ключи, она и не читается.
+        std::fs::write(&file, "strategy = 'from-file.toml'\nlog = \"debug\"\n").unwrap();
+        let settings = arg(file.to_str().unwrap());
+        let hosts = dir.join("hosts.txt");
+        std::fs::write(&hosts, "example.com\n").unwrap();
+        let list = arg(hosts.to_str().unwrap());
+
+        // Параметры профиля в ключах: файл даёт только то, чего ключи не задают.
+        let opts = parse_options(&[
+            arg("--settings"),
+            settings.clone(),
+            arg("--hostlist"),
+            list.clone(),
+        ])
+        .unwrap();
+        let (strategy, _, chosen) = load_strategy(&opts).unwrap();
+        assert_eq!(strategy.name, "командная строка");
+        assert_eq!(chosen.replaced, Some(dir.join("from-file.toml")));
+        assert_eq!(chosen.level, Level::Debug);
+
+        // Ни ключей профиля, ни --strategy: стратегия из файла читается как обычно.
+        let opts = parse_options(&[arg("--settings"), settings.clone()]).unwrap();
+        let chosen = setup(&opts).unwrap();
+        assert_eq!(chosen.replaced, None);
+        assert_eq!(chosen.strategy, Some(dir.join("from-file.toml")));
+
+        // Явный --strategy с параметрами профиля — по-прежнему ошибка.
+        let opts =
+            parse_options(&[arg("--strategy"), arg("flag.toml"), arg("--hostlist"), list]).unwrap();
+        let error = load_strategy(&opts).err().unwrap_or_default();
+        assert!(error.contains("--strategy нельзя смешивать с параметрами профиля"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

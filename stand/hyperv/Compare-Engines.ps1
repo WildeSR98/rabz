@@ -48,23 +48,23 @@ if (Test-EngineAlive) { Stop-Engine | Out-Null }
 Write-RunCmd
 
 # Every attempt ends in a record: success, TLS time, the server's address.
+# Measured by WebProbe.ps1: the guest's copy next to the engine, the repository's
+# one on the host. curl's --write-out is not used: in the guest's curl 8.8.0 it
+# breaks every HTTPS request.
 $measure = {
     param($a)
-    $culture = [Globalization.CultureInfo]::InvariantCulture
+    . $a.lib
     foreach ($url in $a.urls) {
         $attempts = @()
         for ($i = 0; $i -lt $a.attempts; $i++) {
-            $out = & curl.exe -s -o NUL -m $a.timeout `
-                -w '%{http_code} %{time_appconnect} %{remote_ip} %{size_download} %{speed_download}' $url 2>&1
-            $exit = $LASTEXITCODE
-            $p = "$out" -split ' '
+            $p = Get-WebProbe -Url $url -TimeoutSec $a.timeout
             $attempts += [pscustomobject]@{
-                Ok      = ($exit -eq 0 -and $p[0] -match '^[23]')
-                Code    = $p[0]
-                Tls     = [double]::Parse($p[1], $culture)
-                Ip      = $p[2]
-                MBytes  = [double]::Parse($p[3], $culture) / 1MB
-                MbitS   = ([double]::Parse($p[4], $culture) * 8) / 1e6
+                Ok      = ($p.Exit -eq 0 -and "$($p.Code)" -match '^[23]')
+                Code    = $p.Code
+                Tls     = $p.TlsMs / 1000
+                Ip      = $p.Ip
+                MBytes  = $p.Bytes / 1MB
+                MbitS   = $p.MbitS
             }
         }
         [pscustomobject]@{ Url = $url; Host = ([uri]$url).Host; Attempts = $attempts }
@@ -72,12 +72,12 @@ $measure = {
 }
 
 function Measure-Here([string[]]$Urls, [int]$Attempts, [int]$Timeout) {
-    @(& $measure @{ urls = $Urls; attempts = $Attempts; timeout = $Timeout })
+    @(& $measure @{ urls = $Urls; attempts = $Attempts; timeout = $Timeout; lib = (Join-Path $PSScriptRoot 'WebProbe.ps1') })
 }
 
 function Measure-Guest([string[]]$Urls, [int]$Attempts, [int]$Timeout) {
     @(Invoke-Command -VMName $VmName -Credential $GuestCredential -ScriptBlock $measure `
-        -ArgumentList (,@{ urls = $Urls; attempts = $Attempts; timeout = $Timeout }))
+        -ArgumentList (,@{ urls = $Urls; attempts = $Attempts; timeout = $Timeout; lib = 'C:\rabz\WebProbe.ps1' }))
 }
 
 # One measurement of a column: the host as is, the guest without the engine,

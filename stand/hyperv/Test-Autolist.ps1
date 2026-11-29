@@ -34,21 +34,23 @@ param(
 . (Join-Path $PSScriptRoot 'Guest.ps1')
 Write-RunCmd
 
-# One HTTPS request: exit code, HTTP code, TLS time.
+# One HTTPS request: exit code, HTTP code, the server's address, timings (WebProbe.ps1).
 function Once([string]$Url, [int]$Timeout) {
     (In-Guest {
         param($a)
-        $out = & curl.exe -s -o NUL -m $a.timeout -w '%{http_code} ip=%{remote_ip} tls=%{time_appconnect}s total=%{time_total}s' $a.url 2>&1
-        "{0}  exit {1}  {2}" -f $a.url, $LASTEXITCODE, ($out -join ' ')
+        . C:\rabz\WebProbe.ps1
+        $p = Get-WebProbe -Url $a.url -TimeoutSec $a.timeout
+        "{0}  exit {1}  {2:000} ip={3} tls={4}ms total={5}ms" -f $a.url, $p.Exit, $p.Code, $p.Ip, $p.TlsMs, $p.TotalMs
     } @{ url = $Url; timeout = $Timeout }) -join ' '
 }
 
 function Attempts([string]$Url, [int]$Count, [int]$Timeout) {
     In-Guest {
         param($a)
+        . C:\rabz\WebProbe.ps1
         for ($i = 0; $i -lt $a.n; $i++) {
-            $out = & curl.exe -s -o NUL -m $a.timeout -w '%{http_code} ip=%{remote_ip} tls=%{time_appconnect}s total=%{time_total}s' $a.url 2>&1
-            "{0}  attempt {1}  exit {2}  {3}" -f $a.url, ($i + 1), $LASTEXITCODE, ($out -join ' ')
+            $p = Get-WebProbe -Url $a.url -TimeoutSec $a.timeout
+            "{0}  attempt {1}  exit {2}  {3:000} ip={4} tls={5}ms total={6}ms" -f $a.url, ($i + 1), $p.Exit, $p.Code, $p.Ip, $p.TlsMs, $p.TotalMs
         }
     } @{ url = $Url; n = $Count; timeout = $Timeout } | ForEach-Object { "  $_" }
 }
