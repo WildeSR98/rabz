@@ -549,14 +549,16 @@ pub fn fill_pattern(out: &mut [u8], pattern: &[u8]) {
     }
 }
 
-/// Позиция разреза для [`fakedsplit`]: первый подходящий маркер списка, иначе
-/// после второго байта — умолчание zapret2.
-fn fakedsplit_position(request: &[u8], kind: L7, args: &Args) -> usize {
-    args.positions
-        .iter()
-        .filter_map(|&pos| resolve_marker(request, kind, pos))
-        .find(|&at| at < request.len())
-        .unwrap_or(2)
+/// Позиция разреза для [`fakedsplit`]: первый маркер списка, без `pos` — после
+/// второго байта. `resolve_pos` в zapret2 читает одно место, а не список, и
+/// неразрешённый маркер значит, что разреза нет. `None` — маркер не нашёлся.
+fn fakedsplit_position(request: &[u8], kind: L7, args: &Args) -> Option<usize> {
+    let first = args
+        .positions
+        .first()
+        .copied()
+        .unwrap_or_else(|| SplitPos::after(2));
+    resolve_marker(request, kind, first)
 }
 
 /// Режим `fakedsplit`: разрез в одной позиции, а вокруг каждой части — фейки
@@ -567,7 +569,8 @@ fn fakedsplit_position(request: &[u8], kind: L7, args: &Args) -> usize {
 ///
 /// `pattern` — шаблон, развёрнутый на длину запроса ([`fill_pattern`]).
 ///
-/// Возвращает число элементов; `None` — запрос пуст или шаблон другого размера.
+/// Возвращает число элементов; `None` — запрос пуст, маркер не нашёлся или
+/// шаблон другого размера: тогда разреза нет, запрос проходит как есть.
 #[allow(clippy::too_many_arguments)]
 pub fn fakedsplit<'a>(
     request: &'a [u8],
@@ -583,18 +586,9 @@ pub fn fakedsplit<'a>(
     if request.is_empty() || pattern.len() != request.len() {
         return None;
     }
-    let at = fakedsplit_position(request, kind, args);
+    let at = fakedsplit_position(request, kind, args)?;
     let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
-    // Целиком, без разреза: один запрос.
-    let count = if at >= request.len() {
-        parts[0] = Rewrite {
-            payload: Some(request),
-            ..Rewrite::default()
-        };
-        1
-    } else {
-        split_at(request, origin, args, header_len, mss, &[at], &mut parts)?
-    };
+    let count = split_at(request, origin, args, header_len, mss, &[at], &mut parts)?;
     let mut written = 0;
     let mut put = |rewrite: Rewrite<'a>, repeats: u8, fake: bool| {
         out[written] = Segment {
@@ -654,7 +648,7 @@ pub fn has_fastopen(pkt: &Packet<'_>) -> bool {
 const TLD: [&str; 6] = ["com", "org", "net", "edu", "gov", "biz"];
 
 fn letter(rng: &mut Rng) -> u8 {
-    b'a' + (rng.next_u64() % u64::from(b'z' - b'a')) as u8
+    b'a' + (rng.next_u64() % 26) as u8
 }
 
 fn alnum(rng: &mut Rng) -> u8 {
@@ -721,10 +715,20 @@ pub fn fake_host<'a>(
 pub const HOSTFAKESPLIT_SEGMENTS: usize = 6;
 
 /// Имя хоста в запросе: смещение и длина. `None` — имени нет.
+///
+/// Имя может заканчиваться последним байтом запроса, поэтому конец берётся
+/// как «последний байт имени плюс один» — у оригинала `host,endhost-1`.
 pub fn host_span(request: &[u8], kind: L7) -> Option<(usize, usize)> {
     let at = resolve_marker(request, kind, SplitPos::at(Marker::Host))?;
-    let end = resolve_marker(request, kind, SplitPos::at(Marker::EndHost))?;
-    Some((at, end - at))
+    let last = resolve_marker(
+        request,
+        kind,
+        SplitPos {
+            marker: Some(Marker::EndHost),
+            offset: -1,
+        },
+    )?;
+    Some((at, last + 1 - at))
 }
 
 /// Режим `hostfakesplit`: запрос режется на начало, имя хоста и хвост, а имя
@@ -1546,11 +1550,12 @@ mod tests {
             // Берётся первый маркер списка: разрез после первого байта.
             assert_eq!(segments[1].rewrite.payload.unwrap().len(), 1);
             assert_eq!(segments[4].rewrite.payload, Some(&payload[1..]));
-            // Первый маркер не нашёлся — берётся следующий.
+            // Первый маркер не нашёлся — разреза нет: у оригинала `resolve_pos`
+            // читает одно место, а не список, и не подставляет следующее.
             let cfg = action(ActionKind::Fakedsplit, |a| {
                 a.args.positions = vec![SplitPos::at(Marker::Sld), SplitPos::after(10)];
             });
-            assert_eq!(
+            assert!(
                 fakedsplit(
                     &payload,
                     700,
@@ -1560,33 +1565,34 @@ mod tests {
                     40,
                     None,
                     &mut segments
-                ),
-                Some(6)
+                )
+                .is_none()
             );
-            assert_eq!(segments[1].rewrite.payload.unwrap().len(), 10);
         }
 
-        // Без позиций — после второго байта; запрос в один байт не режется: фейк, запрос, фейк.
+        // Без позиций — после второго байта; запрос короче не режется вовсе —
+        // «cannot resolve pos» у оригинала: ни фейков, ни разреза.
         {
             let mut segments = [Segment::default(); FAKEDSPLIT_SEGMENTS];
             let cfg = Action::new(ActionKind::Fakedsplit);
-            let two = [0x16u8, 0x03];
+            let three = [0x16u8, 0x03, 0x01];
             assert_eq!(
                 fakedsplit(
-                    &two,
+                    &three,
                     700,
                     L7::Unknown,
                     &cfg,
-                    &[0, 0],
+                    &[0, 0, 0],
                     40,
                     None,
                     &mut segments
                 ),
-                Some(3)
+                Some(6)
             );
             assert_eq!(segments[1].rewrite.payload.unwrap().len(), 2);
+            assert_eq!(segments[4].rewrite.payload.unwrap().len(), 1);
             let single = [0x16u8];
-            assert_eq!(
+            assert!(
                 fakedsplit(
                     &single,
                     700,
@@ -1596,13 +1602,23 @@ mod tests {
                     40,
                     None,
                     &mut segments
-                ),
-                Some(3)
+                )
+                .is_none()
             );
-            assert_eq!(segments[0].rewrite.payload, Some(&[0x55][..]));
-            assert_eq!(segments[1].rewrite.payload, Some(&[0x16][..]));
-            assert!(!segments[1].fake);
-            assert_eq!(segments[2].rewrite.payload, Some(&[0x55][..]));
+            let two = [0x16u8, 0x03];
+            assert!(
+                fakedsplit(
+                    &two,
+                    700,
+                    L7::Unknown,
+                    &cfg,
+                    &[0x55, 0x56],
+                    40,
+                    None,
+                    &mut segments
+                )
+                .is_none()
+            );
             // Шаблон другого размера — не режется; длинный запрос режется как любой другой.
             assert!(
                 fakedsplit(

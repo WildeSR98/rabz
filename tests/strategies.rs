@@ -321,12 +321,14 @@ fn alt_fakes_split_with_the_builtin_client_hello() {
     let youtube = profile(&strategy, "Youtube");
     assert_eq!(kinds(youtube), [ActionKind::Fake, ActionKind::Fakedsplit]);
     let fake = &youtube.actions[0];
-    // Встроенный ClientHello с заменённым именем: «www.microsoft.com» → «www.google.com».
+    // Встроенный ClientHello с заменённым именем: «www.microsoft.com» → «www.google.com»;
+    // запись читается целиком — её длина в заголовке тоже уменьшилась (снимок ALT: 677 байт).
     assert_eq!(fake.args.blobs.len(), 1);
     assert_eq!(
-        rabz::packet::tls::handshake_sni(&fake.args.blobs[0][5..]),
+        rabz::packet::tls::client_hello_sni(&fake.args.blobs[0]),
         Some(b"www.google.com".as_slice())
     );
+    assert_eq!(fake.args.blobs[0].len(), 677);
     assert!(fake.args.tls_mod.rnd && fake.args.tls_mod.dup_sid);
     assert_eq!(fake.standard.repeats, 6);
     assert_eq!(fake.standard.tcp_ts, Some(-600_000));

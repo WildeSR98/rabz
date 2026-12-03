@@ -760,11 +760,11 @@ fake-len = 4
     assert_eq!(first.args.blobs.len(), 2);
     assert_eq!(first.args.blobs[0], [0, 0, 0, 0]);
     // Встроенный фейк с новым именем: «www.microsoft.com» (17) → «www.google.com» (14).
-    // Длина записи в заголовке остаётся прежней — так делает tls_mod zapret2.
+    // Все поля длины следуют за именем — так делает tls_mod zapret2 (снимок ALT: `16 03 01 02 a0`).
     let fake = &first.args.blobs[1];
     assert_eq!(fake.len(), crate::tlsfake::BUILTIN.len() - 3);
     assert_eq!(fake[..3], crate::tlsfake::BUILTIN[..3]);
-    assert_eq!(fake[3..5], crate::tlsfake::BUILTIN[3..5]);
+    assert_eq!(&fake[3..5], &[0x02, 0xa0], "длина записи: 672 = 677 − 5");
     assert_eq!(fake[5], 1, "рукопожатие");
     assert_eq!(
         crate::packet::tls::client_hello_sni(fake).unwrap(),

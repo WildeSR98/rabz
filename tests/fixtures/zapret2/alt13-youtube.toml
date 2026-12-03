@@ -1,0 +1,165 @@
+# ALT13 · Youtube: разрез по имени с midhost=midsld-1
+# Снимок оригинала: сборка zapret-discord-youtube 2.0.0, winws2.exe v1.0.7, гость стенда.
+# Источник: alt13/01-curl_https___www.youtube.com.pcapng, пакеты 3-15
+# [request] — запрос клиента; [[packet]] — что оригинал положил в провод на него,
+# в порядке провода: seq, ack и ts относительно запроса.
+# Сделано stand/wire/layout.py; править руками не нужно — снять захват и прогнать заново.
+name = "alt13-youtube"
+[[profile]]
+name = "Youtube"
+proto = "tcp"
+ports = [443]
+[[profile.desync]]
+action = "hostfakesplit"
+hostfakesplit-host = "www.google.com"
+midhost = "midsld-1"
+repeats = 4
+tcp-ts = -600000
+ip-id = "zero"
+payload = "tls_client_hello"
+
+[request]
+payload = "16030101c7010001c30303ba8859f103a54f319ea33c94f14c9fc38492b9192563c1fc813bebb141dbacf020e59a80f84d4650080dd4cbd45171591d0165eb91f3aa804711cf1086f0f6569c002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f0100015200000014001200000f7777772e796f75747562652e636f6d000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d0020d2a02e864e502f70b97ba5ccff9bec8dda6d69201ba7c436e47acddc5e653b2d0017004104313c1d9953bfb166e26c9e314e8b7e8deaaec953a8c43fbdd35d4246fca1494fbc4d135994e55071d3631b891f47f88c4eaf34607fb5a261d08088823f6f08f6001800610492b185b8a658aad3c932b45bd1cc8e8a4efd70d8c153d03d2301e69824e84c3d2c7517b927d6cb88c5de84e28fe4bf2269d273693818509c3e90867944708c06de3dd2c4b992e48f82c2cf834e879dd43c2e75162d2ee7a9a032765b9cb292e70031000000170000ff01000100002d00020101"
+kind = "tls_client_hello"
+ttl = 128
+flags = "AP"
+win = 255
+options = "NOP NOP TS"
+ts = 7122564
+ack = 2499622843
+ip_id = 17281
+drop = true
+mss = 1412
+segments = []
+
+[[packet]]
+seq = 0
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17281
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "16030101c7010001c30303ba8859f103a54f319ea33c94f14c9fc38492b9192563c1fc813bebb141dbacf020e59a80f84d4650080dd4cbd45171591d0165eb91f3aa804711cf1086f0f6569c002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f0100015200000014001200000f"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17282
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17283
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17284
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17285
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17286
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "7777772e796f"
+
+[[packet]]
+seq = 137
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17287
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "75747562652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17288
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17289
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17290
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17291
+options = "NOP NOP TS"
+ts = -600000
+ack = 0
+payload = "2e7777772e676f6f676c652e636f6d"
+
+[[packet]]
+seq = 146
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 17292
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d0020d2a02e864e502f70b97ba5ccff9bec8dda6d69201ba7c436e47acddc5e653b2d0017004104313c1d9953bfb166e26c9e314e8b7e8deaaec953a8c43fbdd35d4246fca1494fbc4d135994e55071d3631b891f47f88c4eaf34607fb5a261d08088823f6f08f6001800610492b185b8a658aad3c932b45bd1cc8e8a4efd70d8c153d03d2301e69824e84c3d2c7517b927d6cb88c5de84e28fe4bf2269d273693818509c3e90867944708c06de3dd2c4b992e48f82c2cf834e879dd43c2e75162d2ee7a9a032765b9cb292e70031000000170000ff01000100002d00020101"

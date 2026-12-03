@@ -91,10 +91,10 @@ pub fn random_sni(blob: &mut [u8], rng: &mut Rng) -> Option<()> {
     Some(())
 }
 
-/// Заменяет имя хоста в SNI заготовки, поправив пять полей длины — от
-/// рукопожатия до самого имени. Длина записи в заголовке остаётся прежней:
-/// так делает `tls_mod` zapret2 (в снимке оригинала при имени на два знака
-/// короче запись так и значится длиной 769, а фейк выходит 677 байт).
+/// Заменяет имя хоста в SNI заготовки, поправив шесть полей длины — от записи
+/// до самого имени: так делает `tls_mod` zapret2 (в снимке оригинала ALT фейк
+/// с именем на три знака короче начинается `16 03 01 02 a0` — длина записи
+/// 672 при 677 байтах всего).
 /// `None` — это не ClientHello с именем или длина не влезла.
 pub fn set_sni(blob: &mut Vec<u8>, sni: &[u8]) -> Option<()> {
     let layout = tls::client_hello_sni_layout(blob)?;
@@ -130,8 +130,9 @@ pub fn set_sni(blob: &mut Vec<u8>, sni: &[u8]) -> Option<()> {
         }
         Some(())
     }
-    // Длина рукопожатия (3), расширений (2), расширения SNI (2), списка имён (2)
-    // и самого имени (2). Длина записи не трогается.
+    // Длина записи (2), рукопожатия (3), расширений (2), расширения SNI (2),
+    // списка имён (2) и самого имени (2) — все следуют за именем.
+    grow(blob, 3, 2, delta)?;
     grow(blob, 6, 3, delta)?;
     grow(blob, layout.ext_len_at, 2, delta)?;
     grow(blob, layout.ext_at - 2, 2, delta)?;
@@ -177,15 +178,12 @@ mod tests {
     use super::*;
     use crate::testutil;
 
-    /// Длины рукопожатия, расширений и SNI сходятся между собой и с размером.
-    /// Длину записи проверяет отдельно тот, кто зовёт: после `sni=` она остаётся прежней.
+    /// Длины записи, рукопожатия, расширений и SNI сходятся между собой и с размером.
+    /// Возвращает конец SNI-расширения и конец имени.
     fn lengths_agree(fake: &[u8]) -> (usize, usize) {
-        // Парсер идёт по длине записи — подставляем настоящую.
-        let mut whole = fake.to_vec();
-        whole[3..5].copy_from_slice(&((fake.len() - 5) as u16).to_be_bytes());
-        let fake = &whole[..];
         let layout = tls::client_hello_sni_layout(fake).unwrap();
         let u16_at = |at: usize| usize::from(u16::from_be_bytes([fake[at], fake[at + 1]]));
+        assert_eq!(5 + record_len(fake), fake.len());
         let handshake =
             (usize::from(fake[6]) << 16) | (usize::from(fake[7]) << 8) | usize::from(fake[8]);
         assert_eq!(9 + handshake, fake.len());
@@ -214,18 +212,15 @@ mod tests {
     #[test]
     fn sni_is_replaced_with_all_lengths_following() {
         let (old_tail, _) = lengths_agree(&BUILTIN);
-        // Короче: пять полей длины уменьшаются, хвост после SNI тот же, а длина
-        // записи в заголовке остаётся прежней — как в снимке оригинала (ALT).
+        // Короче: шесть полей длины уменьшаются, хвост после SNI тот же — как в
+        // снимке оригинала (ALT): `16 03 01 02 a0`, всего 677 байт.
         let mut fake = BUILTIN.to_vec();
         set_sni(&mut fake, b"www.google.com").unwrap();
+        assert_eq!(&fake[..5], &[0x16, 0x03, 0x01, 0x02, 0xa0]);
         assert_eq!(tls::client_hello_sni(&fake).unwrap(), b"www.google.com");
         // «www.microsoft.com» → «www.google.com»: на три байта короче.
         assert_eq!(fake.len(), BUILTIN.len() - 3);
-        assert_eq!(
-            record_len(&fake),
-            record_len(&BUILTIN),
-            "поле длины записи не трогается"
-        );
+        assert_eq!(record_len(&fake), record_len(&BUILTIN) - 3);
         let (tail, _) = lengths_agree(&fake);
         assert_eq!(&fake[tail..], &BUILTIN[old_tail..]);
         let mut shorter = BUILTIN.to_vec();
@@ -233,17 +228,15 @@ mod tests {
         assert_eq!(tls::client_hello_sni(&shorter).unwrap(), b"ya.ru");
         assert_eq!(shorter.len(), BUILTIN.len() - 12);
         lengths_agree(&shorter);
-        // Длиннее: хвост переезжает, ничего не теряется. Запись в заголовке так и
-        // значится короче — парсер по ней не читает, имя смотрим в рукопожатии.
+        // Длиннее: хвост переезжает, ничего не теряется, запись читается целиком.
         let mut fake = BUILTIN.to_vec();
         set_sni(&mut fake, b"www.networksolutions.com").unwrap();
         assert_eq!(
-            tls::handshake_sni(&fake[5..]),
+            tls::client_hello_sni(&fake),
             Some(b"www.networksolutions.com".as_slice())
         );
         assert_eq!(fake.len(), BUILTIN.len() + 7);
-        let (tail, _) = lengths_agree(&fake);
-        assert_eq!(&fake[tail..], &BUILTIN[old_tail..]);
+        assert_eq!(record_len(&fake), record_len(&BUILTIN) + 7);
         // Не ClientHello с именем — правка не применяется.
         let mut junk = vec![0u8; 4];
         assert!(set_sni(&mut junk, b"ya.ru").is_none());
