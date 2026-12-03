@@ -22,8 +22,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabz::config::{Config, Cutoff, DesyncConfig, PortRange, SplitPos};
-use rabz::desync::IpIdMode;
+use rabz::config::{
+    Action, ActionKind, Config, IpIdMode, Limit, PortRange, Range, SplitPos, overlap_from,
+};
 use rabz::lists::{HostList, IpSet};
 use rabz::settings::{Level, Settings};
 use rabz::shard::ShardPlan;
@@ -47,48 +48,48 @@ rabz — движок обхода DPI
 
 Настройки (общие для консоли, тестера и службы; ключи сильнее файла):
   --settings FILE          файл настроек (по умолчанию rabz.toml рядом с rabz.exe или в рабочей папке)
-  --strategy FILE          файл стратегии TOML: профили, листы, фейки, автолист
+  --strategy FILE          файл стратегии TOML: профили, цепочки воздействий, листы, автолист
   --lists DIR              папка листов (по умолчанию lists от base стратегии)
   --log-level error|info|debug
                            уровень журнала (по умолчанию info: запуск, автолист, итог; debug — ещё
                            строка состояния каждые 5 секунд)
 
 Один профиль без файла (листы можно указывать несколько раз — записи объединяются;
-ключи профиля сильнее стратегии из rabz.toml, а с явным --strategy их сочетать нельзя):
+ключи профиля сильнее стратегии из rabz.toml, а с явным --strategy их сочетать нельзя).
+Ключи воздействия собирают цепочку — как [[profile.desync]] в файле стратегии:
   --hostlist FILE          хостлист в формате запрета
   --ipset FILE             ипсет в формате запрета
   --tcp-ports 80,443       порты назначения TCP (по умолчанию 443)
   --udp-ports 443          порты назначения UDP (по умолчанию 443; датаграммы отбираются по ипсету)
   --tcp-ipset              применять воздействие к TCP и по адресу назначения
+  --mode LIST              воздействия через запятую в порядке цепочки — те же виды, что action
+                           в файле стратегии; заменяют фейк по умолчанию:
+                           fake, multisplit, multidisorder, fakedsplit, hostfakesplit, syndata
   --fake FILE|original     файл с содержимым фейка (можно несколько) либо копия запроса
   --repeats N              сколько раз отправить каждый фейк, 0..=16 (по умолчанию 1)
   --fake-ttl N             TTL фейка, 0 — как у запроса (по умолчанию 7)
   --fake-seq-offset N      сдвиг номера последовательности фейка (по умолчанию 0)
   --fake-len N             байт нагрузки во фейке-копии, 0 — весь (по умолчанию 0)
   --fooling ts|badseq|md5sig  как отбросить фейк на сервере (можно повторять):
-                           ts — TSval сдвинут назад; badseq — номера последовательности и подтверждения
-                           сдвинуты за пределы окна; md5sig — TCP-опция MD5 signature
+                           ts — TSval сдвинут назад на 600000; badseq — номер последовательности
+                           сдвинут на −10000, подтверждение на −66000; md5sig — TCP-опция MD5 signature
   --badseq-increment N     сдвиг номера последовательности фейка для badseq (по умолчанию −10000)
   --badack-increment N     сдвиг подтверждения фейка для badseq (по умолчанию −66000)
-  --split-pos LIST         позиции разреза через запятую: числа, либо маркеры запроса со смещением
-                           (method, host, endhost, sld, midsld, endsld, sniext), например 2,sniext+1;
-                           без позиций — не резать
-  --mode LIST              воздействия через запятую — тот же список, что в файле стратегии:
-                           fake, multisplit, multidisorder, fakedsplit, hostfakesplit, syndata.
-                           Заменяет фейк по умолчанию; остальные ключи воздействия добавляются к списку
-  --multidisorder          части разреза уходят в обратном порядке
-  --fakedsplit             части разреза вперемешку с фейками из шаблона
+  --multidisorder          добавить разрез с частями в обратном порядке
+  --fakedsplit             добавить разрез с фейками из шаблона вокруг частей
+  --hostfakesplit          добавить разрез по имени хоста с фейком чужого имени
+  --split-pos LIST         позиции разреза через запятую: числа (после N байт) либо маркеры запроса
+                           со смещением (method, host, endhost, sld, midsld, endsld, sniext),
+                           например 1,midsld-1; без позиций — после второго байта
   --fakedsplit-pattern F|0xHEX  шаблон фейков fakedsplit: файл или байты в значении (по умолчанию нули)
-  --hostfakesplit          запрос режется по имени хоста, а имя уходит с фейком чужого имени
   --hostfakesplit-host H   чужое имя хоста для фейка; без него — случайное
-  --hostfakesplit-altorder хвост запроса уходит раньше настоящего имени
   --syndata                SYN клиента уходит с приклеёнными данными
   --fake-syndata F|0xHEX   данные SYN: файл или байты в значении (по умолчанию 16 нулей)
-  --seqovl N               перекрытие номера последовательности первого сегмента (по умолчанию 0)
+  --seqovl N               перекрытие номера последовательности первой части разреза (по умолчанию 0)
   --seqovl-pattern FILE    шаблон перекрытия; без него — нули
-  --ip-id seq|zero         идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
-  --any-protocol           воздействовать и на нераспознанный трафик
-  --cutoff n4|d4|sN        прекратить воздействие после N пакетов (n), пакетов с данными (d) или байтов потока (s)
+  --ip-id seq|zero|rnd|none  идентификатор IPv4 у сгенерированных пакетов (по умолчанию seq)
+  --any-protocol           воздействовать и на нераспознанный трафик (payload = all)
+  --cutoff n4|d4|sN        предел: воздействовать, пока счётчик пакета не больше N (по умолчанию без предела)
   --autolist FILE          вести автолист в файле: хост с серией неудач попадает в хостлист
 
 Движок:
@@ -115,6 +116,143 @@ rabz — движок обхода DPI
                            него — рядом со стратегией)
 ";
 
+/// Ключи воздействия командной строки — правки цепочки одного профиля.
+#[derive(Default)]
+struct Edits {
+    /// Виды цепочки из `--mode`; `None` — цепочка ещё не задана, в ней один фейк.
+    kinds: Option<Vec<ActionKind>>,
+    /// Разрезы, добавленные отдельными ключами (`--multidisorder` и другими).
+    extra_splits: Vec<ActionKind>,
+    blobs: Vec<Vec<u8>>,
+    repeats: Option<u8>,
+    fake_ttl: Option<u8>,
+    fake_seq_offset: i32,
+    fake_len: usize,
+    fooling_ts: Option<i32>,
+    fooling_seq: Option<i32>,
+    fooling_ack: Option<i32>,
+    fooling_md5: bool,
+    split_pos: Vec<SplitPos>,
+    fakedsplit_pattern: Vec<u8>,
+    host: Option<String>,
+    syndata: bool,
+    fake_syndata: Vec<u8>,
+    ip_id: Option<IpIdMode>,
+    any_protocol: bool,
+    cutoff: Option<Limit>,
+}
+
+impl Edits {
+    /// Задан ли хоть один ключ воздействия.
+    fn touched(&self) -> bool {
+        self.kinds.is_some()
+            || !self.extra_splits.is_empty()
+            || !self.blobs.is_empty()
+            || self.repeats.is_some()
+            || self.fake_ttl.is_some()
+            || self.fake_seq_offset != 0
+            || self.fake_len != 0
+            || self.fooling_ts.is_some()
+            || self.fooling_seq.is_some()
+            || self.fooling_ack.is_some()
+            || self.fooling_md5
+            || !self.split_pos.is_empty()
+            || !self.fakedsplit_pattern.is_empty()
+            || self.host.is_some()
+            || self.syndata
+            || !self.fake_syndata.is_empty()
+            || self.ip_id.is_some()
+            || self.any_protocol
+            || self.cutoff.is_some()
+    }
+
+    /// Собирает цепочку воздействий из правок.
+    fn actions(&self) -> Result<Vec<Action>, String> {
+        // Без `--mode` в цепочке один фейк; отдельные ключи разреза добавляются к нему.
+        let mut kinds = self.kinds.clone().unwrap_or_else(|| vec![ActionKind::Fake]);
+        let has_split = kinds.iter().any(|kind| kind.is_split());
+        if !has_split {
+            kinds.extend(self.extra_splits.iter().copied());
+        }
+        if self.syndata && !kinds.contains(&ActionKind::Syndata) {
+            kinds.push(ActionKind::Syndata);
+        }
+        let mut actions = Vec::new();
+        for kind in kinds {
+            let mut action = Action::new(kind);
+            let args = &mut action.args;
+            match kind {
+                ActionKind::Fake => {
+                    args.blobs = self.blobs.clone();
+                    // Умолчание командной строки — TTL 7, как у службы zapret 1.10.4;
+                    // `--fake-ttl 0` — как у запроса.
+                    args.fake_ttl = match self.fake_ttl {
+                        None => Some(7),
+                        Some(0) => None,
+                        Some(ttl) => Some(ttl),
+                    };
+                    args.fake_len = self.fake_len;
+                    if self.fake_seq_offset != 0 {
+                        action.standard.tcp_seq =
+                            Some(action.standard.tcp_seq.unwrap_or(0) + self.fake_seq_offset);
+                    }
+                }
+                ActionKind::Multisplit | ActionKind::Multidisorder | ActionKind::Fakedsplit => {
+                    // Умолчание позиции — как в zapret2: после второго байта.
+                    args.positions = if self.split_pos.is_empty() {
+                        vec![SplitPos::after(2)]
+                    } else {
+                        self.split_pos.clone()
+                    };
+                    if kind == ActionKind::Fakedsplit {
+                        args.fakedsplit_pattern = self.fakedsplit_pattern.clone();
+                    }
+                }
+                ActionKind::Hostfakesplit => args.host = self.host.clone(),
+                ActionKind::Syndata if !self.fake_syndata.is_empty() => {
+                    args.syndata = self.fake_syndata.clone();
+                }
+                _ => {}
+            }
+            // Дурение командной строки относится к фейкам — у всех видов, где они есть.
+            if matches!(
+                kind,
+                ActionKind::Fake
+                    | ActionKind::Fakedsplit
+                    | ActionKind::Hostfakesplit
+                    | ActionKind::Send
+            ) {
+                if self.fooling_ts.is_some() {
+                    action.standard.tcp_ts = self.fooling_ts;
+                }
+                if self.fooling_seq.is_some() {
+                    action.standard.tcp_seq = self.fooling_seq;
+                }
+                if self.fooling_ack.is_some() {
+                    action.standard.tcp_ack = self.fooling_ack;
+                }
+                action.standard.tcp_md5 |= self.fooling_md5;
+            }
+            // Повторы не множат части простого разреза.
+            if !matches!(kind, ActionKind::Multisplit | ActionKind::Multidisorder) {
+                action.standard.repeats = self.repeats.unwrap_or(action.standard.repeats);
+            }
+            if let Some(ip_id) = self.ip_id {
+                action.standard.ip_id = ip_id;
+            }
+            if self.any_protocol {
+                action.standard.payload = rabz::config::PayloadFilter::ALL;
+            }
+            if let Some(limit) = self.cutoff {
+                action.standard.out_range = Range::Before(limit);
+            }
+            action.validate()?;
+            actions.push(action);
+        }
+        Ok(actions)
+    }
+}
+
 /// Настройки, взятые из аргументов командной строки.
 struct Options {
     settings: Option<PathBuf>,
@@ -127,7 +265,7 @@ struct Options {
     tcp_ports: Vec<PortRange>,
     udp_ports: Vec<PortRange>,
     tcp_ipset: bool,
-    desync: DesyncConfig,
+    edits: Edits,
     seqovl: usize,
     seqovl_pattern: Option<Vec<u8>>,
     autolist: Option<PathBuf>,
@@ -148,8 +286,37 @@ impl Options {
     fn single_profile(&self) -> bool {
         !(self.hostlists.is_empty()
             && self.ipsets.is_empty()
-            && self.desync.fake_blobs.is_empty()
+            && !self.edits.touched()
             && self.seqovl_pattern.is_none())
+    }
+
+    /// Цепочка воздействий одного профиля с перекрытием разреза.
+    fn actions(&self) -> Result<Vec<Action>, String> {
+        let mut actions = self.edits.actions()?;
+        if self.seqovl > 0 {
+            let pattern = self.seqovl_pattern.as_deref().unwrap_or(&[]);
+            let overlap = overlap_from(pattern, self.seqovl);
+            let with_overlap: Vec<ActionKind> = actions
+                .iter()
+                .filter(|action| {
+                    matches!(action.kind, ActionKind::Multisplit | ActionKind::Fakedsplit)
+                })
+                .map(|action| action.kind)
+                .collect();
+            if with_overlap.is_empty() {
+                return Err(
+                    "--seqovl относится к разрезу: добавьте multisplit или fakedsplit (--mode, --split-pos, --fakedsplit)"
+                        .to_owned(),
+                );
+            }
+            for action in &mut actions {
+                if matches!(action.kind, ActionKind::Multisplit | ActionKind::Fakedsplit) {
+                    action.args.overlap = overlap.clone();
+                    action.validate()?;
+                }
+            }
+        }
+        Ok(actions)
     }
 }
 
@@ -194,7 +361,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         tcp_ports: vec![PortRange::single(443)],
         udp_ports: vec![PortRange::single(443)],
         tcp_ipset: false,
-        desync: DesyncConfig::default(),
+        edits: Edits::default(),
         seqovl: 0,
         seqovl_pattern: None,
         autolist: None,
@@ -213,7 +380,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     while i < args.len() {
         let flag = args[i].as_str();
         let cfg = &mut opts.cfg;
-        let d = &mut opts.desync;
+        let d = &mut opts.edits;
         match flag {
             "--settings" => opts.settings = Some(PathBuf::from(value(args, &mut i, flag)?)),
             "--lists" => opts.lists = Some(PathBuf::from(value(args, &mut i, flag)?)),
@@ -237,23 +404,31 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 if what != "original" {
                     let bytes = std::fs::read(what)
                         .map_err(|error| format!("не удалось прочитать фейк {what}: {error}"))?;
-                    d.fake_blobs.push(bytes);
+                    d.blobs.push(bytes);
                 }
             }
-            "--repeats" => d.fake_repeats = number(args, &mut i, flag)?,
+            "--repeats" => {
+                let repeats: usize = number(args, &mut i, flag)?;
+                d.repeats = Some(u8::try_from(repeats).map_err(|_| {
+                    format!("после «{flag}» нужно число не больше 255, а идёт «{repeats}»")
+                })?);
+            }
             // Ноль — TTL как у запроса.
             "--fake-ttl" => {
                 let ttl: u8 = number(args, &mut i, flag)?;
-                d.fake_ttl = (ttl != 0).then_some(ttl);
+                d.fake_ttl = Some(ttl);
             }
             "--fake-seq-offset" => d.fake_seq_offset = number(args, &mut i, flag)?,
             "--fake-len" => d.fake_len = number(args, &mut i, flag)?,
             "--fooling" => {
                 let what = value(args, &mut i, flag)?;
                 match what {
-                    "ts" => d.fooling_ts = true,
-                    "badseq" => d.fooling_badseq = true,
-                    "md5sig" => d.fooling_md5sig = true,
+                    "ts" => d.fooling_ts = Some(d.fooling_ts.unwrap_or(-600_000)),
+                    "badseq" => {
+                        d.fooling_seq = Some(d.fooling_seq.unwrap_or(-10_000));
+                        d.fooling_ack = Some(d.fooling_ack.unwrap_or(-66_000));
+                    }
+                    "md5sig" => d.fooling_md5 = true,
                     _ => {
                         return Err(format!(
                             "неизвестное дурение «{what}»: есть ts, badseq и md5sig"
@@ -261,72 +436,46 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                     }
                 }
             }
-            "--badseq-increment" => d.badseq_increment = number(args, &mut i, flag)?,
-            "--badack-increment" => d.badack_increment = number(args, &mut i, flag)?,
+            "--badseq-increment" => d.fooling_seq = Some(number(args, &mut i, flag)?),
+            "--badack-increment" => d.fooling_ack = Some(number(args, &mut i, flag)?),
             "--split-pos" => {
-                d.split = true;
                 let text = value(args, &mut i, flag)?;
                 for part in text.split(',') {
-                    match SplitPos::parse(part) {
-                        Some(pos) => d.split_markers.push(pos),
-                        None => d.split_positions.push(part.trim().parse::<usize>().map_err(|_| {
-                            format!("после «{flag}» должна быть позиция — число или маркер, а идёт «{part}»")
-                        })?),
-                    }
+                    let part = part.trim();
+                    let pos = SplitPos::parse(part).ok_or_else(|| {
+                        format!(
+                            "после «{flag}» должна быть позиция — число или маркер, а идёт «{part}»"
+                        )
+                    })?;
+                    d.split_pos.push(pos);
                 }
             }
             "--mode" => {
-                // Тот же список, что в файле стратегии: заменяет фейк по умолчанию.
+                // Тот же список, что action в файле стратегии: заменяет фейк по умолчанию.
                 let what = value(args, &mut i, flag)?;
-                let mut modes = Vec::new();
+                let mut kinds = Vec::new();
                 for mode in what.split(',') {
-                    if !matches!(
-                        mode,
-                        "fake"
-                            | "multisplit"
-                            | "multidisorder"
-                            | "fakedsplit"
-                            | "hostfakesplit"
-                            | "syndata"
-                    ) {
-                        return Err(format!(
-                            "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder, fakedsplit, hostfakesplit и syndata"
-                        ));
-                    }
-                    modes.push(mode);
+                    let kind = ActionKind::parse(mode.trim()).ok_or_else(|| {
+                        format!(
+                            "неизвестное воздействие «{}»: есть {}",
+                            mode.trim(),
+                            ActionKind::names().collect::<Vec<_>>().join(", ")
+                        )
+                    })?;
+                    kinds.push(kind);
                 }
-                d.fake = modes.contains(&"fake");
-                d.split = modes.iter().any(|mode| {
-                    matches!(
-                        *mode,
-                        "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit"
-                    )
-                });
-                d.disorder = modes.contains(&"multidisorder");
-                d.fakedsplit = modes.contains(&"fakedsplit");
-                d.hostfakesplit = modes.contains(&"hostfakesplit");
-                d.syndata = modes.contains(&"syndata");
+                d.kinds = Some(kinds);
             }
-            "--multidisorder" => {
-                d.split = true;
-                d.disorder = true;
-            }
-            "--fakedsplit" => {
-                d.split = true;
-                d.fakedsplit = true;
-            }
+            "--multidisorder" => d.extra_splits.push(ActionKind::Multidisorder),
+            "--fakedsplit" => d.extra_splits.push(ActionKind::Fakedsplit),
             "--fakedsplit-pattern" => {
                 let spec = value(args, &mut i, flag)?;
                 d.fakedsplit_pattern = blob_arg(spec, "шаблон fakedsplit")?;
             }
-            "--hostfakesplit" => {
-                d.split = true;
-                d.hostfakesplit = true;
-            }
+            "--hostfakesplit" => d.extra_splits.push(ActionKind::Hostfakesplit),
             "--hostfakesplit-host" => {
-                d.hfs_host = Some(value(args, &mut i, flag)?.to_owned());
+                d.host = Some(value(args, &mut i, flag)?.to_owned());
             }
-            "--hostfakesplit-altorder" => d.hfs_altorder = true,
             "--syndata" => d.syndata = true,
             "--fake-syndata" => {
                 let spec = value(args, &mut i, flag)?;
@@ -341,16 +490,14 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             }
             "--ip-id" => {
                 let what = value(args, &mut i, flag)?;
-                d.ip_id = match what {
-                    "seq" => IpIdMode::Seq,
-                    "zero" => IpIdMode::Zero,
-                    _ => return Err(format!("неизвестный режим ip_id «{what}»: seq или zero")),
-                };
+                d.ip_id = Some(IpIdMode::parse(what).ok_or_else(|| {
+                    format!("неизвестный режим ip_id «{what}»: seq, zero, rnd или none")
+                })?);
             }
             "--any-protocol" => d.any_protocol = true,
             "--cutoff" => {
                 let what = value(args, &mut i, flag)?;
-                d.cutoff = Some(Cutoff::parse(what).ok_or_else(|| {
+                d.cutoff = Some(Limit::parse(what).ok_or_else(|| {
                     format!("не разобрать предел «{what}»: например n4, d4 или s100")
                 })?);
             }
@@ -375,11 +522,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         }
         i += 1;
     }
-    if opts.seqovl > 0 && !opts.desync.split {
-        return Err("--seqovl задано без --split-pos: перекрытие относится к разрезу".to_owned());
-    }
-    let pattern = opts.seqovl_pattern.as_deref().unwrap_or(&[]);
-    opts.desync.split_overlap = DesyncConfig::overlap_from(pattern, opts.seqovl);
     Ok(opts)
 }
 
@@ -490,18 +632,7 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
     let hostlist = (!opts.hostlists.is_empty()).then(|| HostList::from_text(&text));
     let text = strategy::read_files(&opts.ipsets, "ипсет")?;
     let ipset = (!opts.ipsets.is_empty()).then(|| IpSet::from_text(&text));
-    let mut desync = opts.desync.clone();
-    // Умолчание позиции — как в файле стратегии: разрезу без позиций достаётся
-    // второй байт, `fakedsplit` и `hostfakesplit` режут сами.
-    if desync.split
-        && !desync.fakedsplit
-        && !desync.hostfakesplit
-        && desync.split_positions.is_empty()
-        && desync.split_markers.is_empty()
-    {
-        desync.split_positions = vec![2];
-    }
-    desync.validate()?;
+    let actions = opts.actions()?;
     let tcp_ports = opts.tcp_ports.clone();
     let udp_ports = if ipset.is_some() {
         opts.udp_ports.clone()
@@ -515,7 +646,7 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
         tcp_ports,
         opts.tcp_ipset,
         udp_ports,
-        desync,
+        actions,
     );
     // Автолист ведёт профиль по хостлисту: ему подходят любые потоки на его портах.
     if let Some(path) = &opts.autolist {
@@ -524,7 +655,7 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
             .iter_mut()
             .find(|profile| profile.hostlist.is_some())
         {
-            profile.desync.autolist = true;
+            profile.autolist = true;
             strategy.autolist_file = Some(path.clone());
         } else {
             return Err(
@@ -1223,9 +1354,10 @@ mod tests {
         ])
         .unwrap();
         let chosen = strategies_to_test(&opts, &[], &setup(&opts).unwrap()).unwrap();
-        let desync = &chosen[0].profiles[0].desync;
-        assert!(desync.syndata && desync.split && desync.disorder && !desync.fake);
-        assert_eq!(desync.split_positions, [2]);
+        let actions = &chosen[0].profiles[0].actions;
+        let kinds: Vec<ActionKind> = actions.iter().map(|action| action.kind).collect();
+        assert_eq!(kinds, [ActionKind::Syndata, ActionKind::Multidisorder]);
+        assert_eq!(actions[1].args.positions, [SplitPos::after(2)]);
         // Отдельный ключ добавляет разрез к фейку, позиция — своя.
         let opts = parse_options(&[
             arg("--settings"),
@@ -1238,9 +1370,10 @@ mod tests {
         ])
         .unwrap();
         let chosen = strategies_to_test(&opts, &[], &setup(&opts).unwrap()).unwrap();
-        let desync = &chosen[0].profiles[0].desync;
-        assert!(desync.fake && desync.disorder && !desync.syndata);
-        assert_eq!(desync.split_positions, [5]);
+        let actions = &chosen[0].profiles[0].actions;
+        let kinds: Vec<ActionKind> = actions.iter().map(|action| action.kind).collect();
+        assert_eq!(kinds, [ActionKind::Fake, ActionKind::Multidisorder]);
+        assert_eq!(actions[1].args.positions, [SplitPos::after(5)]);
         let bad = parse_options(&[arg("--mode"), arg("fake,rst")]);
         assert!(
             bad.err()
@@ -1262,6 +1395,9 @@ base = \".\"
 name = \"p\"
 proto = \"tcp\"
 hostlist = [\"hosts.txt\"]
+[[profile.desync]]
+action = \"fake\"
+blob = \"0x00000000\"
 ",
         )
         .unwrap();

@@ -1,23 +1,15 @@
 //! Распознавание протоколов прикладного уровня: HTTP и TLS в первом сегменте
-//! TCP, голос Discord и STUN в датаграммах UDP. Условия — как в zapret
-//! (`IsHttp`, `IsTLSClientHello`, `IsDiscordIpDiscoveryRequest`, `IsStunMessage`).
+//! TCP, голос Discord и STUN в датаграммах UDP. Условия — как в zapret2:
+//! соединение HTTP узнаётся по полной строке запроса (начало `GET / HTTP/`
+//! без её конца оригинал считает неизвестным протоколом — так в его журнале
+//! отладки), TLS — по началу записи рукопожатия.
 
 use crate::flow::L7;
-use crate::packet::quic;
+use crate::packet::{http, quic};
 
-/// Протокол первого сегмента с данными TCP — по началу запроса.
+/// Протокол соединения TCP — по первому сегменту с данными.
 pub fn classify_tcp(payload: &[u8]) -> L7 {
-    const METHODS: [&[u8]; 8] = [
-        b"GET /",
-        b"POST /",
-        b"HEAD /",
-        b"OPTIONS ",
-        b"PUT /",
-        b"DELETE /",
-        b"CONNECT ",
-        b"TRACE /",
-    ];
-    if METHODS.iter().any(|method| payload.starts_with(method)) {
+    if http::is_request(payload) {
         return L7::Http;
     }
     if is_client_hello_start(payload) {
@@ -27,7 +19,7 @@ pub fn classify_tcp(payload: &[u8]) -> L7 {
 }
 
 /// Начало записи рукопожатия TLS с сообщением ClientHello.
-fn is_client_hello_start(data: &[u8]) -> bool {
+pub fn is_client_hello_start(data: &[u8]) -> bool {
     data.len() >= 6 && data[0] == 0x16 && data[1] == 0x03 && data[2] <= 0x03 && data[5] == 0x01
 }
 
@@ -106,12 +98,16 @@ mod tests {
     }
 
     #[test]
-    fn tcp_segments_are_classified_like_in_zapret() {
+    fn tcp_connections_are_classified_like_in_zapret2() {
         assert_eq!(classify_tcp(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), L7::Http);
         assert_eq!(classify_tcp(b"POST /a HTTP/1.1\r\n"), L7::Http);
         assert_eq!(classify_tcp(b"OPTIONS * HTTP/1.0\r\n"), L7::Http);
         // Метод в нижнем регистре zapret не считает HTTP.
         assert_eq!(classify_tcp(b"get / HTTP/1.1\r\n"), L7::Unknown);
+        // Начало строки запроса без её конца — ещё не HTTP: проба tcp-many стенда
+        // шлёт «GET / HTTP/» первым сегментом, и оригинал считает соединение неизвестным.
+        assert_eq!(classify_tcp(b"GET / HTTP/"), L7::Unknown);
+        assert_eq!(classify_tcp(b"GET / HTTP/1.1\r"), L7::Unknown);
         // TLS: запись рукопожатия, первая версия 3, сообщение ClientHello.
         let mut tls = vec![0x16, 0x03, 0x01, 0x00, 0xf0];
         tls.extend_from_slice(&[0; 40]);

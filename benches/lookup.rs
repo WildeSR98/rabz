@@ -8,9 +8,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use rabz::config::{DesyncConfig, PortRange};
-use rabz::decide::{Action, Decider};
-use rabz::flow::{ADDR_LEN, FlowTable, L7};
+use rabz::config::{Action, ActionKind, PayloadKind, PortRange};
+use rabz::decide::{Decider, Decision};
+use rabz::flow::{ADDR_LEN, FlowTable};
 use rabz::lists::{HostList, IpSet};
 use rabz::packet::{Packet, tls};
 use rabz::strategy::Strategy;
@@ -134,7 +134,7 @@ fn bench(c: &mut Criterion) {
         vec![PortRange::single(443)],
         false,
         vec![PortRange::single(443)],
-        DesyncConfig::default(),
+        vec![Action::new(ActionKind::Fake)],
     );
 
     let mut group = c.benchmark_group("decide");
@@ -158,13 +158,16 @@ fn bench(c: &mut Criterion) {
             let pkt = Packet::parse(black_box(&packets[k])).expect("корректный пакет");
             let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % packets.len();
-            step.action
-                == (Action::Desync {
+            matches!(
+                step.action,
+                Decision::Chain {
                     profile: 0,
-                    kind: L7::Tls,
+                    kind: PayloadKind::TlsClientHello,
                     udp: false,
                     mss: None,
-                })
+                    ..
+                }
+            )
         })
     });
     // Решение по датаграмме QUIC Initial: расшифровка, сборка кадров, SNI, ипсет.
@@ -190,13 +193,16 @@ fn bench(c: &mut Criterion) {
             let pkt = Packet::parse(black_box(&quic[k])).expect("корректная датаграмма");
             let step = decider.handle(&mut flows, &pkt, [0; ADDR_LEN], true, false, 1);
             k = (k + 1) % quic.len();
-            step.action
-                == (Action::Desync {
+            matches!(
+                step.action,
+                Decision::Chain {
                     profile: 1,
-                    kind: L7::Quic,
+                    kind: PayloadKind::QuicInitial,
                     udp: true,
                     mss: None,
-                })
+                    ..
+                }
+            )
         })
     });
     group.finish();

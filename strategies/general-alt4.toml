@@ -1,67 +1,131 @@
-# Стратегия «general (ALT4)» сборки zapret-discord-youtube — перенесена из general (ALT4).bat
-# tools/bundle2toml.py (ядро zapret 72.9). Профили — в порядке команды winws.exe.
-
+# Стратегия «general (ALT4)» сборки zapret-discord-youtube 2.0.0 — перенесена из general (ALT4).bat
+# tools/bundle2toml.py (ядро zapret2). Профили — в порядке команды winws2.exe.
+# Youtube WS — режим «ws-disorder», игровой фильтр выключен (профили GameFilter стоят на порту 12 и не действуют).
 name = "general-alt4"
 
 [files]
 base = ".."
 
 [[profile]]
-name = "quic-hostlist"
+name = "GooglevideoWS"
+proto = "tcp"
+ports = [443]
+hostlist-domains = ["googlevideo.com"]
+
+[[profile.desync]]
+action = "wssize-first-retry"
+in-range = "-s1"
+
+[[profile.desync]]
+action = "wssize-compensate"
+in-range = "-s1"
+
+[[profile.desync]]
+action = "wssize"
+wsize = 1
+scale = 1
+
+[[profile.desync]]
+action = "multidisorder"
+split-pos = ["1", "midsld-1"]
+ip-id = "zero"
+payload = "tls_client_hello"
+
+[[profile]]
+name = "Domain Quic"
 proto = "udp"
 ports = [443]
 hostlist = ["list-general.txt", "list-general-user.txt"]
 hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
 ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
-[profile.desync]
-mode = ["fake"]
-repeats = 6
-fake-quic = ["bin/quic_initial_www_google_com.bin"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/quic_initial_www_google_com_2.bin"
+repeats = 2
+payload = "quic_initial"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/quic_initial_www_google_com_3.bin"
+repeats = 1
+payload = "quic_initial"
+
+[[profile.desync]]
+action = "udplen"
+increment = 32
+min = 1200
+max = 1300
+payload = "quic_initial"
 
 [[profile]]
-name = "discord-voice"
+name = "Discord Voice"
 proto = "udp"
 ports = ["19294-19344", "50000-50100"]
 l7 = ["discord", "stun"]
 
-[profile.desync]
-mode = ["fake"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/ACTIVE_DISCORD_UDP.bin"
 repeats = 6
-fake-discord = ["bin/ACTIVE_DISCORD_UDP.bin"]
-fake-stun = ["bin/ACTIVE_DISCORD_UDP.bin"]
+payload = "discord_ip_discovery,stun"
 
 [[profile]]
-name = "discord-media"
+name = "Discord Media"
 proto = "tcp"
 ports = [2053, 2083, 2087, 2096, 8443]
 hostlist-domains = ["discord.media"]
 
-[profile.desync]
-mode = ["fake", "multisplit"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com.bin"
 repeats = 6
-fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
-fake-http = ["!"]
-fooling = ["badseq"]
-badseq-increment = 1000
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "tls_client_hello"
 
 [[profile]]
-name = "youtube"
+name = "Youtube"
 proto = "tcp"
 ports = [443]
 hostlist = ["list-google.txt"]
 
-[profile.desync]
-mode = ["fake", "multisplit"]
-repeats = 6
-fake-tls = ["bin/tls_clienthello_www_google_com.bin"]
-fake-http = ["!"]
-fooling = ["badseq"]
-badseq-increment = 1000
+[[profile.desync]]
+action = "fake"
+blob = "0x00000000"
+repeats = 11
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
 ip-id = "zero"
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com_3.bin"
+tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+ip-id = "zero"
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "multisplit"
+split-pos = ["1", "sld", "sld+3", "endhost-1"]
+seqovl = 600
+seqovl-pattern = "bin/tls_clienthello_www_google_com_3.bin"
+ip-id = "zero"
+payload = "tls_client_hello"
 
 [[profile]]
-name = "domain"
+name = "Domain TLS"
 proto = "tcp"
 ports = [80, 443]
 hostlist = ["list-general.txt", "list-general-user.txt"]
@@ -70,82 +134,195 @@ ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 # Профиль ведёт автолист: хосты из list-auto.txt обрабатываются как записанные в хостлисте.
 autolist = true
 
-[profile.desync]
-mode = ["fake", "multisplit"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/stun.bin"
 repeats = 6
-fake-tls = ["bin/stun.bin", "bin/tls_clienthello_www_google_com.bin"]
-fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
-fooling = ["badseq"]
-badseq-increment = 1000
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_sferum_ru.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "http_req"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "http_req"
 
 [[profile]]
-name = "quic-ipset"
+name = "IP Quic"
 proto = "udp"
 ports = [443]
 hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
 ipset = ["ipset-all.txt"]
 ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
-[profile.desync]
-mode = ["fake"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/quic_initial_www_google_com.bin"
 repeats = 6
-fake-quic = ["bin/quic_initial_www_google_com.bin"]
+payload = "quic_initial"
 
 [[profile]]
-name = "web-ipset"
+name = "IP TLS"
 proto = "tcp"
 ports = [80, 443, 8443]
 hostlist-exclude = ["list-exclude.txt", "list-exclude-user.txt"]
 ipset = ["ipset-all.txt"]
 ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
-[profile.desync]
-mode = ["fake", "multisplit"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/stun.bin"
 repeats = 6
-fake-tls = ["bin/stun.bin", "bin/tls_clienthello_www_google_com.bin"]
-fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
-fooling = ["badseq"]
-badseq-increment = 1000
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
 
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "tls_client_hello"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_sferum_ru.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "http_req"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "http_req"
+
+# Игровой фильтр выключен (как в service.bat по умолчанию): профиль
+# стоит на порту 12 и не действует. Включить — заменить порты на 1024-65535.
 [[profile]]
-name = "tcp-any"
+name = "GameFilter TCP"
 proto = "tcp"
-ports = ["1024-65535"]
+ports = [12]
 ipset = ["ipset-all.txt"]
 ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
-[profile.desync]
-mode = ["fake", "multisplit"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/stun.bin"
 repeats = 6
-fake-tls = ["bin/stun.bin", "bin/tls_clienthello_www_google_com.bin"]
-fake-http = ["bin/tls_clienthello_www_sferum_ru.bin"]
-fake-unknown = ["bin/stun.bin", "bin/tls_clienthello_www_google_com.bin"]
-fooling = ["badseq"]
-badseq-increment = 1000
-any-protocol = true
-cutoff = "n3"
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+out-range = "-n3"
 
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "tls_client_hello"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "tls_client_hello"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_sferum_ru.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "http_req"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "http_req"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/stun.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "unknown"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "fake"
+blob = "bin/tls_clienthello_www_google_com.bin"
+repeats = 6
+tcp-seq = 1000
+tcp-ack = -66000
+tcp-ts-up = true
+payload = "unknown"
+out-range = "-n3"
+
+[[profile.desync]]
+action = "multisplit"
+payload = "unknown"
+out-range = "-n3"
+
+# Игровой фильтр выключен (как в service.bat по умолчанию): профиль
+# стоит на порту 12 и не действует. Включить — заменить порты на 1024-65535.
 [[profile]]
-name = "udp-any"
+name = "GameFilter UDP"
 proto = "udp"
-ports = ["1024-65535"]
+ports = [12]
 ipset = ["ipset-all.txt"]
 ipset-exclude = ["ipset-exclude.txt", "ipset-exclude-user.txt"]
 
-[profile.desync]
-mode = ["fake"]
+[[profile.desync]]
+action = "fake"
+blob = "bin/ACTIVE_GAME_UDP.bin"
 repeats = 10
-fake-unknown-udp = ["bin/ACTIVE_GAME_UDP.bin"]
-any-protocol = true
-cutoff = "n2"
+payload = "all"
+out-range = "-n2"
 
-
+# Детектор: три неудачи подряд, каждая не позже чем через 60 с после предыдущей,
+# — и имя хоста попадает в автолист (файл в папке листов).
 [detector]
 fail-threshold = 3
 fail-window = 60
 retrans-threshold = 3
 autolist = "list-auto.txt"
-
 
 [update]
 base-url = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main"

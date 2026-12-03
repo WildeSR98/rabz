@@ -1,13 +1,13 @@
 //! Проверки частей движка на целых объектах: ипсет против наивного перебора,
-//! правила хостлиста, воздействия на готовых пакетах, разбор пачки пакетов.
+//! правила хостлиста, разрезы на готовых пакетах, разбор пачки пакетов.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use rabz::config::DesyncConfig;
-use rabz::desync::{self, IpIdMode, MAX_SPLIT_PARTS, tcp_tsval};
+use rabz::config::{Action, ActionKind, IpIdMode, SplitPos, overlap_from};
+use rabz::desync::{self, IpIds, MAX_SPLIT_PARTS};
 use rabz::flow::L7;
 use rabz::lists::{HostList, IpSet, Lists};
-use rabz::packet::{self, L4, Packet, TCP_PSH};
+use rabz::packet::{self, Packet, TCP_PSH};
 use rabz::testutil;
 
 /// Наивная проверка: адрес подходит, если лежит в какой-нибудь подсети списка.
@@ -231,189 +231,55 @@ fn client_hello_packet_is_matched_by_lists() {
     assert!(!lists.ipset.contains(pkt.src));
 }
 
-#[test]
-fn fake_from_a_file_keeps_ttl_and_shifts_the_timestamp() {
-    // Как в захвате zapret: фейк из файла, TTL исходный, TSval сдвинут назад на 600000.
-    let blob = testutil::client_hello("www.google.com", 0);
-    let cfg = DesyncConfig {
-        fake_blobs: vec![blob.clone()],
-        fake_repeats: 8,
-        fake_ttl: None,
-        fooling_ts: true,
-        ip_id: IpIdMode::Zero,
-        ..DesyncConfig::default()
-    };
-    let hello = testutil::client_hello("www.youtube.com", 1200);
-    let bytes = testutil::tcp_ipv4_with_timestamp(
-        [10, 0, 0, 2],
-        [1, 2, 3, 4],
-        51_000,
-        443,
-        7,
-        70_160_968,
-        0,
-        true,
-        &hello,
-    );
-    let pkt = Packet::parse(&bytes).unwrap();
-    let mut out = [0u8; 2048];
-    let rewrite = desync::fake(&pkt, &cfg, Some(&cfg.fake_blobs[0]), Some(0));
-    let result = desync::rewrite(&pkt, &mut out, rewrite).unwrap();
-    let fake = &out[..result.len];
-    let parsed = Packet::parse(fake).unwrap();
-    assert_eq!(parsed.payload(), &blob[..]);
-    assert_eq!(fake[8], bytes[8], "TTL фейка равен TTL запроса");
-    assert_eq!(
-        parsed.tcp().unwrap().seq,
-        7,
-        "номер последовательности исходный"
-    );
-    assert_eq!(
-        tcp_tsval(&parsed),
-        Some(70_160_968u32.wrapping_sub(600_000))
-    );
-    assert_eq!(&fake[4..6], &0u16.to_be_bytes(), "ip_id обнулён");
-    assert_eq!(
-        result.checksums,
-        desync::Checksums {
-            ip: Some(true),
-            tcp: Some(true),
-            udp: None
-        }
-    );
-    assert!(testutil::checksums_valid(fake));
+/// Воздействие с правкой аргументов.
+fn action(kind: ActionKind, edit: impl FnOnce(&mut Action)) -> Action {
+    let mut action = Action::new(kind);
+    edit(&mut action);
+    action
 }
 
-#[test]
-fn fakes_need_a_timestamp_when_fooled_by_it() {
-    let cfg = DesyncConfig {
-        fooling_ts: true,
-        ..DesyncConfig::default()
-    };
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let plain = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
-    let without = Packet::parse(&plain).unwrap();
-    let stamped = testutil::tcp_ipv4_with_timestamp(
-        [10, 0, 0, 2],
-        [1, 2, 3, 4],
-        51_000,
-        443,
-        7,
-        1,
-        0,
-        true,
-        &hello,
-    );
-    let with = Packet::parse(&stamped).unwrap();
-    assert!(!desync::fakes_possible(&cfg, &without));
-    assert!(desync::fakes_possible(&cfg, &with));
-    assert!(desync::fakes_possible(&DesyncConfig::default(), &without));
+/// Пакет с ClientHello к `www.youtube.com` и номером последовательности `seq`.
+fn hello_packet(seq: u32, padded_to: usize) -> (Vec<u8>, Vec<u8>) {
+    let hello = testutil::client_hello("www.youtube.com", padded_to);
+    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, seq, true, &hello);
+    (bytes, hello)
 }
 
-#[test]
-fn fakes_go_per_file_in_order() {
-    let cfg = DesyncConfig {
-        fake_blobs: vec![vec![1], vec![2, 2]],
-        fake_repeats: 3,
-        ..DesyncConfig::default()
-    };
-    let got: Vec<Vec<u8>> = desync::fake_sources(&cfg)
-        .map(|blob| blob.expect("из файла").to_vec())
-        .collect();
-    assert_eq!(got, vec![vec![1], vec![2, 2]]);
-    assert!(desync::fake_sources(&DesyncConfig::default()).eq(std::iter::once(None)));
-}
-
-#[test]
-fn fake_copy_of_the_request_keeps_low_ttl_behaviour() {
-    // Фейк-копия запроса по умолчанию: TTL 7, номер и таймштамп не тронуты.
-    let cfg = DesyncConfig::default();
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
-    let pkt = Packet::parse(&bytes).unwrap();
-    let mut out = [0u8; 2048];
-    let result = desync::rewrite(&pkt, &mut out, desync::fake(&pkt, &cfg, None, None)).unwrap();
-    let fake = &out[..result.len];
-    assert_eq!(fake[8], 7);
-    assert_eq!(bytes[8], 64, "оригинал не тронут");
-    assert_eq!(fake.len(), bytes.len());
-    // Сегмент не менялся — его сумма и её флаг остаются исходными.
-    assert_eq!(result.checksums.tcp, None);
-    assert!(testutil::checksums_valid(fake));
-}
-
-#[test]
-fn truncated_fake_with_sequence_offset_recomputes_transport_checksum() {
-    let cfg = DesyncConfig {
-        fake_ttl: Some(3),
-        fake_seq_offset: 12345,
-        fake_len: 64,
-        ..DesyncConfig::default()
-    };
-    let hello = testutil::client_hello("www.youtube.com", 1200);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
-    let pkt = Packet::parse(&bytes).unwrap();
-    assert!(pkt.payload().len() > 64);
-    let mut out = [0u8; 2048];
-    let result = desync::rewrite(&pkt, &mut out, desync::fake(&pkt, &cfg, None, None)).unwrap();
-    let fake = &out[..result.len];
-    let parsed = Packet::parse(fake).unwrap();
-    assert_eq!(parsed.payload(), &pkt.payload()[..64]);
-    assert_eq!(parsed.tcp().unwrap().seq, 7u32.wrapping_add(12345));
-    assert_eq!(fake[8], 3);
-    assert_eq!(result.checksums.tcp, Some(true));
-    assert!(testutil::checksums_valid(fake));
-
-    // То же для UDP: номер последовательности к нему не относится.
-    let datagram = [vec![0xC0, 0, 0, 0, 1], vec![0x33; 100]].concat();
-    let bytes = testutil::udp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 5000, 443, &datagram);
-    let pkt = Packet::parse(&bytes).unwrap();
-    let result = desync::rewrite(&pkt, &mut out, desync::fake(&pkt, &cfg, None, None)).unwrap();
-    let fake = &out[..result.len];
-    let parsed = Packet::parse(fake).unwrap();
-    assert_eq!(parsed.l4, L4::Udp);
-    assert_eq!(parsed.payload(), &datagram[..64]);
-    assert_eq!(result.checksums.udp, Some(true));
-    assert!(testutil::checksums_valid(fake));
-}
-
-#[test]
-fn fake_over_ipv6_sets_hop_limit_without_ip_checksum() {
-    let cfg = DesyncConfig {
-        fake_ttl: Some(3),
-        ..DesyncConfig::default()
-    };
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let bytes = testutil::tcp_ipv6(&hello);
-    let pkt = Packet::parse(&bytes).unwrap();
-    let mut out = [0u8; 2048];
-    let result = desync::rewrite(&pkt, &mut out, desync::fake(&pkt, &cfg, None, None)).unwrap();
-    let fake = &out[..result.len];
-    assert_eq!(fake[7], 3);
-    assert_eq!(result.checksums.ip, None);
-    assert!(testutil::checksums_valid(fake));
-    // Поля ip_id в IPv6 нет.
-    assert_eq!(desync::generated_ip_id(IpIdMode::Zero, &pkt, 0), None);
-}
-
-#[test]
-fn multisplit_matches_the_captured_zapret_layout() {
-    // Перекрытие 5 на шаблоне из 4 байт: шаблон зацикливается.
-    let cfg = DesyncConfig {
-        split_positions: vec![1],
-        split_overlap: DesyncConfig::overlap_from(&[0xAA, 0xBB, 0xCC, 0xDD], 5),
-        ..DesyncConfig::default()
-    };
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 1000, true, &hello);
-    let pkt = Packet::parse(&bytes).unwrap();
+/// Части разреза запроса как пакеты.
+fn cut(bytes: &[u8], split: &Action, mss: Option<u16>) -> Vec<Vec<u8>> {
+    let pkt = Packet::parse(bytes).unwrap();
     let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &cfg, L7::Unknown, None, &mut parts).unwrap();
-    assert_eq!(count, 2);
-    let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
-    let first = desync::rewrite(&pkt, &mut a, parts[0]).unwrap();
-    let second = desync::rewrite(&pkt, &mut b, parts[1]).unwrap();
-    let (one, two) = (&a[..first.len], &b[..second.len]);
+    let count = desync::multisplit(
+        pkt.payload(),
+        pkt.tcp().unwrap().seq,
+        L7::Unknown,
+        &split.args,
+        pkt.payload,
+        mss,
+        &mut parts,
+    )
+    .unwrap();
+    let mut out = [0u8; 4096];
+    parts[..count]
+        .iter()
+        .map(|part| {
+            let result = desync::rewrite(&pkt, &mut out, *part).unwrap();
+            out[..result.len].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn multisplit_parts_take_the_request_headers_and_shift_the_sequence() {
+    // Перекрытие 5 на шаблоне из 4 байт: шаблон зацикливается.
+    let split = action(ActionKind::Multisplit, |a| {
+        a.args.positions = vec![SplitPos::after(1)];
+        a.args.overlap = overlap_from(&[0xAA, 0xBB, 0xCC, 0xDD], 5);
+    });
+    let (bytes, hello) = hello_packet(1000, 512);
+    let parts = cut(&bytes, &split, None);
+    assert_eq!(parts.len(), 2);
+    let (one, two) = (parts[0].as_slice(), parts[1].as_slice());
     let (p1, p2) = (Packet::parse(one).unwrap(), Packet::parse(two).unwrap());
 
     // Первая часть: перекрытие + первый байт запроса, номер сдвинут назад на перекрытие.
@@ -426,94 +292,98 @@ fn multisplit_matches_the_captured_zapret_layout() {
     assert_eq!(p1.tcp().unwrap().flags & TCP_PSH, TCP_PSH);
     assert_eq!(p2.tcp().unwrap().flags & TCP_PSH, TCP_PSH);
     assert_eq!((one[8], two[8]), (bytes[8], bytes[8]));
-    assert_eq!(
-        second.checksums,
-        desync::Checksums {
-            ip: Some(true),
-            tcp: Some(true),
-            udp: None
-        }
-    );
     assert!(testutil::checksums_valid(one));
     assert!(testutil::checksums_valid(two));
 }
 
 #[test]
 fn multisplit_positions_are_sorted_and_bounded() {
-    let hello = testutil::client_hello("www.youtube.com", 1200);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
-    let pkt = Packet::parse(&bytes).unwrap();
-    let cfg = DesyncConfig {
-        split_positions: vec![600, 5, 0, 5, 100_000],
-        ..DesyncConfig::default()
+    let beyond = SplitPos {
+        marker: None,
+        offset: 100_000,
     };
-    let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &cfg, L7::Unknown, None, &mut parts).unwrap();
-    assert_eq!(count, 3);
-    let mut buffer = [0u8; 2048];
+    let split = action(ActionKind::Multisplit, |a| {
+        a.args.positions = vec![
+            SplitPos::after(600),
+            SplitPos::after(5),
+            SplitPos::after(0),
+            SplitPos::after(5),
+            beyond,
+        ];
+    });
+    let (bytes, _) = hello_packet(7, 1200);
+    let parts = cut(&bytes, &split, None);
+    assert_eq!(parts.len(), 3);
     let mut reassembled = Vec::new();
-    for (index, part) in parts[..count].iter().enumerate() {
-        let result = desync::rewrite(&pkt, &mut buffer, *part).unwrap();
-        let parsed = Packet::parse(&buffer[..result.len]).unwrap();
+    for (index, part) in parts.iter().enumerate() {
+        let parsed = Packet::parse(part).unwrap();
         assert_eq!(
             parsed.tcp().unwrap().seq,
             7 + [0usize, 5, 600][index] as u32
         );
         reassembled.extend_from_slice(parsed.payload());
-        assert!(testutil::checksums_valid(&buffer[..result.len]));
+        assert!(testutil::checksums_valid(part));
     }
-    assert_eq!(reassembled, pkt.payload());
+    assert_eq!(reassembled, Packet::parse(&bytes).unwrap().payload());
 
     // Нет ни одной допустимой позиции — разреза нет.
-    let none = DesyncConfig {
-        split_positions: vec![0, 100_000],
-        ..DesyncConfig::default()
-    };
-    assert!(desync::multisplit(&pkt, &none, L7::Unknown, None, &mut parts).is_none());
+    let none = action(ActionKind::Multisplit, |a| {
+        a.args.positions = vec![SplitPos::after(0), beyond];
+    });
+    let pkt = Packet::parse(&bytes).unwrap();
+    let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
+    assert!(
+        desync::multisplit(
+            pkt.payload(),
+            7,
+            L7::Unknown,
+            &none.args,
+            pkt.payload,
+            None,
+            &mut parts
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn overlap_is_cancelled_when_it_would_not_fit_the_mtu() {
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
-    let pkt = Packet::parse(&bytes).unwrap();
-    let tight = DesyncConfig {
-        split_positions: vec![1],
-        split_overlap: vec![0xEE; 1480],
-        mtu: 1500,
-        ..DesyncConfig::default()
-    };
-    let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-    let count = desync::multisplit(&pkt, &tight, L7::Unknown, None, &mut parts).unwrap();
-    assert_eq!(count, 2);
+    let (bytes, hello) = hello_packet(7, 512);
+    let tight = action(ActionKind::Multisplit, |a| {
+        a.args.positions = vec![SplitPos::after(1)];
+        a.args.overlap = vec![0xEE; 1480];
+    });
+    let parts = cut(&bytes, &tight, None);
+    assert_eq!(parts.len(), 2);
     // Заголовки 40 + перекрытие 1480 + 1 байт = 1521 > 1500: перекрытие отменено.
-    assert!(parts[0].prefix.is_empty());
-    assert_eq!(parts[0].seq, Some(7));
+    assert_eq!(Packet::parse(&parts[0]).unwrap().payload(), &hello[..1]);
+    assert_eq!(Packet::parse(&parts[0]).unwrap().tcp().unwrap().seq, 7);
 
     // При большем MTU перекрытие остаётся.
-    let roomy = DesyncConfig {
-        mtu: 1600,
-        ..tight.clone()
-    };
-    let count = desync::multisplit(&pkt, &roomy, L7::Unknown, None, &mut parts).unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(parts[0].prefix.len(), 1480);
-    assert_eq!(parts[0].seq, Some(7u32.wrapping_sub(1480)));
+    let roomy = action(ActionKind::Multisplit, |a| {
+        a.args.mtu = 1600;
+        a.args.positions = vec![SplitPos::after(1)];
+        a.args.overlap = vec![0xEE; 1480];
+    });
+    let parts = cut(&bytes, &roomy, None);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(Packet::parse(&parts[0]).unwrap().payload().len(), 1481);
+    assert_eq!(
+        Packet::parse(&parts[0]).unwrap().tcp().unwrap().seq,
+        7u32.wrapping_sub(1480)
+    );
 }
 
 #[test]
 fn generated_ip_id_counts_from_the_original() {
     let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &[0x16]);
     let pkt = Packet::parse(&bytes).unwrap();
-    assert_eq!(
-        desync::generated_ip_id(IpIdMode::Seq, &pkt, 0),
-        Some(0x1235)
-    );
-    assert_eq!(
-        desync::generated_ip_id(IpIdMode::Seq, &pkt, 2),
-        Some(0x1237)
-    );
-    assert_eq!(desync::generated_ip_id(IpIdMode::Zero, &pkt, 2), Some(0));
+    let mut rng = rabz::rng::Rng::new(1);
+    let mut ids = IpIds::default();
+    assert_eq!(ids.assign(IpIdMode::Seq, &pkt, &mut rng), Some(0x1234));
+    assert_eq!(ids.assign(IpIdMode::Seq, &pkt, &mut rng), Some(0x1235));
+    assert_eq!(ids.assign(IpIdMode::Zero, &pkt, &mut rng), Some(0));
+    assert_eq!(ids.assign(IpIdMode::Keep, &pkt, &mut rng), None);
 }
 
 #[test]
@@ -549,7 +419,7 @@ fn ip_id_and_timestamp_edits_reach_the_wire_format() {
     };
     let result = desync::rewrite(&pkt, &mut out, edit).unwrap();
     assert_eq!(
-        tcp_tsval(&Packet::parse(&out[..result.len]).unwrap()),
+        desync::tcp_tsval(&Packet::parse(&out[..result.len]).unwrap()),
         Some(5)
     );
     assert_eq!(result.checksums.tcp, Some(true));
@@ -564,12 +434,10 @@ fn ip_id_and_timestamp_edits_reach_the_wire_format() {
 
 #[test]
 fn rewrite_refuses_a_buffer_that_is_too_small() {
-    let hello = testutil::client_hello("www.youtube.com", 512);
-    let bytes = testutil::tcp_ipv4([10, 0, 0, 2], [1, 2, 3, 4], 51_000, 443, 7, true, &hello);
+    let (bytes, _) = hello_packet(7, 512);
     let pkt = Packet::parse(&bytes).unwrap();
     let mut small = [0u8; 16];
-    let cfg = DesyncConfig::default();
-    let rewrite = desync::fake(&pkt, &cfg, None, None);
+    let rewrite = desync::Rewrite::default();
     assert!(desync::rewrite(&pkt, &mut small, rewrite).is_none());
 }
 

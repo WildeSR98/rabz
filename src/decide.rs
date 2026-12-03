@@ -1,24 +1,26 @@
-//! Решение по пакету: найти поток, опознать запрос, подобрать профиль и решить,
-//! что делать с пакетом; заодно сообщить детектору о неудачах и успехах.
+//! Решение по пакету: найти поток, узнать вид нагрузки, подобрать профиль и
+//! решить, какие воздействия профиля исполнить; заодно сообщить детектору о
+//! неудачах и успехах.
 //!
-//! Отбор профиля повторяет zapret (`dp_match`): профили проверяются по порядку,
-//! берётся первый подошедший. Поток помнит привязанный профиль; поиск идёт
-//! заново, только когда в потоке впервые становится известно имя хоста.
+//! Отбор профиля повторяет zapret2: профили проверяются по порядку, берётся
+//! первый подошедший. Поток помнит привязанный профиль; поиск идёт заново,
+//! только когда в потоке впервые становится известно имя хоста.
 //!
 //! Крупный запрос — ClientHello браузера около 1,8 КБ — приходит частями: по
 //! сегментам TCP или по пакетам QUIC, причём имя хоста лежит в конце. Чтобы его
 //! прочитать, первые части задерживаются в потоке, а когда запрос собран,
-//! уходит подряд: первая часть с воздействием, остальные как есть. Не дождавшись
-//! продолжения, задержанное отпускают как есть.
+//! цепочка воздействий исполняется один раз по всему блоку; остальные
+//! задержанные сегменты отбрасываются, если сработал разрез, иначе уходят как
+//! есть. Не дождавшись продолжения, задержанное отпускают как есть.
 
-use crate::config::Cutoff;
+use crate::config::{Action, ActionKind, PayloadKind};
 use crate::detect::FailSeries;
 use crate::flow::{
     ADDR_LEN, Flow, FlowKey, FlowTable, HOST_MAX, Held, Hold, L7, Reassembly, Verdict,
 };
 use crate::lists::AutoList;
 use crate::packet::{L4, Packet, Tcp, http, l7, quic, tls};
-use crate::strategy::{DetectorConfig, L7Filter, Profile, Proto, Strategy};
+use crate::strategy::{DetectorConfig, Profile, Proto, Strategy};
 
 /// Сколько миллисекунд ждать продолжения задержанного запроса.
 pub const HOLD_MS: u64 = 150;
@@ -31,24 +33,38 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 
 /// Что сделать с пакетом.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Action {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Decision {
     /// Вернуть в ядро как есть.
     #[default]
     Pass,
     /// Оставить в потоке: задержан ради сборки запроса из частей.
     Hold,
-    /// Применить воздействие профиля.
-    /// `mss` — предел сегмента, названный в SYN потока: от него зависит перекрытие разреза.
-    Desync {
+    /// Исполнить цепочку воздействий профиля. `active` — bitmask воздействий,
+    /// которым этот пакет разрешён по виду нагрузки и пределу (бит с номером
+    /// воздействия в цепочке); `mss` — предел сегмента, названный в SYN потока.
+    Chain {
         profile: usize,
-        kind: L7,
+        kind: PayloadKind,
         udp: bool,
         mss: Option<u16>,
+        active: u64,
     },
-    /// Заменить SYN клиента SYN с приклеенными данными (режим `syndata` профиля);
-    /// исходный SYN не отправляется.
-    Syndata { profile: usize },
+    /// Запрос собран из сегментов: цепочка исполняется один раз по всему
+    /// блоку `request` с заголовками первого сегмента; `rest` — остальные
+    /// задержанные сегменты.
+    Assembled {
+        profile: usize,
+        kind: PayloadKind,
+        udp: bool,
+        mss: Option<u16>,
+        active: u64,
+        request: Vec<u8>,
+        rest: Vec<Held>,
+    },
+    /// Заменить SYN клиента SYN с приклеенными данными (воздействие `action`
+    /// профиля); исходный SYN не отправляется.
+    Syndata { profile: usize, action: usize },
 }
 
 /// Событие для журнала.
@@ -63,12 +79,12 @@ pub enum Event {
 /// Итог обработки одного пакета.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Step {
-    /// Пакеты, задержанные раньше: отправить до текущего, каждый со своим действием.
-    pub release: Vec<(Held, Action)>,
-    /// Действие с текущим пакетом.
-    pub action: Action,
+    /// Пакеты, задержанные раньше: отправить до текущего, каждый со своим решением.
+    pub release: Vec<(Held, Decision)>,
+    /// Решение по текущему пакету.
+    pub action: Decision,
     pub event: Option<Event>,
-    /// Запрос только что собрали из частей: задержанные уходят с воздействием.
+    /// Запрос только что собрали из частей.
     pub assembled: bool,
     /// Детектор отметил неудачу потока (серия могла ещё не завершиться).
     pub failed: bool,
@@ -130,26 +146,25 @@ impl<'a> Decider<'a> {
             self.holds = self.holds.saturating_sub(1);
             step.release.extend(release_all(*hold));
         }
-        flow.packets = flow.packets.wrapping_add(1);
         match pkt.l4 {
             L4::Tcp(tcp) => {
                 // SYN отмечает начало нумерации и может уйти с данными (`syndata`).
                 if tcp.flags & TCP_SYN != 0 {
                     flow.seq0 = tcp.seq;
                     flow.mss = crate::desync::tcp_mss(pkt);
+                    flow.packets = flow.packets.wrapping_add(1);
                     step.action = self.syndata(flow, pkt, tcp.seq);
                     return step;
                 }
+                // Пустой ACK оригинал не перехватывает (по умолчанию) и не считает.
                 if pkt.payload().is_empty() {
                     return step;
                 }
-                flow.data = flow.data.wrapping_add(1);
-                if !flow.have_req {
-                    flow.seq0 = tcp.seq.wrapping_sub(1);
-                }
+                count_data(flow, tcp.seq);
                 self.tcp(flow, pkt, tcp, addr, &mut step);
             }
             L4::Udp => {
+                flow.packets = flow.packets.wrapping_add(1);
                 flow.data = flow.data.wrapping_add(1);
                 self.udp(flow, pkt, addr, &mut step);
             }
@@ -164,11 +179,11 @@ impl<'a> Decider<'a> {
     }
 
     /// Отпускает задержанные пакеты, у которых истёк срок.
-    pub fn expire(&mut self, flows: &mut FlowTable, now_ms: u64) -> Vec<(Held, Action)> {
+    pub fn expire(&mut self, flows: &mut FlowTable, now_ms: u64) -> Vec<(Held, Decision)> {
         flows
             .expire(now_ms)
             .inspect(|_| self.holds = self.holds.saturating_sub(1))
-            .flat_map(|hold| hold.packets.into_iter().map(|held| (held, Action::Pass)))
+            .flat_map(|hold| hold.packets.into_iter().map(|held| (held, Decision::Pass)))
             .collect()
     }
 
@@ -223,22 +238,24 @@ impl<'a> Decider<'a> {
                 return;
             }
         }
-        let host = match flow.l7 {
-            L7::Tls => tls::client_hello_sni(payload),
-            L7::Http => http::request_host(payload),
+        // Вид нагрузки — по сигнатуре в начале сегмента: у соединения TLS только
+        // сегмент с началом ClientHello — `tls_client_hello`, у HTTP каждый
+        // сегмент — `http_req`, остальные — «неизвестно».
+        let kind = tcp_payload_kind(flow.l7, payload);
+        let request = match kind {
+            PayloadKind::TlsClientHello => tls::client_hello_sni(payload),
+            PayloadKind::HttpRequest => http::request_host(payload),
             _ => None,
         };
-        let action = self.decide(
+        step.action = self.decide(
             flow,
             Proto::Tcp,
-            flow.l7,
-            host,
-            false,
+            kind,
+            request,
             flow.packets,
             flow.data,
             tcp.seq,
         );
-        step.action = action;
     }
 
     /// Следит за первым запросом потока: повторами его байтов и данными за его
@@ -285,12 +302,12 @@ impl<'a> Decider<'a> {
 
     fn udp(&mut self, flow: &mut Flow, pkt: &Packet<'_>, addr: [u8; ADDR_LEN], step: &mut Step) {
         let datagram = pkt.payload();
-        let kind = l7::classify_udp(datagram);
-        flow.l7 = kind;
+        let l7 = l7::classify_udp(datagram);
+        flow.l7 = l7;
         // Детектор: повторные Initial без ответа; любой другой пакет — ответ получен.
         if !flow.have_req {
             flow.have_req = true;
-        } else if kind == L7::Quic {
+        } else if l7 == L7::Quic {
             flow.repeats = flow.repeats.saturating_add(1);
             if flow.repeats >= u32::from(self.detector.retrans_threshold) {
                 self.fail(flow, step);
@@ -298,44 +315,27 @@ impl<'a> Decider<'a> {
         } else {
             self.succeed(flow);
         }
-        if kind != L7::Quic {
-            step.action = self.decide(
-                flow,
-                Proto::Udp,
-                kind,
-                None,
-                false,
-                flow.packets,
-                flow.data,
-                0,
-            );
+        // Вид нагрузки Initial получает каждый пакет Initial — читается он или
+        // нет; пустая датаграмма — «пусто».
+        let kind = if datagram.is_empty() {
+            PayloadKind::Empty
+        } else {
+            PayloadKind::from_l7(l7)
+        };
+        let plain = |this: &mut Self, flow: &mut Flow| {
+            this.decide(flow, Proto::Udp, kind, None, flow.packets, flow.data, 0)
+        };
+        if l7 != L7::Quic {
+            step.action = plain(self, flow);
             return;
         }
         let Some(len) = quic::decrypt_initial(datagram, &mut self.clean) else {
             // Не расшифрован: клиент защитил пакет неподдержёным шифром.
-            step.action = self.decide(
-                flow,
-                Proto::Udp,
-                kind,
-                None,
-                true,
-                flow.packets,
-                flow.data,
-                0,
-            );
+            step.action = plain(self, flow);
             return;
         };
         let Some(pieces) = quic::crypto_pieces(&self.clean[..len], &mut self.crypto) else {
-            step.action = self.decide(
-                flow,
-                Proto::Udp,
-                kind,
-                None,
-                true,
-                flow.packets,
-                flow.data,
-                0,
-            );
+            step.action = plain(self, flow);
             return;
         };
         if flow.reasm.active {
@@ -360,16 +360,7 @@ impl<'a> Decider<'a> {
                 | usize::from(self.crypto[2]) << 8
                 | usize::from(self.crypto[3]));
         if !(self.crypto[0] == 0x01 && pieces.ranges[0].0 == 0 && need <= quic::BUFFER_LEN) {
-            step.action = self.decide(
-                flow,
-                Proto::Udp,
-                kind,
-                None,
-                true,
-                flow.packets,
-                flow.data,
-                0,
-            );
+            step.action = plain(self, flow);
             return;
         }
 
@@ -381,7 +372,6 @@ impl<'a> Decider<'a> {
                 Proto::Udp,
                 kind,
                 host.as_deref(),
-                false,
                 flow.packets,
                 flow.data,
                 0,
@@ -389,16 +379,7 @@ impl<'a> Decider<'a> {
             return;
         }
         if flow.gave_up {
-            step.action = self.decide(
-                flow,
-                Proto::Udp,
-                kind,
-                None,
-                true,
-                flow.packets,
-                flow.data,
-                0,
-            );
+            step.action = plain(self, flow);
             return;
         }
         // Первая часть ClientHello: задерживаем до остальных.
@@ -450,7 +431,7 @@ impl<'a> Decider<'a> {
             bytes: bytes.to_vec(),
             addr,
         });
-        step.action = Action::Hold;
+        step.action = Decision::Hold;
         if complete {
             self.complete(flow, step);
         }
@@ -465,10 +446,10 @@ impl<'a> Decider<'a> {
         flow.reasm.active = false;
         flow.gave_up = true;
         step.release
-            .extend(hold.packets.into_iter().map(|held| (held, Action::Pass)));
+            .extend(hold.packets.into_iter().map(|held| (held, Decision::Pass)));
     }
 
-    /// Запрос собран: читаем из него имя хоста и решаем для первой части.
+    /// Запрос собран: читаем из него имя хоста и решаем для всего блока — один раз.
     fn complete(&mut self, flow: &mut Flow, step: &mut Step) {
         let Some(hold) = flow.hold.take() else {
             return;
@@ -477,76 +458,106 @@ impl<'a> Decider<'a> {
         flow.reasm.active = false;
         step.assembled = true;
         let mut host = [0u8; HOST_MAX];
-        let (kind, name) = match flow.l7 {
-            L7::Tls => (L7::Tls, tls::client_hello_sni(&flow.assembled)),
-            _ => (L7::Quic, tls::handshake_sni(&flow.assembled)),
+        let request = std::mem::take(&mut flow.assembled);
+        let (proto, kind, name) = match flow.l7 {
+            L7::Tls => (
+                Proto::Tcp,
+                PayloadKind::TlsClientHello,
+                tls::client_hello_sni(&request),
+            ),
+            _ => (
+                Proto::Udp,
+                PayloadKind::QuicInitial,
+                tls::handshake_sni(&request),
+            ),
         };
         let name = name.filter(|name| name.len() <= HOST_MAX).map(|name| {
             host[..name.len()].copy_from_slice(name);
             &host[..name.len()]
         });
         let reasm = flow.reasm;
-        let action = self.decide(
+        let decision = self.decide(
             flow,
-            if kind == L7::Tls {
-                Proto::Tcp
-            } else {
-                Proto::Udp
-            },
+            proto,
             kind,
             name,
-            false,
             reasm.packets_at_start,
             reasm.data_at_start,
             reasm.seq_at_start,
         );
-        for (index, held) in hold.packets.into_iter().enumerate() {
-            step.release
-                .push((held, if index == 0 { action } else { Action::Pass }));
+        let mut packets = hold.packets.into_iter();
+        let Some(first) = packets.next() else {
+            return;
+        };
+        // Остальные сегменты отправляются не будут, если разрез по блоку удастся.
+        let rest = packets.collect();
+        match decision {
+            Decision::Chain {
+                profile,
+                kind,
+                udp,
+                mss,
+                active,
+            } => step.release.push((
+                first,
+                Decision::Assembled {
+                    profile,
+                    kind,
+                    udp,
+                    mss,
+                    active,
+                    request,
+                    rest,
+                },
+            )),
+            other => {
+                step.release.push((first, other));
+                step.release
+                    .extend(rest.into_iter().map(|held| (held, Decision::Pass)));
+            }
         }
         // Текущий пакет уже в списке: отдельно его отправлять не нужно.
-        step.action = Action::Hold;
+        step.action = Decision::Hold;
     }
 
-    // --- Профиль и воздействие -------------------------------------------------
+    // --- Профиль и воздействия ------------------------------------------------
 
-    /// Подбирает профиль, если нужно, и решает, применять ли воздействие.
+    /// Подбирает профиль, если нужно, и находит воздействия, которым этот пакет
+    /// разрешён: по виду нагрузки, транспорту и пределу направления запроса.
     ///
     /// `request` — имя хоста из этого пакета, если в нём начинается запрос
-    /// (ClientHello, запрос HTTP, Initial с ClientHello); иначе `None`.
-    /// Воздействие получает только такой пакет: остальные сегменты потока
-    /// проходят как есть, даже если имя хоста в потоке уже известно.
+    /// (ClientHello, запрос HTTP, Initial с ClientHello); иначе `None`. Счётчики
+    /// `packets`, `data` и номер `seq` — на момент первого сегмента запроса.
     #[allow(clippy::too_many_arguments)]
     fn decide(
         &mut self,
         flow: &mut Flow,
         proto: Proto,
-        kind: L7,
+        kind: PayloadKind,
         request: Option<&[u8]>,
-        unreadable: bool,
         packets: u32,
         data: u32,
         seq: u32,
-    ) -> Action {
-        // Имя хоста запоминается с первого запроса, где оно нашлось.
-        let had_host = flow.host().is_some();
-        if !flow.host_known && (proto == Proto::Tcp || kind == L7::Quic) {
+    ) -> Decision {
+        // Имя хоста запоминается с первого запроса, где его стало искать.
+        if !flow.host_known {
             flow.set_host(request);
         }
         // Имя копируется на стек: дальше поток меняется, а список профилей читается.
+        let had_host = flow.host().is_some();
         let mut host = [0u8; HOST_MAX];
         let host = flow.host().map(|name| {
             host[..name.len()].copy_from_slice(name);
             &host[..name.len()]
         });
         let has_host = host.is_some();
-        let is_request = request.is_some();
         if flow.profile.is_none() || (!had_host && has_host) {
             flow.profile = Some(self.find_profile(flow, proto, kind, host));
             flow.listed = flow.profile_index().is_some_and(|index| {
-                !self.strategy.profiles[index as usize].desync.autolist
+                let profile = &self.strategy.profiles[index as usize];
+                !profile.autolist
                     || host.is_some_and(|host| {
-                        self.strategy.profiles[index as usize].lists_host(host, &|host| {
+                        profile.lists_host(host, &|host| {
                             self.autolist
                                 .is_some_and(|autolist| autolist.contains(host))
                         })
@@ -556,69 +567,74 @@ impl<'a> Decider<'a> {
                 && !flow.listed
                 && flow
                     .profile_index()
-                    .is_some_and(|index| self.strategy.profiles[index as usize].desync.autolist);
+                    .is_some_and(|index| self.strategy.profiles[index as usize].autolist);
         }
         let Some(index) = flow.profile_index() else {
-            return Action::Pass;
+            return Decision::Pass;
         };
-        let desync = &self.strategy.profiles[index as usize].desync;
+        let profile = &self.strategy.profiles[index as usize];
         // Профиль с автолистом подходит любому потоку на своих портах, но
-        // воздействие получает только запрос хоста из листа или из автолиста.
-        if desync.autolist && !(is_request && flow.listed) {
-            return Action::Pass;
+        // воздействие получает только поток хоста из листа или из автолиста.
+        if profile.autolist && !flow.listed {
+            return Decision::Pass;
         }
-        // Без имени хоста HTTP и TLS не трогаются никогда; QUIC и неопознанный
-        // трафик — только с «любым протоколом».
-        let allowed = match kind {
-            L7::Http | L7::Tls => is_request,
-            L7::Quic => is_request || (unreadable && desync.any_protocol),
-            L7::Unknown => desync.any_protocol,
-            L7::Discord | L7::Stun => true,
-            L7::Wireguard | L7::Dht => false,
-        };
-        if !allowed || (!desync.fake && !desync.split) {
-            return Action::Pass;
+        let mut active = 0u64;
+        for (at, action) in profile.actions.iter().enumerate() {
+            if action_allows(action, kind, proto)
+                && action
+                    .standard
+                    .out_range
+                    .within(packets, data, seq, flow.seq0)
+            {
+                active |= 1 << at;
+            }
         }
-        if desync
-            .cutoff
-            .is_some_and(|cutoff| past_cutoff(cutoff, packets, data, seq, flow.seq0))
-        {
-            return Action::Pass;
+        if active == 0 {
+            return Decision::Pass;
         }
-        Action::Desync {
+        Decision::Chain {
             profile: usize::from(index),
             kind,
             udp: proto == Proto::Udp,
             mss: flow.mss,
+            active,
         }
     }
 
-    /// SYN с данными: первый подходящий потоку профиль с режимом `syndata`.
+    /// SYN с данными: первый подходящий потоку профиль с воздействием `syndata`
+    /// в пределах своего предела.
     ///
     /// SYN с данными или с опцией TCP Fast Open не трогается: их изменение
-    /// ломает соединение. Профили без этого режима пропускаются — SYN без имени
-    /// хоста им всё равно не на что применить, а профиль с автолистом иначе
+    /// ломает соединение. Профиль с автолистом пропускается — иначе он
     /// заслонял бы SYN на своих портах.
-    fn syndata(&self, flow: &Flow, pkt: &Packet<'_>, seq: u32) -> Action {
+    fn syndata(&self, flow: &Flow, pkt: &Packet<'_>, seq: u32) -> Decision {
         if !pkt.payload().is_empty() || crate::desync::has_fastopen(pkt) {
-            return Action::Pass;
+            return Decision::Pass;
         }
         let port = flow.key.map_or(0, |key| key.server_port);
         self.strategy
             .profiles
             .iter()
             .enumerate()
-            .find(|(_, profile)| {
-                self.matches(profile, flow, port, Proto::Tcp, L7::Unknown, None)
-                    && profile.desync.syndata
-                    && !profile
-                        .desync
-                        .cutoff
-                        .is_some_and(|cutoff| past_cutoff(cutoff, flow.packets, 0, seq, flow.seq0))
+            .find_map(|(index, profile)| {
+                if profile.autolist
+                    || !self.matches(profile, flow, port, Proto::Tcp, PayloadKind::Empty, None)
+                {
+                    return None;
+                }
+                let action = profile.actions.iter().position(|action| {
+                    action.kind == ActionKind::Syndata
+                        && action
+                            .standard
+                            .out_range
+                            .within(flow.packets, 0, seq, flow.seq0)
+                })?;
+                Some(Decision::Syndata {
+                    profile: index,
+                    action,
+                })
             })
-            .map_or(Action::Pass, |(index, _)| Action::Syndata {
-                profile: index,
-            })
+            .unwrap_or(Decision::Pass)
     }
 
     /// Первый подошедший профиль — в порядке стратегии.
@@ -626,7 +642,7 @@ impl<'a> Decider<'a> {
         &self,
         flow: &Flow,
         proto: Proto,
-        kind: L7,
+        kind: PayloadKind,
         host: Option<&[u8]>,
     ) -> Option<u16> {
         let port = flow.key.map_or(0, |key| key.server_port);
@@ -645,28 +661,21 @@ impl<'a> Decider<'a> {
         flow: &Flow,
         port: u16,
         proto: Proto,
-        kind: L7,
+        kind: PayloadKind,
         host: Option<&[u8]>,
     ) -> bool {
-        let filter = match kind {
-            L7::Http => Some(L7Filter::Http),
-            L7::Tls => Some(L7Filter::Tls),
-            L7::Quic => Some(L7Filter::Quic),
-            L7::Discord => Some(L7Filter::Discord),
-            L7::Stun => Some(L7Filter::Stun),
-            L7::Unknown => Some(L7Filter::Unknown),
-            // Известные протоколы, которые движок не трогает, не подходят ни под какой фильтр.
-            L7::Wireguard | L7::Dht => None,
-        };
+        // Виды без своего протокола (пустые пакеты, WireGuard, DHT) подходят
+        // только профилю без отбора по протоколу.
+        let filter = kind.l7_filter();
         profile.proto == proto
             && profile.matches_port(port)
             && (profile.l7.is_empty() || filter.is_some_and(|filter| profile.matches_l7(filter)))
             // Профиль с хостлистом не подходит, пока имя хоста неизвестно.
-            && ((profile.desync.autolist || host.is_some()) || !profile.has_hostlists())
+            && ((profile.autolist || host.is_some()) || !profile.has_hostlists())
             && flow.key.is_some_and(|key| {
                 profile.matches_address(key.server) && profile.matches_l3(key.server)
             })
-            && (profile.desync.autolist
+            && (profile.autolist
                 || !profile.has_hostlists()
                 || host.is_some_and(|host| {
                     profile.lists_host(host, &|host| {
@@ -741,20 +750,39 @@ impl<'a> Decider<'a> {
     }
 }
 
-/// Предел `cutoff` достигнут: воздействие для потока прекращается.
-fn past_cutoff(cutoff: Cutoff, packets: u32, data: u32, seq: u32, seq0: u32) -> bool {
-    let value = match cutoff.kind {
-        crate::config::CutoffKind::Packets => packets,
-        crate::config::CutoffKind::Data => data,
-        crate::config::CutoffKind::Sequence => seq.wrapping_sub(seq0),
-    };
-    value >= cutoff.value
+/// Сегмент TCP с данными: увеличить счётчики потока и, если SYN не виден,
+/// считать номер первого байта данных началом нумерации.
+fn count_data(flow: &mut Flow, seq: u32) {
+    flow.packets = flow.packets.wrapping_add(1);
+    flow.data = flow.data.wrapping_add(1);
+    if !flow.have_req {
+        flow.seq0 = seq.wrapping_sub(1);
+    }
 }
 
-fn release_all(hold: Hold) -> Vec<(Held, Action)> {
+/// Вид нагрузки сегмента TCP с данными — как в zapret2: у соединения TLS лишь
+/// сегмент с началом ClientHello — `tls_client_hello`, у соединения HTTP каждый
+/// сегмент с данными — `http_req`, остальное — «неизвестно».
+fn tcp_payload_kind(connection: L7, payload: &[u8]) -> PayloadKind {
+    match connection {
+        L7::Tls if l7::is_client_hello_start(payload) => PayloadKind::TlsClientHello,
+        L7::Http => PayloadKind::HttpRequest,
+        _ => PayloadKind::Unknown,
+    }
+}
+
+/// Разрешено ли воздействие этому пакету: вид нагрузки и транспорт.
+fn action_allows(action: &Action, kind: PayloadKind, proto: Proto) -> bool {
+    let udp = proto == Proto::Udp;
+    !(action.kind.tcp_only() && udp)
+        && !(action.kind.udp_only() && !udp)
+        && action.standard.payload.allows(kind)
+}
+
+fn release_all(hold: Hold) -> Vec<(Held, Decision)> {
     hold.packets
         .into_iter()
-        .map(|held| (held, Action::Pass))
+        .map(|held| (held, Decision::Pass))
         .collect()
 }
 

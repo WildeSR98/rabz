@@ -135,7 +135,9 @@ impl Engine {
     ) -> Result<Self, StartError> {
         cfg.validate().map_err(StartError::Config)?;
         for profile in &strategy.profiles {
-            profile.desync.validate().map_err(StartError::Config)?;
+            for action in &profile.actions {
+                action.validate().map_err(StartError::Config)?;
+            }
         }
         let lib = Library::load().map_err(StartError::Library)?;
         let plan = ShardPlan::for_config(&cfg);
@@ -346,7 +348,7 @@ mod tests {
             vec![crate::config::PortRange::single(443)],
             false,
             Vec::new(),
-            crate::config::DesyncConfig::default(),
+            vec![crate::config::Action::new(crate::config::ActionKind::Fake)],
         );
         let engine = Engine::start(cfg, Arc::new(strategy), None, Arc::new(|_: String| {}));
         assert!(matches!(engine, Err(StartError::Config(_))));

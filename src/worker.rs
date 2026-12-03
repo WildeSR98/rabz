@@ -5,17 +5,22 @@
 //! одному потоку и выделяется один раз до входа в цикл. Пачка, где менять ничего
 //! не нужно, возвращается в ядро прямо из буфера приёма, без копирования.
 //!
-//! Запрос профиля превращается в серию пакетов: фейки (каждый — `fake_repeats`
-//! раз), затем части разреза с перекрытием у первой, либо сам запрос без
-//! изменений. Так же раскладывает запрос классический zapret.
+//! Профиль превращает запрос в серию пакетов: воздействия цепочки исполняются
+//! по порядку — у каждого свои фейки, копия запроса или разрез, — и так же
+//! ложатся в провод. Воздействие, которое шлёт фейки или копию, пропускает
+//! оригинал дальше по цепочке; разрез отправляет части и отбрасывает оригинал.
+//! Так раскладывает запрос zapret2.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use crate::config::{BATCH_MAX, Config, DesyncConfig, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP};
-use crate::decide::{Action, Decider, Event, Step};
-use crate::desync::{self, MAX_SPLIT_PARTS};
-use crate::flow::{FlowTable, L7};
+use crate::config::{
+    Action, ActionKind, BATCH_MAX, Config, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP, PayloadKind,
+    Standard,
+};
+use crate::decide::{Decider, Decision, Event, Step};
+use crate::desync::{self, Fooling, IpIds, MAX_SPLIT_PARTS, Rewrite, Segment};
+use crate::flow::{FlowTable, Held, L7};
 use crate::lists::AutoList;
 use crate::packet::{self, Packet};
 use crate::rng::Rng;
@@ -30,121 +35,91 @@ const PACKET_CELL: usize = 1600;
 /// Бюджет на заголовки IP и TCP в одном пакете: IPv4 с опциями и TCP с опциями,
 /// включая опцию MD5 signature дурения `md5sig`.
 const HEADER_CELL: usize = 80;
+/// Наименьший сегмент, на который стек режет данные по MSS; меньше только у
+/// соединений с экзотическим MTU.
+const MSS_FLOOR: usize = 536;
 
 /// Столько ошибок приёма подряд считаем неисправимыми.
 const MAX_RECV_ERRORS: u32 = 64;
 /// Столько неудач отправки в одной пачке считаем неисправимыми.
 const MAX_SEND_FAILURES: u32 = 8;
 
-/// Источник фейков для запроса.
-enum Fakes<'a> {
-    /// Файлы из профиля или заданные параметрами командной строки.
-    Files(&'a [Vec<u8>]),
-    /// Умолчание zapret, когда файлы не заданы.
-    Default(&'static [u8]),
-    /// Копия самого запроса — умолчание для TLS и HTTP.
-    Original,
-}
-
-impl Fakes<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Files(files) => files.len(),
-            Self::Default(_) | Self::Original => 1,
-        }
-    }
-
-    fn blob(&self, index: usize) -> Option<&[u8]> {
-        match self {
-            Self::Files(files) => Some(files[index].as_slice()),
-            Self::Default(blob) => Some(blob),
-            Self::Original => None,
-        }
-    }
-}
-
-/// Умолчания zapret для фейков без файла.
-fn default_fake(kind: L7, udp: bool) -> Option<&'static [u8]> {
+/// Умолчания zapret для фейков без файла — только у профиля из командной строки.
+fn default_fake(kind: PayloadKind, udp: bool) -> Option<&'static [u8]> {
     const ZEROS_256: [u8; 256] = [0; 256];
     const ZEROS_64: [u8; 64] = [0; 64];
     static QUIC: OnceLock<Vec<u8>> = OnceLock::new();
     match (kind, udp) {
-        (L7::Quic, _) => Some(QUIC.get_or_init(|| {
+        (PayloadKind::QuicInitial, _) => Some(QUIC.get_or_init(|| {
             let mut blob = vec![0u8; 620];
             blob[0] = 0x40;
             blob
         })),
-        (L7::Unknown, false) => Some(&ZEROS_256),
-        (L7::Unknown, true) | (L7::Discord, _) | (L7::Stun, _) => Some(&ZEROS_64),
+        (PayloadKind::Unknown, false) => Some(&ZEROS_256),
+        (PayloadKind::Unknown, true) | (PayloadKind::Discord, _) | (PayloadKind::Stun, _) => {
+            Some(&ZEROS_64)
+        }
         // Для TLS, HTTP и известных нетронутых протоколов умолчания нет.
         _ => None,
     }
 }
 
-/// Откуда брать фейки для запроса этого вида.
-fn fakes_for<'a>(desync: &'a DesyncConfig, kind: L7, udp: bool) -> Fakes<'a> {
-    let files = match (kind, udp) {
-        (L7::Tls, _) => &desync.fake_tls,
-        (L7::Http, _) => &desync.fake_http,
-        (L7::Quic, _) => &desync.fake_quic,
-        (L7::Discord, _) => &desync.fake_discord,
-        (L7::Stun, _) => &desync.fake_stun,
-        (L7::Unknown, true) => &desync.fake_unknown_udp,
-        (L7::Unknown, false) => &desync.fake_unknown,
-        _ => &desync.fake_unknown_udp,
-    };
-    if !files.is_empty() {
-        return Fakes::Files(files);
-    }
-    if !desync.fake_blobs.is_empty() {
-        return Fakes::Files(&desync.fake_blobs);
-    }
-    match default_fake(kind, udp) {
-        Some(blob) => Fakes::Default(blob),
-        None => Fakes::Original,
+/// Место в буфере отправки на данные `data` байт: сегментами по MSS, с заголовком на каждый.
+fn segmented_bytes(data: usize) -> usize {
+    data + (data / MSS_FLOOR + 1) * HEADER_CELL
+}
+
+/// Место на серию одного воздействия в худшем случае.
+fn worst_action_bytes(action: &Action) -> usize {
+    let repeats = usize::from(action.standard.repeats).min(MAX_FAKES);
+    // Части разреза вместе — не длиннее запроса с перекрытием, плюс заголовок на каждую.
+    let parts = segmented_bytes(MTU_MAX + MAX_OVERLAP) + MAX_SPLIT_PARTS * HEADER_CELL;
+    match action.kind {
+        ActionKind::Fake => {
+            let biggest = action
+                .args
+                .blobs
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .max(MAX_FAKE_LEN);
+            action.args.blobs.len().max(1) * repeats * segmented_bytes(biggest)
+        }
+        ActionKind::Send => repeats * segmented_bytes(MTU_MAX),
+        ActionKind::Syndata => segmented_bytes(action.args.syndata.len()),
+        ActionKind::Multisplit | ActionKind::Multidisorder => parts,
+        // Фейки из шаблона вокруг двух частей: по два повторённых фейка на каждую
+        // часть. Часть длиннее MAX_FAKE_LEN — редкость; серия тогда уходит двумя пачками.
+        ActionKind::Fakedsplit => parts + 4 * repeats * segmented_bytes(MAX_FAKE_LEN),
+        ActionKind::Hostfakesplit => parts + 2 * repeats * segmented_bytes(MAX_FAKE_LEN),
+        ActionKind::Udplen | ActionKind::QuicUpgrade => {
+            segmented_bytes(MTU_MAX) + segmented_bytes(MAX_FAKE_LEN)
+        }
+        ActionKind::Wssize | ActionKind::WssizeCompensate | ActionKind::WssizeFirstRetry => {
+            HEADER_CELL
+        }
     }
 }
 
-/// Сколько байт займёт вывод одного пакета в худшем случае — по всем профилям.
+/// Сколько байт займёт вывод одного запроса в худшем случае — по всем профилям:
+/// серия самой длинной цепочки, сам запрос и остальные сегменты собранного
+/// запроса, если их придётся отправить как есть.
 fn worst_output_bytes(strategy: &Strategy) -> usize {
     strategy
         .profiles
         .iter()
         .map(|profile| {
-            let d = &profile.desync;
-            let files = [
-                &d.fake_blobs,
-                &d.fake_tls,
-                &d.fake_http,
-                &d.fake_unknown,
-                &d.fake_quic,
-                &d.fake_discord,
-                &d.fake_stun,
-                &d.fake_unknown_udp,
-            ];
-            let biggest = files
+            profile
+                .actions
                 .iter()
-                .map(|files| {
-                    usize::from(d.fake_repeats).clamp(0, MAX_FAKES)
-                        * files.iter().map(Vec::len).max().unwrap_or(MAX_FAKE_LEN)
-                })
-                .max()
-                .unwrap_or(0);
-            // `fakedsplit` добавляет фейки из шаблона вокруг каждой части: до двух
-            // повторённых фейков на каждый байт запроса.
-            let forged = if d.fakedsplit {
-                (2 * usize::from(d.fake_repeats).min(MAX_FAKES) + 1) * (MAX_FAKE_LEN + HEADER_CELL)
-            } else {
-                0
-            };
-            biggest
-                + forged
-                + MAX_SPLIT_PARTS * HEADER_CELL
-                + d.split_overlap.len().min(MAX_OVERLAP)
-                + MTU_MAX
+                .map(worst_action_bytes)
+                .sum::<usize>()
+                + segmented_bytes(crate::decide::ASSEMBLY_MAX + 8 * HEADER_CELL)
         })
         .max()
         .unwrap_or(MTU_MAX)
+        .max(MTU_MAX)
 }
 
 /// Состояние одного воркера.
@@ -175,7 +150,8 @@ struct Hot<'a> {
     send_addr: Box<[Address]>,
     /// Сюда пишется очередная изменённая копия пакета.
     scratch: Box<[u8]>,
-    /// Сюда разворачивается шаблон `fakedsplit` на длину запроса.
+    /// Сюда разворачивается шаблон `fakedsplit` на длину запроса, правится
+    /// заготовка фейка и собирается чужое имя хоста.
     pattern: Box<[u8]>,
     /// Случайные байты для сгенерированных пакетов.
     rng: Rng,
@@ -218,7 +194,8 @@ impl<'a> Worker<'a> {
                 send_buf: vec![0; send_len].into_boxed_slice(),
                 send_addr: vec![Address::default(); BATCH_MAX].into_boxed_slice(),
                 scratch: vec![0; scratch_len].into_boxed_slice(),
-                pattern: vec![0; MTU_MAX].into_boxed_slice(),
+                // Самый длинный запрос сборки — ASSEMBLY_MAX; шаблон fakedsplit разворачивается на него.
+                pattern: vec![0; crate::decide::ASSEMBLY_MAX].into_boxed_slice(),
                 rng: Rng::from_entropy(),
             },
             recv_errors: 0,
@@ -325,9 +302,9 @@ impl<'a> Worker<'a> {
             &mut hot.pattern,
             &mut hot.rng,
         );
-        for (held, action) in expired {
+        for (held, decision) in expired {
             let addr = Address::from_bytes(held.addr);
-            sender.emit(action, &held.bytes, &addr)?;
+            sender.emit(decision, &held.bytes, &addr)?;
         }
         sender.flush()
     }
@@ -392,7 +369,7 @@ impl<'a> Worker<'a> {
                 .unwrap_or_default();
             // Событие или неудача детектора тоже требуют отчёта — быстрый путь их проглотил бы.
             untouched &= step.release.is_empty()
-                && step.action == Action::Pass
+                && step.action == Decision::Pass
                 && step.event.is_none()
                 && !step.failed;
             hot.steps.push(step);
@@ -413,10 +390,10 @@ impl<'a> Worker<'a> {
             return sender.pass_through(buf, addr);
         }
         // Медленный путь: каждый пакет обрабатываем вслед за задержанными до него.
-        for (i, step) in hot.steps.iter().enumerate() {
-            for (held, action) in &step.release {
+        for (i, step) in hot.steps.iter_mut().enumerate() {
+            for (held, decision) in step.release.drain(..) {
                 let held_addr = Address::from_bytes(held.addr);
-                sender.emit(*action, &held.bytes, &held_addr)?;
+                sender.emit(decision, &held.bytes, &held_addr)?;
             }
             if let Some(event) = &step.event {
                 if matches!(event, Event::AutolistAdded(_)) {
@@ -428,10 +405,11 @@ impl<'a> Worker<'a> {
                 Stats::add(&stats.failures, 1);
             }
             let bytes = &buf[start_of(i, ends)..ends[i]];
-            sender.emit(step.action, bytes, &addr[i])?;
-            if step.action == Action::Hold {
+            let decision = std::mem::take(&mut step.action);
+            if decision == Decision::Hold {
                 Stats::add(&stats.held, 1);
             }
+            sender.emit(decision, bytes, &addr[i])?;
             if step.assembled {
                 Stats::add(&stats.assembled, 1);
             }
@@ -463,6 +441,416 @@ struct SendBatch<'a> {
     addr: &'a mut [Address],
     len: usize,
     count: usize,
+}
+
+/// Готовый пакет серии: байты, число отправок и фейк ли это.
+type Built = (Vec<u8>, u8, bool);
+
+/// Серия пакетов, собранная по запросу цепочкой воздействий.
+#[derive(Default)]
+struct Series {
+    /// Пакеты в порядке отправки.
+    packets: Vec<Built>,
+    /// Разрез удался: оригинал запроса не отправляется.
+    split: bool,
+    /// Фейк с дурением по таймштампу без самой опции не отправлен.
+    skipped: bool,
+    /// Буфера не хватило на какой-то пакет серии: запрос уходит целиком.
+    broken: bool,
+}
+
+/// Что исполнить по пакету — из решения решающего.
+struct Chain<'a> {
+    kind: PayloadKind,
+    udp: bool,
+    mss: Option<u16>,
+    active: u64,
+    /// Собранный из сегментов запрос; `None` — запрос в самом пакете.
+    request: Option<&'a [u8]>,
+}
+
+/// Протокол прикладного уровня для маркеров разреза.
+fn l7_of(kind: PayloadKind) -> L7 {
+    match kind {
+        PayloadKind::HttpRequest => L7::Http,
+        PayloadKind::TlsClientHello => L7::Tls,
+        _ => L7::Unknown,
+    }
+}
+
+/// Дурение по таймштампу задано, а опции Timestamps в сегменте нет: такое
+/// дурение не сработает, и пакет с ним не отправляется.
+fn ts_blind(standard: &Standard, which: Fooling, pkt: &Packet<'_>) -> bool {
+    which == Fooling::Full && standard.tcp_ts.is_some() && desync::tcp_tsval(pkt).is_none()
+}
+
+/// Инструменты сборки серии: запрос, с которого снимаются заголовки, буфер и
+/// генератор случайных байтов.
+struct Tools<'a> {
+    /// Пакет запроса; у собранного блока — его первый сегмент.
+    pkt: &'a Packet<'a>,
+    /// Номер последовательности первого байта запроса.
+    origin: u32,
+    /// Сколько данных нагрузки влезает в один сегмент.
+    room: usize,
+    /// Счётчик `ip_id` — общий для всей цепочки: первый сгенерированный пакет
+    /// берёт номер оригинала, каждый следующий — на единицу больше.
+    ids: IpIds,
+    rng: &'a mut Rng,
+    scratch: &'a mut [u8],
+    /// Буфера не хватило на какой-то пакет.
+    broken: bool,
+}
+
+impl<'a> Tools<'a> {
+    /// Собирает пакеты элемента серии: дурение, нарезка по MSS, `ip_id`.
+    /// `None` — буфера не хватило.
+    fn packets(&mut self, segment: &Segment<'_>, standard: &Standard) -> Option<Vec<Built>> {
+        let Some(rewrite) = desync::fooling(
+            segment.fooling,
+            standard,
+            self.pkt,
+            self.rng,
+            segment.rewrite,
+        ) else {
+            // Дурение по таймштампу без опции: элемент не отправляется.
+            return Some(Vec::new());
+        };
+        let mut packets = Vec::new();
+        for mut piece in desync::segment(&rewrite, self.origin, self.room) {
+            piece.ip_id = self.ids.assign(standard.ip_id, self.pkt, self.rng);
+            let Some(result) = desync::rewrite(self.pkt, self.scratch, piece) else {
+                self.broken = true;
+                return None;
+            };
+            packets.push((
+                self.scratch[..result.len].to_vec(),
+                segment.repeats,
+                segment.fake,
+            ));
+        }
+        Some(packets)
+    }
+}
+
+/// Фейки воздействия `fake`: своя серия на каждую заготовку.
+#[allow(clippy::too_many_arguments)]
+fn fakes(
+    action: &Action,
+    kind: PayloadKind,
+    udp: bool,
+    request: &[u8],
+    tools: &mut Tools<'_>,
+    pattern: &mut [u8],
+    series: &mut Series,
+) {
+    let args = &action.args;
+    // Без заготовок (профиль из командной строки) — умолчание zapret или копия
+    // запроса, укороченная до `fake-len`.
+    for at in 0..args.blobs.len().max(1) {
+        let mut source = args.blobs.get(at).map(Vec::as_slice);
+        // Правки заготовки по ClientHello запроса — в буфере шаблона.
+        if kind == PayloadKind::TlsClientHello && (args.tls_mod.rnd || args.tls_mod.dup_sid) {
+            if let Some(blob) = source {
+                if let Some(len) =
+                    tlsfake::runtime(blob, request, &args.tls_mod, tools.rng, pattern)
+                {
+                    source = Some(&pattern[..len]);
+                }
+            }
+        }
+        let copy = source.is_none().then(|| {
+            let len = if args.fake_len == 0 {
+                request.len()
+            } else {
+                request.len().min(args.fake_len)
+            };
+            &request[..len]
+        });
+        let Some(blob) = source.or(copy).or(default_fake(kind, udp)) else {
+            continue;
+        };
+        // Дурение по таймштампу без опции: фейк не отправляется.
+        if ts_blind(&action.standard, Fooling::Full, tools.pkt) {
+            series.skipped = true;
+            continue;
+        }
+        let segment = Segment {
+            rewrite: Rewrite {
+                payload: Some(blob),
+                ttl: args.fake_ttl,
+                ..Rewrite::default()
+            },
+            repeats: action.standard.repeats,
+            fake: true,
+            fooling: Fooling::Full,
+        };
+        let Some(packets) = tools.packets(&segment, &action.standard) else {
+            break;
+        };
+        series.packets.extend(packets);
+    }
+}
+
+/// Разрез `multisplit` и `multidisorder` (та отправляет части с последней).
+/// Части несут полное дурение воздействия; без опции таймштампа оно не
+/// сработает — разрез не делается.
+#[allow(clippy::too_many_arguments)]
+fn split(
+    action: &Action,
+    request: &[u8],
+    l7: L7,
+    header_len: usize,
+    mss: Option<u16>,
+    tools: &mut Tools<'_>,
+    series: &mut Series,
+) {
+    if ts_blind(&action.standard, Fooling::Full, tools.pkt) {
+        series.skipped = true;
+        return;
+    }
+    let mut parts = [Rewrite::default(); MAX_SPLIT_PARTS];
+    let Some(count) = desync::multisplit(
+        request,
+        tools.origin,
+        l7,
+        &action.args,
+        header_len,
+        mss,
+        &mut parts,
+    ) else {
+        return;
+    };
+    let mut ordered: Vec<Rewrite<'_>> = parts[..count].to_vec();
+    if action.kind == ActionKind::Multidisorder {
+        ordered.reverse();
+    }
+    for rewrite in ordered {
+        let segment = Segment {
+            rewrite,
+            repeats: action.standard.repeats,
+            fake: false,
+            fooling: Fooling::Full,
+        };
+        let Some(packets) = tools.packets(&segment, &action.standard) else {
+            break;
+        };
+        series.packets.extend(packets);
+    }
+    series.split = true;
+}
+
+/// Разрез с фейками `fakedsplit`.
+#[allow(clippy::too_many_arguments)]
+fn fakedsplit(
+    action: &Action,
+    request: &[u8],
+    l7: L7,
+    header_len: usize,
+    mss: Option<u16>,
+    tools: &mut Tools<'_>,
+    pattern: &mut [u8],
+    series: &mut Series,
+) {
+    // Шаблон фейков — развёрнутый на длину запроса узор.
+    let Some(pattern) = pattern.get_mut(..request.len()) else {
+        return;
+    };
+    desync::fill_pattern(pattern, &action.args.fakedsplit_pattern);
+    let mut segments = [Segment::default(); desync::FAKEDSPLIT_SEGMENTS];
+    let Some(count) = desync::fakedsplit(
+        request,
+        tools.origin,
+        l7,
+        action,
+        pattern,
+        header_len,
+        mss,
+        &mut segments,
+    ) else {
+        return;
+    };
+    for segment in &segments[..count] {
+        if segment.fake && ts_blind(&action.standard, Fooling::Full, tools.pkt) {
+            series.skipped = true;
+            continue;
+        }
+        let Some(packets) = tools.packets(segment, &action.standard) else {
+            break;
+        };
+        series.packets.extend(packets);
+    }
+    series.split = true;
+}
+
+/// Разрез по имени хоста `hostfakesplit`.
+#[allow(clippy::too_many_arguments)]
+fn hostfakesplit(
+    action: &Action,
+    request: &[u8],
+    l7: L7,
+    tools: &mut Tools<'_>,
+    pattern: &mut [u8],
+    series: &mut Series,
+) {
+    // Чужое имя длиной с настоящее — в буфере шаблона.
+    let Some((at, len)) = desync::host_span(request, l7) else {
+        return;
+    };
+    let forged = pattern.get_mut(..len).and_then(|out| {
+        desync::fake_host(
+            &request[at..at + len],
+            action.args.host.as_deref().map(str::as_bytes),
+            tools.rng,
+            out,
+        )
+    });
+    let Some(forged) = forged else {
+        return;
+    };
+    let mut segments = [Segment::default(); desync::HOSTFAKESPLIT_SEGMENTS];
+    let Some(count) =
+        desync::hostfakesplit(request, tools.origin, l7, action, forged, &mut segments)
+    else {
+        return;
+    };
+    for segment in &segments[..count] {
+        if segment.fake && ts_blind(&action.standard, Fooling::Full, tools.pkt) {
+            series.skipped = true;
+            continue;
+        }
+        let Some(packets) = tools.packets(segment, &action.standard) else {
+            break;
+        };
+        series.packets.extend(packets);
+    }
+    series.split = true;
+}
+
+/// Пакет воздействия `syndata`: SYN с приклеенными данными вместо нагрузки —
+/// с дурением и `ip_id` воздействия. `None` — данных нет, буфера не хватило или
+/// дурение по таймштампу задано без самой опции.
+fn syn_with_data(
+    action: &Action,
+    pkt: &Packet<'_>,
+    rng: &mut Rng,
+    scratch: &mut [u8],
+) -> Option<Built> {
+    if action.standard.repeats == 0 || action.args.syndata.is_empty() {
+        return None;
+    }
+    let mut tools = Tools {
+        pkt,
+        origin: 0,
+        room: usize::MAX,
+        ids: IpIds::default(),
+        rng,
+        scratch,
+        broken: false,
+    };
+    let segment = Segment {
+        rewrite: Rewrite {
+            payload: Some(&action.args.syndata),
+            ..Rewrite::default()
+        },
+        repeats: 1,
+        fake: true,
+        fooling: Fooling::Full,
+    };
+    let mut packets = tools.packets(&segment, &action.standard)?;
+    (packets.len() == 1).then(|| packets.pop().unwrap())
+}
+
+/// Исполняет цепочку воздействий по запросу и собирает серию пакетов — без
+/// всякой отправки, поэтому раскладку серии можно сверить с оригиналом.
+///
+/// Запрос — `chain.request` целиком (сегмент или блок, собранный из сегментов)
+/// с заголовками пакета `pkt`; воздействия идут по порядку, лишь отмеченные
+/// в маске `chain.active`. Каждый сгенерированный пакет ложится в серию вслед
+/// за предыдущим: порядок серии — это порядок провода.
+fn build_series(
+    actions: &[Action],
+    chain: &Chain<'_>,
+    pkt: &Packet<'_>,
+    rng: &mut Rng,
+    scratch: &mut [u8],
+    pattern: &mut [u8],
+) -> Series {
+    let request = chain.request.unwrap_or_else(|| pkt.payload());
+    let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
+    // Сегмент длиннее MSS до провода не доходит: данные режутся, как их резал бы
+    // стек. Датаграмма UDP не режется.
+    let room = if chain.udp {
+        usize::MAX
+    } else {
+        desync::segment_room(chain.mss, pkt).unwrap_or(usize::MAX)
+    };
+    let mss = if chain.udp { None } else { chain.mss };
+    let l7 = l7_of(chain.kind);
+    let mut tools = Tools {
+        pkt,
+        origin,
+        room,
+        ids: IpIds::default(),
+        rng,
+        scratch,
+        broken: false,
+    };
+    let mut series = Series::default();
+    for (index, action) in actions.iter().enumerate() {
+        if chain.active >> index & 1 == 0 {
+            continue;
+        }
+        match action.kind {
+            ActionKind::Fake => fakes(
+                action,
+                chain.kind,
+                chain.udp,
+                request,
+                &mut tools,
+                pattern,
+                &mut series,
+            ),
+            ActionKind::Multisplit | ActionKind::Multidisorder => split(
+                action,
+                request,
+                l7,
+                pkt.payload,
+                mss,
+                &mut tools,
+                &mut series,
+            ),
+            ActionKind::Fakedsplit => fakedsplit(
+                action,
+                request,
+                l7,
+                pkt.payload,
+                mss,
+                &mut tools,
+                pattern,
+                &mut series,
+            ),
+            ActionKind::Hostfakesplit => {
+                hostfakesplit(action, request, l7, &mut tools, pattern, &mut series)
+            }
+            // Копия запроса, длина датаграммы, переход на QUIC 2 и правки окна — этапы 3 и 4.
+            ActionKind::Send
+            | ActionKind::Udplen
+            | ActionKind::QuicUpgrade
+            | ActionKind::Wssize
+            | ActionKind::WssizeCompensate
+            | ActionKind::WssizeFirstRetry => {}
+            // SYN с данными исполняется на самом SYN.
+            ActionKind::Syndata => {}
+        }
+        if tools.broken {
+            // Серии не будет: запрос уходит целиком, ничего не отбрасывается.
+            series.split = false;
+            break;
+        }
+    }
+    series.broken = tools.broken;
+    series
 }
 
 /// Отправка для одной пачки приёма: следит, что и чем возвращать в ядро.
@@ -574,258 +962,101 @@ impl<'a> Sender<'a> {
         Ok(())
     }
 
-    /// Обрабатывает один пакет по решению: как есть, с воздействием или не трогает.
-    fn emit(&mut self, action: Action, bytes: &[u8], addr: &Address) -> Result<(), Error> {
-        match action {
-            Action::Pass => self.queue(bytes, addr),
-            Action::Hold => Ok(()),
-            Action::Desync {
+    /// Возвращает запрос как есть — и остальные сегменты собранного запроса.
+    fn pass(&mut self, pkt_bytes: &[u8], addr: &Address, rest: &[Held]) -> Result<(), Error> {
+        self.queue(pkt_bytes, addr)?;
+        for held in rest {
+            let held_addr = Address::from_bytes(held.addr);
+            self.queue(&held.bytes, &held_addr)?;
+        }
+        Ok(())
+    }
+
+    /// Обрабатывает один пакет по решению: как есть, с воздействием или не трогать.
+    fn emit(&mut self, decision: Decision, bytes: &[u8], addr: &Address) -> Result<(), Error> {
+        match decision {
+            Decision::Pass => self.queue(bytes, addr),
+            Decision::Hold => Ok(()),
+            Decision::Chain {
                 profile,
                 kind,
                 udp,
                 mss,
-            } => self.desync(profile, kind, udp, mss, bytes, addr),
-            Action::Syndata { profile } => self.syndata(profile, bytes, addr),
+                active,
+            } => self.chain(
+                profile,
+                Chain {
+                    kind,
+                    udp,
+                    mss,
+                    active,
+                    request: None,
+                },
+                bytes,
+                addr,
+                &[],
+            ),
+            Decision::Assembled {
+                profile,
+                kind,
+                udp,
+                mss,
+                active,
+                request,
+                rest,
+            } => self.chain(
+                profile,
+                Chain {
+                    kind,
+                    udp,
+                    mss,
+                    active,
+                    request: Some(&request),
+                },
+                bytes,
+                addr,
+                &rest,
+            ),
+            Decision::Syndata { profile, action } => self.syndata(profile, action, bytes, addr),
         }
     }
 
-    /// Пишет в пачку отправки всё для запроса: фейки, разрез, сам запрос.
+    /// Исполняет цепочку воздействий профиля по запросу.
     ///
     /// Запрос с воздействием уходит своей пачкой: если ядро её не приняло, запрос
     /// отправляется ещё раз без воздействия — связь важнее воздействия.
-    #[allow(clippy::too_many_arguments)]
-    fn desync(
+    fn chain(
         &mut self,
         profile: usize,
-        kind: L7,
-        udp: bool,
-        mss: Option<u16>,
+        chain: Chain<'_>,
         pkt_bytes: &[u8],
         addr: &Address,
+        rest: &[Held],
     ) -> Result<(), Error> {
         self.flush()?;
-        if profile >= self.strategy.profiles.len() {
-            return self.queue(pkt_bytes, addr);
+        let Some(actions) = self
+            .strategy
+            .profiles
+            .get(profile)
+            .map(|profile| &profile.actions[..])
+        else {
+            return self.pass(pkt_bytes, addr, rest);
+        };
+        let Some(pkt) = Packet::parse(pkt_bytes) else {
+            return self.pass(pkt_bytes, addr, rest);
+        };
+        let series = build_series(actions, &chain, &pkt, self.rng, self.scratch, self.pattern);
+        if series.broken {
+            // Буфера не хватило на какой-то пакет серии: запрос уходит целиком.
+            Stats::add(&self.stats.errors, 1);
+            return self.pass(pkt_bytes, addr, rest);
         }
         Stats::add(&self.stats.profile_hits[profile], 1);
-        let Some(pkt) = Packet::parse(pkt_bytes) else {
-            return self.queue(pkt_bytes, addr);
-        };
-        let d = &self.strategy.profiles[profile].desync;
-        // Счётчик сгенерированных пакетов серии: по нему назначается ip_id.
-        let mut generated = 0u32;
-        let repeats = usize::from(d.fake_repeats);
-
-        if d.fake && repeats > 0 {
-            // Дурение по таймштампу — только для TCP и только при опции Timestamps.
-            if udp || desync::fakes_possible(d, &pkt) {
-                let fakes = fakes_for(d, kind, udp);
-                // Сегмент длиннее MSS до провода не доходит: данные режутся, как их резал бы стек.
-                let mss = if udp {
-                    None
-                } else {
-                    desync::segment_room(mss, &pkt)
-                }
-                .unwrap_or(usize::MAX);
-                let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
-                for index in 0..fakes.len() {
-                    // Пакеты фейка: пока они строятся, правеная заготовка занимает буфер шаблона.
-                    let (built, failures) = {
-                        // Правки фейка TLS на каждый запрос — у последней заготовки списка.
-                        let mut source = fakes.blob(index);
-                        if kind == L7::Tls
-                            && !d.fake_tls.is_empty()
-                            && index + 1 == d.fake_tls.len()
-                        {
-                            if let Some(len) = source.and_then(|blob| {
-                                tlsfake::runtime(
-                                    blob,
-                                    pkt.payload(),
-                                    d.tls_mod,
-                                    self.rng,
-                                    self.pattern,
-                                )
-                            }) {
-                                source = Some(&self.pattern[..len]);
-                            }
-                        }
-                        // Подпись опции MD5 signature своя у каждого фейка; повторы — те же байты.
-                        let mut rewrite = desync::fake(&pkt, d, source, None);
-                        if d.fooling_md5sig {
-                            let mut digest = [0u8; 16];
-                            self.rng.fill(&mut digest);
-                            rewrite.md5sig = Some(digest);
-                        }
-                        let mut built = Vec::new();
-                        let mut failures = 0;
-                        for piece in desync::segment(&rewrite, origin, mss) {
-                            let piece = desync::Rewrite {
-                                ip_id: desync::generated_ip_id(d.ip_id, &pkt, generated),
-                                ..piece
-                            };
-                            // Буфера не хватило — фейк пропускается, запрос не страдает.
-                            match desync::rewrite(&pkt, self.scratch, piece) {
-                                Some(result) => built.push(self.scratch[..result.len].to_vec()),
-                                None => failures += 1,
-                            }
-                        }
-                        (built, failures)
-                    };
-                    // Все повторы фейка — одни и те же байты, включая ip_id: так делает zapret.
-                    for fake in built {
-                        for _ in 0..repeats {
-                            self.queue(&fake, addr)?;
-                        }
-                        Stats::add(&self.stats.fakes, repeats as u64);
-                        generated += 1;
-                    }
-                    Stats::add(&self.stats.errors, failures);
-                }
-            } else {
-                Stats::add(&self.stats.fakes_skipped, 1);
-            }
-        }
-
-        let split_ok = if !udp && d.split {
-            self.split(&pkt, d, kind, mss, addr, &mut generated)?
-        } else {
-            false
-        };
-        if !split_ok {
-            self.queue(pkt_bytes, addr)?;
-        }
-        self.flush()?;
-        if !self.last_send_failed {
-            return Ok(());
-        }
-        // Ядро не приняло серию — запрос уходит без воздействия.
-        self.send(pkt_bytes, std::slice::from_ref(addr))
-    }
-
-    /// Разрез запроса по режиму профиля: `multisplit` — части по порядку,
-    /// `multidisorder` — те же части в обратном порядке, `fakedsplit` — части
-    /// вперемешку с фейками из шаблона, `hostfakesplit` — имя хоста отдельным
-    /// сегментом вперемешку с фейком чужого имени.
-    ///
-    /// Серия собирается целиком и только затем отправляется: не вышло собрать —
-    /// запрос уходит как есть (`false`).
-    fn split(
-        &mut self,
-        pkt: &Packet<'_>,
-        d: &DesyncConfig,
-        kind: L7,
-        mss: Option<u16>,
-        addr: &Address,
-        generated: &mut u32,
-    ) -> Result<bool, Error> {
-        let mss_room = desync::segment_room(mss, pkt).unwrap_or(usize::MAX);
-        let origin = pkt.tcp().map_or(0, |tcp| tcp.seq);
-        let payload = pkt.payload();
-        // Серия в элементах «изменение, повторы, фейк».
-        let mut plan: Vec<(desync::Rewrite<'_>, u8, bool)> = Vec::new();
-        let laid_out = if d.hostfakesplit {
-            let mut segments = [desync::Segment::default(); desync::HOSTFAKESPLIT_SEGMENTS];
-            // Чужое имя длиной с настоящее — в буфере шаблона.
-            let laid = desync::host_span(payload, kind).and_then(|(at, len)| {
-                let template = d.hfs_host.as_deref().map(str::as_bytes);
-                let forged = desync::fake_host(
-                    &payload[at..at + len],
-                    template,
-                    self.rng,
-                    &mut self.pattern[..len],
-                )?;
-                desync::hostfakesplit(pkt, d, kind, forged, &mut segments)
-            });
-            match laid {
-                Some(count) => {
-                    for segment in &segments[..count] {
-                        plan.push((segment.rewrite, segment.repeats, segment.fake));
-                    }
-                    true
-                }
-                None => false,
-            }
-        } else if d.fakedsplit {
-            desync::fill_pattern(&mut self.pattern[..payload.len()], &d.fakedsplit_pattern);
-            let mut segments = [desync::Segment::default(); desync::FAKEDSPLIT_SEGMENTS];
-            match desync::fakedsplit(
-                pkt,
-                d,
-                kind,
-                mss,
-                &self.pattern[..payload.len()],
-                &mut segments,
-            ) {
-                Some(count) => {
-                    for segment in &segments[..count] {
-                        plan.push((segment.rewrite, segment.repeats, segment.fake));
-                    }
-                    true
-                }
-                None => false,
-            }
-        } else {
-            let mut parts = [desync::Rewrite::default(); MAX_SPLIT_PARTS];
-            match desync::multisplit(pkt, d, kind, mss, &mut parts) {
-                Some(count) => {
-                    for part in &parts[..count] {
-                        plan.push((*part, 1, false));
-                    }
-                    true
-                }
-                None => false,
-            }
-        };
-        if !laid_out {
-            return Ok(false);
-        }
-
-        // Пакеты серии: байты, число отправок и фейк ли это.
-        let mut series: Vec<(Vec<u8>, u8, bool)> = Vec::with_capacity(plan.len());
-        let mut skipped = false;
-        let mut built = true;
-        for (rewrite, repeats, fake) in plan {
-            // Фейк с дурением по таймштампу без самой опции до сервера дошёл бы — он не отправляется.
-            if fake && !desync::fakes_possible(d, pkt) {
-                skipped = true;
-                continue;
-            }
-            let mut rewrite = rewrite;
-            if fake && d.fooling_md5sig {
-                // Подпись опции MD5 signature своя у каждого фейка; повторы — те же байты.
-                let mut digest = [0u8; 16];
-                self.rng.fill(&mut digest);
-                rewrite.md5sig = Some(digest);
-            }
-            for piece in desync::segment(&rewrite, origin, mss_room) {
-                let piece = desync::Rewrite {
-                    ip_id: desync::generated_ip_id(d.ip_id, pkt, *generated),
-                    ..piece
-                };
-                let Some(result) = desync::rewrite(pkt, self.scratch, piece) else {
-                    built = false;
-                    break;
-                };
-                series.push((self.scratch[..result.len].to_vec(), repeats, fake));
-                *generated += 1;
-            }
-            if !built {
-                break;
-            }
-        }
-        if skipped {
+        if series.skipped {
             Stats::add(&self.stats.fakes_skipped, 1);
         }
-        if !built {
-            // Буфера не хватило на какую-то часть: запрос уходит целиком.
-            Stats::add(&self.stats.errors, 1);
-            return Ok(false);
-        }
-        if d.disorder {
-            series.reverse();
-        }
-        Stats::add(&self.stats.splits, 1);
-        for (bytes, repeats, fake) in &series {
+        for (bytes, repeats, fake) in &series.packets {
+            // Все повторы — одни и те же байты, включая ip_id: так делает оригинал.
             for _ in 0..*repeats {
                 self.queue(bytes, addr)?;
             }
@@ -833,40 +1064,54 @@ impl<'a> Sender<'a> {
                 Stats::add(&self.stats.fakes, u64::from(*repeats));
             }
         }
-        Ok(true)
+        if series.split {
+            // Части разреза ушли: запрос и остальные сегменты собранного блока
+            // не отправляются.
+            Stats::add(&self.stats.splits, 1);
+        } else {
+            self.pass(pkt_bytes, addr, rest)?;
+        }
+        self.flush()?;
+        if !self.last_send_failed {
+            return Ok(());
+        }
+        // Ядро не приняло серию — запрос уходит без воздействия.
+        self.pass(pkt_bytes, addr, rest)
     }
 
-    /// SYN с данными вместо исходного SYN (режим `syndata`): сам SYN клиенту
-    /// нужен, поэтому при любой неудаче — исходный пакет.
-    fn syndata(&mut self, profile: usize, pkt_bytes: &[u8], addr: &Address) -> Result<(), Error> {
+    /// SYN с данными вместо исходного SYN (воздействие `syndata`): сам SYN
+    /// клиенту нужен, поэтому при любой неудаче — исходный пакет.
+    fn syndata(
+        &mut self,
+        profile: usize,
+        action_at: usize,
+        pkt_bytes: &[u8],
+        addr: &Address,
+    ) -> Result<(), Error> {
         self.flush()?;
-        if profile >= self.strategy.profiles.len() {
+        let action = self
+            .strategy
+            .profiles
+            .get(profile)
+            .and_then(|profile| profile.actions.get(action_at))
+            .filter(|action| action.kind == ActionKind::Syndata);
+        let Some(action) = action else {
             return self.queue(pkt_bytes, addr);
-        }
+        };
         Stats::add(&self.stats.profile_hits[profile], 1);
+        let repeats = action.standard.repeats;
         let sent = 'sent: {
             let Some(pkt) = Packet::parse(pkt_bytes) else {
                 break 'sent false;
             };
-            let d = &self.strategy.profiles[profile].desync;
-            let repeats = usize::from(d.fake_repeats);
-            if repeats == 0 || d.fake_syndata.is_empty() {
-                break 'sent false;
-            }
-            let rewrite = desync::Rewrite {
-                payload: Some(&d.fake_syndata),
-                ip_id: desync::generated_ip_id(d.ip_id, &pkt, 0),
-                ..desync::Rewrite::default()
-            };
-            let Some(result) = desync::rewrite(&pkt, self.scratch, rewrite) else {
+            let Some(syn) = syn_with_data(action, &pkt, self.rng, self.scratch) else {
                 break 'sent false;
             };
             // Все повторы — одни и те же байты.
-            let syn: Vec<u8> = self.scratch[..result.len].to_vec();
             for _ in 0..repeats {
-                self.queue(&syn, addr)?;
+                self.queue(&syn.0, addr)?;
             }
-            Stats::add(&self.stats.fakes, repeats as u64);
+            Stats::add(&self.stats.fakes, u64::from(repeats));
             self.flush()?;
             !self.last_send_failed
         };
@@ -878,3 +1123,6 @@ impl<'a> Sender<'a> {
         self.send(pkt_bytes, std::slice::from_ref(addr))
     }
 }
+
+#[cfg(test)]
+mod tests;

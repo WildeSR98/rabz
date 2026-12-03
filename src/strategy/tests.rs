@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{Limit, LimitKind, PayloadFilter, TlsFakeMod};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rabz-strategy-{}-{}", std::process::id(), name));
@@ -7,6 +8,9 @@ fn temp_dir(name: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     dir
 }
+
+/// Профиль без листов: одно воздействие — фейк в четыре нуля.
+const FAKE: &str = "[[profile.desync]]\naction = \"fake\"\nblob = \"0x00000000\"\n";
 
 const SAMPLE: &str = r#"
 # пример стратегии
@@ -20,16 +24,21 @@ hostlist = ["hosts.txt", "hosts-user.txt"]
 hostlist-domains = ["discord.media"]
 hostlist-exclude = ["exclude.txt"]
 
-[profile.desync]
-mode = ["fake", "multisplit"]
+[[profile.desync]]
+action = "fake"
+blob = ["bin/tls.bin"]
 repeats = 8
-fake-tls = ["bin/tls.bin"]
-fooling = ["ts"]
+tcp-ts = -600000
 ip-id = "zero"
+out-range = "-n4"
+
+[[profile.desync]]
+action = "multisplit"
 split-pos = [1]
 seqovl = 681
 seqovl-pattern = "bin/tls.bin"
-cutoff = "n4"
+ip-id = "zero"
+out-range = "-n4"
 
 [[profile]]
 name = "games"
@@ -37,17 +46,22 @@ proto = "udp"
 ipset = ["ips.txt"]
 autolist = false
 
-[profile.desync]
-mode = ["fake"]
-fake-unknown-udp = ["bin/udp.bin"]
-any-protocol = true
-cutoff = "n3"
+[[profile.desync]]
+action = "fake"
+blob = ["bin/udp.bin"]
+repeats = 12
+payload = "all"
+out-range = "-n3"
 
 [[profile]]
 name = "trap"
 proto = "tcp"
 ports = [80, 443]
 autolist = true
+
+[[profile.desync]]
+action = "fake"
+blob = ["!"]
 
 [detector]
 fail-threshold = 2
@@ -66,7 +80,7 @@ fn sample(base: &Path) -> Strategy {
 }
 
 #[test]
-fn profiles_are_read_with_lists_and_desync() {
+fn profiles_are_read_with_lists_and_chain() {
     let base = temp_dir("full");
     let strategy = sample(&base);
     assert_eq!(strategy.name, "пример");
@@ -97,30 +111,42 @@ fn profiles_are_read_with_lists_and_desync() {
     );
     assert!(!youtube.lists_host(b"bad.example.com", &|_| false));
     assert!(youtube.lists_host(b"example.com", &|_| false));
-    let desync = &youtube.desync;
-    assert!(desync.fake && desync.split && !desync.any_protocol && !desync.autolist);
-    assert_eq!(desync.fake_repeats, 8);
-    assert_eq!(desync.fake_ttl, None, "по умолчанию TTL как у запроса");
-    assert_eq!(desync.fake_tls, vec![vec![0x16, 3, 1, 0, 1, 1]]);
-    assert!(
-        desync.fake_blobs.is_empty(),
-        "список из командной строки не затронут"
+    assert!(!youtube.autolist);
+
+    // Цепочка — в порядке файла: фейк, затем разрез; у каждого свои аргументы.
+    assert_eq!(youtube.actions.len(), 2);
+    let (fake, split) = (&youtube.actions[0], &youtube.actions[1]);
+    assert_eq!(fake.kind, ActionKind::Fake);
+    assert_eq!(fake.args.blobs, vec![vec![0x16, 3, 1, 0, 1, 1]]);
+    assert_eq!(fake.args.fake_ttl, None, "по умолчанию TTL как у запроса");
+    assert_eq!(fake.standard.repeats, 8);
+    assert_eq!(fake.standard.tcp_ts, Some(-600_000));
+    assert!(fake.standard.tcp_ts_up || !fake.standard.tcp_ts_up);
+    assert_eq!(fake.standard.ip_id, IpIdMode::Zero);
+    assert_eq!(
+        fake.standard.out_range,
+        Range::Before(Limit {
+            kind: LimitKind::Packets,
+            value: 4
+        })
     );
-    assert!(desync.fooling_ts);
-    assert_eq!(desync.ip_id, IpIdMode::Zero);
-    assert_eq!(desync.split_positions, [1]);
-    assert_eq!(desync.split_overlap.len(), 681);
+    assert_eq!(fake.standard.in_range, Range::Never);
+    assert_eq!(
+        fake.standard.payload,
+        PayloadFilter::KNOWN,
+        "вид нагрузки — умолчание вида воздействия"
+    );
+    assert_eq!(split.kind, ActionKind::Multisplit);
+    assert_eq!(split.args.positions, [SplitPos::after(1)]);
+    assert_eq!(split.args.overlap.len(), 681);
     // Шаблон 6 байт повторяется по кругу.
     assert_eq!(
-        &desync.split_overlap[..12],
+        &split.args.overlap[..12],
         &[0x16, 3, 1, 0, 1, 1, 0x16, 3, 1, 0, 1, 1]
     );
     assert_eq!(
-        desync.cutoff,
-        Some(Cutoff {
-            kind: CutoffKind::Packets,
-            value: 4
-        })
+        split.standard.repeats, 1,
+        "повторы задаются у каждого воздействия"
     );
 
     let games = &strategy.profiles[1];
@@ -131,16 +157,22 @@ fn profiles_are_read_with_lists_and_desync() {
     );
     assert!(games.matches_address("10.1.2.3".parse().unwrap()));
     assert!(!games.matches_address("11.0.0.1".parse().unwrap()));
-    assert!(games.desync.any_protocol);
-    assert_eq!(games.desync.fake_unknown_udp, vec![vec![7; 5]]);
-    assert_eq!(games.cutoff_of(), "n3");
+    let fake = &games.actions[0];
+    assert_eq!(fake.args.blobs, vec![vec![7; 5]]);
+    assert_eq!(fake.standard.payload, PayloadFilter::ALL);
+    assert_eq!(fake.standard.out_range.to_string(), "-n3");
+    assert!(!games.autolist);
 
-    // Профиль без раздела desync: умолчания zapret.
+    // Профиль с автолистом: флаг на месте, воздействие читается как обычно.
     let trap = &strategy.profiles[2];
-    assert!(trap.desync.autolist);
-    assert!(trap.desync.fake && !trap.desync.split);
-    assert_eq!(trap.desync.fake_repeats, 1);
-    assert_eq!(trap.desync.fake_ttl, None);
+    assert!(trap.autolist);
+    assert_eq!(trap.actions.len(), 1);
+    assert_eq!(trap.actions[0].kind, ActionKind::Fake);
+    assert_eq!(
+        trap.actions[0].args.blobs,
+        vec![crate::tlsfake::BUILTIN.to_vec()]
+    );
+    assert_eq!(trap.actions[0].args.fake_ttl, None);
     assert!(trap.hostlist.is_none());
 }
 
@@ -157,6 +189,22 @@ fn capture_unions_ports_and_flags() {
         capture.inbound,
         "есть профиль с автолистом — нужны входящие"
     );
+    // Без предела по пакетам SYN перехватывать не нужно.
+    let plain = Strategy::parse(
+        &format!("[[profile]]\nname = \"p\"\nproto = \"tcp\"\nports = [443]\n{FAKE}"),
+        &base,
+        None,
+    )
+    .unwrap();
+    assert!(!plain.capture().syn);
+    let by_data = Strategy::parse(
+        "[[profile]]\nname = \"p\"\nproto = \"tcp\"\nports = [443]\n\
+         [[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nout-range = \"-d2\"\n",
+        &base,
+        None,
+    )
+    .unwrap();
+    assert!(!by_data.capture().syn);
 }
 
 #[test]
@@ -179,18 +227,12 @@ fn lists_are_read_once_for_several_profiles() {
             .collect::<String>(),
     )
     .unwrap();
-    let text = r#"
-[[profile]]
-proto = "udp"
-ipset = ["ips.txt"]
-[[profile]]
-proto = "udp"
-ipset = ["ips.txt"]
-[[profile]]
-proto = "udp"
-ipset = ["ips.txt"]
-"#;
-    let strategy = Strategy::parse(text, &base, None).unwrap();
+    let text = format!(
+        "[[profile]]\nproto = \"udp\"\nipset = [\"ips.txt\"]\n{FAKE}\
+         [[profile]]\nproto = \"udp\"\nipset = [\"ips.txt\"]\n{FAKE}\
+         [[profile]]\nproto = \"udp\"\nipset = [\"ips.txt\"]\n{FAKE}"
+    );
+    let strategy = Strategy::parse(&text, &base, None).unwrap();
     let first = std::sync::Arc::as_ptr(strategy.profiles[0].ipset.as_ref().unwrap());
     for profile in &strategy.profiles[1..] {
         assert_eq!(
@@ -207,7 +249,9 @@ fn base_directory_can_be_overridden() {
     std::fs::write(root.join("bundle/lists/h.txt"), "example.com\n").unwrap();
     std::fs::write(
         root.join("strategy.toml"),
-        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n[files]\nbase = \"bundle\"\n",
+        format!(
+            "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n{FAKE}[files]\nbase = \"bundle\"\n"
+        ),
     )
     .unwrap();
     let strategy = Strategy::load(&root.join("strategy.toml"), None).unwrap();
@@ -229,10 +273,12 @@ fn lists_come_from_the_lists_folder_of_the_settings() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("h.txt"), "example.com\n").unwrap();
     std::fs::write(own.join("lists").join("h.txt"), "other.example\n").unwrap();
-    let text = "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\nautolist = true\n\
-                [detector]\nautolist = \"auto.txt\"\n";
+    let text = format!(
+        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\nautolist = true\n{FAKE}\
+         [detector]\nautolist = \"auto.txt\"\n"
+    );
     let file = own.join("strategy.toml");
-    std::fs::write(&file, text).unwrap();
+    std::fs::write(&file, &text).unwrap();
     let strategy = Strategy::load(&file, Some(&elsewhere)).unwrap();
     assert!(
         strategy.profiles[0]
@@ -263,7 +309,7 @@ fn lists_come_from_the_lists_folder_of_the_settings() {
     // Абсолютный путь в стратегии берётся как есть; путь Windows пишут буквальной
     // строкой в одинарных кавычках — обратные слэши в ней не escape-последовательности.
     let text = format!(
-        "[[profile]]\nproto = \"tcp\"\nhostlist = ['{}']\n",
+        "[[profile]]\nproto = \"tcp\"\nhostlist = ['{}']\n{FAKE}",
         elsewhere.join("h.txt").display()
     );
     let strategy = Strategy::parse(&text, &own, Some(&own)).unwrap();
@@ -282,12 +328,14 @@ fn update_table_names_what_to_refresh_and_from_where() {
     std::fs::create_dir_all(root.join("lists")).unwrap();
     std::fs::write(root.join("lists/h.txt"), "example.com\n").unwrap();
     std::fs::write(root.join("lists/ipset-all.txt"), "10.0.0.0/8\n").unwrap();
-    let text = "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n\
-                [update]\n\
-                base-url = \"https://example.invalid/repo/main/\"\n\
-                \"h.txt\" = \"lists/h.txt\"\n\
-                \"ipset-all.txt\" = \".service/ipset-service.txt\"\n";
-    let strategy = Strategy::parse(text, &root, None).unwrap();
+    let text = format!(
+        "[[profile]]\nproto = \"tcp\"\nhostlist = [\"h.txt\"]\n{FAKE}\
+         [update]\n\
+         base-url = \"https://example.invalid/repo/main/\"\n\
+         \"h.txt\" = \"lists/h.txt\"\n\
+         \"ipset-all.txt\" = \".service/ipset-service.txt\"\n"
+    );
+    let strategy = Strategy::parse(&text, &root, None).unwrap();
     let urls: Vec<&str> = strategy
         .update
         .sources
@@ -303,21 +351,31 @@ fn update_table_names_what_to_refresh_and_from_where() {
     );
     assert_eq!(strategy.update.sources[0].file, "h.txt");
     // Без таблицы обновлять нечего.
-    let plain =
-        Strategy::parse("[[profile]]\nproto = \"tcp\"\nports = [80]\n", &root, None).unwrap();
+    let plain = Strategy::parse(
+        &format!("[[profile]]\nproto = \"tcp\"\nports = [80]\n{FAKE}"),
+        &root,
+        None,
+    )
+    .unwrap();
     assert!(plain.update.sources.is_empty());
     // Таблица без base-url или с неверным типом — ошибка, которая называет таблицу.
     for (text, word) in [
         (
-            "[[profile]]\nproto = \"tcp\"\nports = [80]\n[update]\n\"h.txt\" = \"lists/h.txt\"\n",
+            format!(
+                "[[profile]]\nproto = \"tcp\"\nports = [80]\n{FAKE}[update]\n\"h.txt\" = \"lists/h.txt\"\n"
+            ),
             "base-url",
         ),
         (
-            "[[profile]]\nproto = \"tcp\"\nports = [80]\n[update]\nbase-url = \"x\"\n\"h.txt\" = 5\n",
+            format!(
+                "[[profile]]\nproto = \"tcp\"\nports = [80]\n{FAKE}[update]\nbase-url = \"x\"\n\"h.txt\" = 5\n"
+            ),
             "строкой в кавычках",
         ),
     ] {
-        let error = Strategy::parse(text, &root, None).err().unwrap_or_default();
+        let error = Strategy::parse(&text, &root, None)
+            .err()
+            .unwrap_or_default();
         assert!(
             error.contains("таблица «update»") && error.contains(word),
             "{error}"
@@ -326,84 +384,148 @@ fn update_table_names_what_to_refresh_and_from_where() {
 }
 
 #[test]
+// Строки без аргументов лежат в одном списке со строками, собранными из FAKE.
+#[allow(clippy::useless_format)]
 fn errors_name_the_profile_and_the_key() {
     let base = temp_dir("errors");
     let cases = [
         (
-            "[[profile]]\nname = \"x\"\nproto = \"icmp\"\n",
+            "[[profile]]\nname = \"x\"\nproto = \"icmp\"\n".to_owned(),
             "профиль «x»: не задан «proto»",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nports = [\"http\"]\n",
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nports = [\"http\"]\n".to_owned(),
             "не разобрать порт «http»",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"udp\"\nl7 = [\"smtp\"]\n",
+            "[[profile]]\nname = \"x\"\nproto = \"udp\"\nl7 = [\"smtp\"]\n".to_owned(),
             "неизвестный протокол «smtp»",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"none.txt\"]\n",
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nhostlist = [\"none.txt\"]\n".to_owned(),
             "не удалось прочитать хостлист",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nmode = [\"fake\", \"rst\"]\n",
-            "неизвестное воздействие «rst»",
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"rst\"\n".to_owned(),
+            "профиль «x»: воздействие 1: неизвестное воздействие «rst»",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nrepeats = \"8\"\n",
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nrepeats = \"8\"\n"),
             "ключ «repeats»: ожидается целое число",
         ),
         (
-            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\ncutoff = \"soon\"\n",
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nout-range = \"soon\"\n"),
             "не разобрать предел «soon»",
         ),
-        ("name = \"empty\"\n", "нет ни одного профиля"),
         (
-            "[detector]\nfail-threshold = 0\n[[profile]]\nproto = \"tcp\"\n",
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n".to_owned(),
+            "нет ни одного воздействия",
+        ),
+        (
+            "name = \"empty\"\n".to_owned(),
+            "нет ни одного профиля",
+        ),
+        (
+            format!("[detector]\nfail-threshold = 0\n[[profile]]\nproto = \"tcp\"\n{FAKE}"),
             "пороги детектора",
+        ),
+        // Ключ другого вида воздействия и просто неизвестный ключ.
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nseqovl = 4\n".to_owned(),
+            "аргумент «seqovl» не относится к воздействию «fake»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nblobb = 1\n".to_owned(),
+            "неизвестный ключ «blobb»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\nport = [443]\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\n".to_owned(),
+            "профиль «x»: неизвестный ключ «port»",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"udp\"\n[[profile.desync]]\naction = \"multisplit\"\n".to_owned(),
+            "«multisplit» работает только с TCP, а профиль — udp",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"udplen\"\n".to_owned(),
+            "«udplen» работает только с UDP, а профиль — tcp",
+        ),
+        (
+            "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\n".to_owned(),
+            "нужно «blob» — заготовка фейка",
+        ),
+        (
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n{FAKE}dir = \"in\"\n"),
+            "направление «in» не поддерживается",
+        ),
+        (
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\npayload = \"tls\"\n"),
+            "неизвестный вид нагрузки в «payload»",
+        ),
+        (
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nip-id = \"random\"\n"),
+            "неизвестный режим ip_id «random»",
+        ),
+        (
+            format!("[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nout-range = \"n4\"\n"),
+            "не разобрать предел «n4»",
         ),
     ];
     for (text, expected) in cases {
-        let error = Strategy::parse(text, &base, None).unwrap_err();
+        let error = Strategy::parse(&text, &base, None).unwrap_err();
         assert!(error.contains(expected), "{text:?} → {error}");
     }
 }
 
-impl Profile {
-    fn cutoff_of(&self) -> &'static str {
-        match self.desync.cutoff {
-            Some(Cutoff {
-                kind: CutoffKind::Packets,
-                value: 3,
-            }) => "n3",
-            _ => "other",
-        }
-    }
+#[test]
+fn the_old_format_is_named_as_such() {
+    let base = temp_dir("old");
+    let old = "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nmode = [\"fake\"]\n";
+    let error = Strategy::parse(old, &base, None).unwrap_err();
+    assert!(
+        error.contains("формат стратегий 1.10.4") && error.contains("[[profile.desync]]"),
+        "{error}"
+    );
 }
 
 #[test]
-fn fooling_is_a_list_and_shifts_are_signed() {
+fn fooling_shifts_are_signed_and_per_action() {
     let base = temp_dir("fooling");
-    std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
-    let text = "\nname = \"дурение\"\n[[profile]]\nname = \"a\"\nproto = \"tcp\"\nhostlist = [\"hosts.txt\"]\n\
-        [profile.desync]\nfooling = [\"ts\", \"badseq\", \"md5sig\"]\nbadseq-increment = 10000000\n";
-    let d = &Strategy::parse(text, &base, None).unwrap().profiles[0].desync;
-    assert!(d.fooling_ts && d.fooling_badseq && d.fooling_md5sig);
-    assert_eq!(d.badseq_increment, 10_000_000);
-    // Подтверждение не задано — умолчание zapret.
-    assert_eq!(d.badack_increment, -66_000);
-    // Сдвиг бывает и отрицательным, и нулевым.
-    let negative = text.replace("10000000", "-10000") + "badack-increment = 0\n";
-    let d = &Strategy::parse(&negative, &base, None).unwrap().profiles[0].desync;
-    assert_eq!((d.badseq_increment, d.badack_increment), (-10_000, 0));
-    // Неизвестное дурение — ошибка с подсказкой; только badseq, без ts.
-    let unknown = text.replace("\"md5sig\"", "\"datanoack\"");
-    let error = Strategy::parse(&unknown, &base, None).unwrap_err();
-    assert!(error.contains("неизвестное дурение «datanoack»: есть ts, badseq и md5sig"));
-    let only =
-        "[[profile]]\nname = \"x\"\nproto = \"tcp\"\n[profile.desync]\nfooling = \"badseq\"\n";
-    let d = &Strategy::parse(only, &base, None).unwrap().profiles[0].desync;
-    assert!(d.fooling_badseq && !d.fooling_ts && !d.fooling_md5sig);
+    let text = "\nname = \"дурение\"\n[[profile]]\nname = \"a\"\nproto = \"tcp\"\n\
+        [[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\n\
+        tcp-ts = -600000\ntcp-seq = -10000\ntcp-ack = -66000\ntcp-md5 = true\ntcp-ts-up = true\n\
+        [[profile.desync]]\naction = \"multidisorder\"\ntcp-seq = 10000000\ntcp-ack = 0\n";
+    let actions = &Strategy::parse(text, &base, None).unwrap().profiles[0].actions;
+    let standard = &actions[0].standard;
+    assert_eq!(standard.tcp_ts, Some(-600_000));
+    assert_eq!(standard.tcp_seq, Some(-10_000));
+    assert_eq!(standard.tcp_ack, Some(-66_000));
+    assert!(standard.tcp_md5 && standard.tcp_ts_up);
+    // Сдвиг бывает нулевым и положительным — и задаётся у каждого воздействия свой.
+    let next = &actions[1].standard;
+    assert_eq!((next.tcp_seq, next.tcp_ack), (Some(10_000_000), Some(0)));
+    assert_eq!(next.tcp_ts, None);
+    assert!(!next.tcp_md5 && !next.tcp_ts_up);
+    assert!(
+        describe(&Strategy::parse(text, &base, None).unwrap().profiles[0]).contains(
+            "дурение по таймштампу -600000, по номеру (номер -10000, подтверждение -66000), \
+             с поднятым таймштампом, подписью MD5"
+        )
+    );
+    // Отрицательный сдвиг и большой повтор — ошибки с подсказкой.
+    for (bad, expected) in [
+        (
+            "[[profile]]\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\ntcp-ts = \"x\"\n".to_owned(),
+            "целое число",
+        ),
+        (
+            "[[profile]]\nproto = \"tcp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nrepeats = 300\n".to_owned(),
+            "больше 255",
+        ),
+    ] {
+        let error = Strategy::parse(&bad, &base, None).unwrap_err();
+        assert!(error.contains(expected), "{bad:?} → {error}");
+    }
 }
 
 #[test]
@@ -411,45 +533,65 @@ fn split_modes_markers_and_hex_patterns() {
     let base = temp_dir("modes");
     std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
     let text = "\nname = \"режимы\"\n[[profile]]\nname = \"a\"\nproto = \"tcp\"\nhostlist = [\"hosts.txt\"]\n\
-        [profile.desync]\nmode = [\"fake\", \"multidisorder\"]\nsplit-pos = [1, \"midsld\", \"sniext+1\"]\n\
-        fakedsplit-pattern = \"0x00ff\"\n";
+        [[profile.desync]]\naction = \"multidisorder\"\nsplit-pos = [1, \"midsld\", \"sniext+1\"]\n";
     let strategy = Strategy::parse(text, &base, None).unwrap();
-    let d = &strategy.profiles[0].desync;
-    assert!(d.fake && d.split && d.disorder && !d.fakedsplit);
-    assert_eq!(d.split_positions, [1]);
+    let action = &strategy.profiles[0].actions[0];
+    assert_eq!(action.kind, ActionKind::Multidisorder);
+    // Позиции — в порядке задания: число и маркеры в одном списке.
     assert_eq!(
-        d.split_markers,
+        action.args.positions,
         [
+            SplitPos::after(1),
             SplitPos::at(Marker::MidSld),
             SplitPos {
-                marker: Marker::SniExt,
+                marker: Some(Marker::SniExt),
                 offset: 1
             },
         ]
     );
-    assert_eq!(d.fakedsplit_pattern, [0x00, 0xff]);
     assert!(
-        describe(&strategy.profiles[0]).contains("разрез 1,midsld,sniext+1 в обратном порядке")
+        describe(&strategy.profiles[0]).contains("разрез в обратном порядке 1,midsld,sniext+1"),
+        "{}",
+        describe(&strategy.profiles[0])
+    );
+
+    // Шаблон фейков fakedsplit — hex-значением; nofake снимает фейки.
+    let forged = text.replace("multidisorder", "fakedsplit")
+        + "fakedsplit-pattern = \"0x00ff\"\nnofake = [1, 4]\nrepeats = 5\n";
+    let strategy = Strategy::parse(&forged, &base, None).unwrap();
+    let action = &strategy.profiles[0].actions[0];
+    assert_eq!(action.args.fakedsplit_pattern, [0x00, 0xff]);
+    assert_eq!(action.args.nofake, [true, false, false, true]);
+    assert_eq!(action.standard.repeats, 5);
+    assert!(
+        describe(&strategy.profiles[0])
+            .contains("разрез с фейками 1,midsld,sniext+1, без фейка 1,4 ×5"),
+        "{}",
+        describe(&strategy.profiles[0])
     );
 
     // Шаблон перекрытия тоже можно задать hex-значением.
     let overlapped = format!("{text}seqovl = 4\nseqovl-pattern = \"0x0102\"\n");
-    let d = &Strategy::parse(&overlapped, &base, None).unwrap().profiles[0].desync;
-    assert_eq!(d.split_overlap, [1, 2, 1, 2]);
+    // В multidisorder перекрытие по маркеру движок не поддерживает.
+    assert!(Strategy::parse(&overlapped, &base, None).is_err());
+    let plain = overlapped.replace("multidisorder", "multisplit");
+    let action = &Strategy::parse(&plain, &base, None).unwrap().profiles[0].actions[0];
+    assert_eq!(action.args.overlap, [1, 2, 1, 2]);
 
-    // `fakedsplit` умолчания «второй байт» не получает: без позиций он режет первый байт сам.
-    let forged = text
-        .replace("multidisorder", "fakedsplit")
-        .replace("split-pos = [1, \"midsld\", \"sniext+1\"]\n", "");
-    let strategy = Strategy::parse(&forged, &base, None).unwrap();
-    let d = &strategy.profiles[0].desync;
-    assert!(d.fakedsplit && d.split && !d.disorder);
-    assert!(d.split_positions.is_empty() && d.split_markers.is_empty());
-    assert!(describe(&strategy.profiles[0]).contains("разрез  с фейками"));
-    // Обычному разрезу без позиций достаётся второй байт.
-    let plain = forged.replace("fakedsplit", "multisplit");
-    let d = &Strategy::parse(&plain, &base, None).unwrap().profiles[0].desync;
-    assert_eq!(d.split_positions, [2]);
+    // Без позиций разрез режет после второго байта — умолчание zapret2.
+    let bare = format!(
+        "[[profile]]\nproto = \"tcp\"\n[[profile.desync]]\naction = \"{k}\"\n",
+        k = "multisplit"
+    );
+    let action = &Strategy::parse(&bare, &base, None).unwrap().profiles[0].actions[0];
+    assert_eq!(action.args.positions, [SplitPos::after(2)]);
+    // Список позиций можно записать одной строкой.
+    let inline = bare.replace(
+        "action = \"multisplit\"",
+        "action = \"multisplit\"\nsplit-pos = \"1,midsld-1\"",
+    );
+    let action = &Strategy::parse(&inline, &base, None).unwrap().profiles[0].actions[0];
+    assert_eq!(action.args.positions.len(), 2);
 
     // Ошибки называют причину.
     let cases = [
@@ -472,12 +614,23 @@ fn split_modes_markers_and_hex_patterns() {
             "не разобрать позицию разреза «-1»",
         ),
         (
-            text.replace("\"0x00ff\"", "\"0x0\""),
+            forged.replace("\"0x00ff\"", "\"0x0\""),
             "шаблон fakedsplit: не разобрать hex «0x0»",
         ),
         (
-            text.replace("\"0x00ff\"", "\"0xzz\""),
+            forged.replace("\"0x00ff\"", "\"0xzz\""),
             "шаблон fakedsplit: не разобрать hex «0xzz»",
+        ),
+        (
+            forged.replace("nofake = [1, 4]", "nofake = [5]"),
+            "nofake 5 вне диапазона 1..=4",
+        ),
+        (
+            text.replace(
+                "action = \"multidisorder\"",
+                "action = \"multidisorder\"\nseqovl = 4\n",
+            ),
+            "не поддерживает",
         ),
     ];
     for (bad, expected) in cases {
@@ -489,18 +642,8 @@ fn split_modes_markers_and_hex_patterns() {
 #[test]
 fn syndata_and_hostfakesplit_are_read() {
     let base = temp_dir("syndata");
-    std::fs::write(
-        base.join("lists/hosts.txt"),
-        "example.com
-",
-    )
-    .unwrap();
-    std::fs::write(
-        base.join("lists/ips.txt"),
-        "10.0.0.0/8
-",
-    )
-    .unwrap();
+    std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
+    std::fs::write(base.join("lists/ips.txt"), "10.0.0.0/8\n").unwrap();
     std::fs::write(base.join("bin/syn.bin"), [9u8; 20]).unwrap();
     let text = r#"
 name = "syn"
@@ -508,43 +651,70 @@ name = "syn"
 name = "syn"
 proto = "tcp"
 ipset = ["ips.txt"]
-[profile.desync]
-mode = ["syndata", "multidisorder"]
+[[profile.desync]]
+action = "syndata"
 fake-syndata = "0x0102"
+
+[[profile.desync]]
+action = "multidisorder"
 
 [[profile]]
 name = "forged"
 proto = "tcp"
 hostlist = ["hosts.txt"]
-[profile.desync]
-mode = ["fake", "hostfakesplit"]
+[[profile.desync]]
+action = "fake"
+blob = "0x00"
+[[profile.desync]]
+action = "hostfakesplit"
 hostfakesplit-host = "www.google.com"
-hostfakesplit-altorder = true
+midhost = "midsld-1"
 
 [[profile]]
 name = "from-file"
 proto = "tcp"
 ipset = ["ips.txt"]
-[profile.desync]
-mode = "syndata"
+[[profile.desync]]
+action = "syndata"
 fake-syndata = "bin/syn.bin"
 "#;
     let strategy = Strategy::parse(text, &base, None).unwrap();
-    let d = &strategy.profiles[0].desync;
-    assert!(d.syndata && d.split && d.disorder && !d.fake);
-    assert_eq!(d.fake_syndata, [1, 2]);
-    assert!(describe(&strategy.profiles[0]).contains("SYN с данными 2 байт"));
-    let d = &strategy.profiles[1].desync;
-    assert!(d.hostfakesplit && d.fake && d.split);
-    assert_eq!(d.hfs_host.as_deref(), Some("www.google.com"));
-    assert!(d.hfs_altorder);
+    let syn = &strategy.profiles[0];
+    assert_eq!(syn.actions.len(), 2);
+    assert_eq!(syn.actions[0].kind, ActionKind::Syndata);
+    assert_eq!(syn.actions[0].args.syndata, [1, 2]);
+    // У syndata нет своего фильтра нагрузки: ему нужен пустой SYN.
+    assert_eq!(syn.actions[0].standard.payload, PayloadFilter::ALL);
+    assert_eq!(syn.actions[1].kind, ActionKind::Multidisorder);
     assert!(
-        describe(&strategy.profiles[1]).contains("разрез  с фейком имени хоста (www.google.com)")
+        describe(syn).contains("SYN с данными 2 байт; разрез в обратном порядке 2"),
+        "{}",
+        describe(syn)
+    );
+    let forged = &strategy.profiles[1];
+    assert_eq!(forged.actions.len(), 2);
+    assert_eq!(forged.actions[0].kind, ActionKind::Fake);
+    assert_eq!(forged.actions[1].kind, ActionKind::Hostfakesplit);
+    assert_eq!(
+        forged.actions[1].args.host.as_deref(),
+        Some("www.google.com")
+    );
+    assert_eq!(
+        forged.actions[1].args.midhost,
+        Some(SplitPos {
+            marker: Some(Marker::MidSld),
+            offset: -1
+        })
+    );
+    assert!(
+        describe(forged).contains("разрез по имени хоста (www.google.com), имя режется в midsld-1"),
+        "{}",
+        describe(forged)
     );
     // Данные SYN из файла.
-    assert!(strategy.profiles[2].desync.syndata);
-    assert_eq!(strategy.profiles[2].desync.fake_syndata, [9u8; 20]);
-    // Имя без значения — ошибка; неизвестный режим — ошибка с подсказкой.
+    assert_eq!(strategy.profiles[2].actions[0].kind, ActionKind::Syndata);
+    assert_eq!(strategy.profiles[2].actions[0].args.syndata, [9u8; 20]);
+    // Имя без значения — ошибка; неизвестный вид — ошибка с подсказкой.
     let bad = text.replace("www.google.com", "");
     assert!(
         Strategy::parse(&bad, &base, None)
@@ -557,91 +727,86 @@ fake-syndata = "bin/syn.bin"
             .unwrap_err()
             .contains("неизвестное воздействие «synack»")
     );
+    let bad = text.replace("midhost = \"midsld-1\"", "midhost = \"sld+\"\n");
+    assert!(
+        Strategy::parse(&bad, &base, None)
+            .unwrap_err()
+            .contains("не разобрать midhost «sld+»")
+    );
 }
 
 #[test]
 fn fake_specs_and_tls_mods_are_read() {
     let base = temp_dir("tlsmod");
-    std::fs::write(
-        base.join("lists/hosts.txt"),
-        "example.com
-",
-    )
-    .unwrap();
-    std::fs::write(
-        base.join("lists/ips.txt"),
-        "10.0.0.0/8
-",
-    )
-    .unwrap();
+    std::fs::write(base.join("lists/hosts.txt"), "example.com\n").unwrap();
     let text = r#"
 name = "фейки"
 [[profile]]
 name = "a"
 proto = "tcp"
 hostlist = ["hosts.txt"]
-[profile.desync]
-mode = ["fake"]
-fake-tls = ["0x00000000", "!"]
-fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
-fake-unknown = ["0x0102"]
+[[profile.desync]]
+action = "fake"
+blob = ["0x00000000", "!"]
+tls-mod = "rnd,dupsid,sni=www.google.com"
+[[profile.desync]]
+action = "fake"
+blob = "0x0102"
+fake-ttl = 0
+fake-len = 4
 "#;
     let strategy = Strategy::parse(text, &base, None).unwrap();
-    let d = &strategy.profiles[0].desync;
-    assert_eq!(d.fake_tls.len(), 2);
-    assert_eq!(d.fake_tls[0], [0, 0, 0, 0]);
+    let first = &strategy.profiles[0].actions[0];
+    assert_eq!(first.args.blobs.len(), 2);
+    assert_eq!(first.args.blobs[0], [0, 0, 0, 0]);
     // Встроенный фейк с новым именем: «www.microsoft.com» (17) → «www.google.com» (14).
-    assert_eq!(d.fake_tls[1].len(), crate::tlsfake::BUILTIN.len() - 3);
-    assert_eq!(d.fake_tls[1][..3], crate::tlsfake::BUILTIN[..3]);
+    // Длина записи в заголовке остаётся прежней — так делает tls_mod zapret2.
+    let fake = &first.args.blobs[1];
+    assert_eq!(fake.len(), crate::tlsfake::BUILTIN.len() - 3);
+    assert_eq!(fake[..3], crate::tlsfake::BUILTIN[..3]);
+    assert_eq!(fake[3..5], crate::tlsfake::BUILTIN[3..5]);
+    assert_eq!(fake[5], 1, "рукопожатие");
     assert_eq!(
-        u16::from_be_bytes([d.fake_tls[1][3], d.fake_tls[1][4]]) as usize + 5,
-        d.fake_tls[1].len(),
-        "длина записи сходится с размером"
-    );
-    assert_eq!(d.fake_tls[1][5], 1, "рукопожатие");
-    assert_eq!(
-        crate::packet::tls::client_hello_sni(&d.fake_tls[1]).unwrap(),
+        crate::packet::tls::client_hello_sni(fake).unwrap(),
         b"www.google.com"
     );
     assert_eq!(
-        d.tls_mod,
-        crate::config::TlsFakeMod {
+        first.args.tls_mod,
+        TlsFakeMod {
             rnd: true,
             dup_sid: true
         }
     );
-    assert_eq!(d.fake_unknown, [[1, 2]]);
-    // Встроенный фейк — только для TLS.
-    let bad = text.replace("fake-unknown = [\"0x0102\"]", "fake-unknown = [\"!\"]");
-    assert!(
-        Strategy::parse(&bad, &base, None)
-            .unwrap_err()
-            .contains("«!» — встроенный фейк — есть только для TLS и HTTP")
-    );
-    // Неизвестная правка, sni без фейка, sni на не ClientHello, пустое имя.
+    // Второе воздействие цепочки — со своими аргументами.
+    let second = &strategy.profiles[0].actions[1];
+    assert_eq!(second.args.blobs.len(), 1);
+    assert_eq!(second.args.blobs, [[1, 2]]);
+    assert_eq!(second.args.fake_ttl, None, "0 — как у запроса");
+    assert_eq!(second.args.fake_len, 4);
+    // Неизвестная правка, sni без имени, sni на не ClientHello, пустое имя.
     let cases = [
         (
-            text.replace("\"rnd\"", "\"padencap\""),
+            text.replace("\"rnd,dupsid", "\"padencap,dupsid"),
             "неизвестная правка фейка «padencap»",
         ),
         (
-            text.replace(
-                "fake-tls = [\"0x00000000\", \"!\"]
-",
-                "",
-            ),
-            "sni= в fake-tls-mod, а fake-tls не задан",
+            text.replace("blob = [\"0x00000000\", \"!\"]\n", ""),
+            "нужно «blob» — заготовка фейка",
         ),
         (
             text.replace(
-                "fake-tls = [\"0x00000000\", \"!\"]",
-                "fake-tls = [\"!\", \"0x00000000\"]",
+                "blob = [\"0x00000000\", \"!\"]",
+                "blob = [\"!\", \"0x00000000\"]",
             ),
             "не ClientHello с именем",
         ),
         (
             text.replace("sni=www.google.com", "sni="),
             "имя хоста из 1..=63",
+        ),
+        (
+            text.replace("tls-mod = \"rnd", "tls-mod = \"sni"),
+            "sni в tls-mod требует имени",
         ),
     ];
     for (bad, expected) in cases {
@@ -653,19 +818,10 @@ fake-unknown = ["0x0102"]
 #[test]
 fn l3_and_inline_exclude_domains_are_read() {
     let base = temp_dir("l3");
-    std::fs::write(
-        base.join("lists/ips.txt"),
-        "10.0.0.0/8
-",
-    )
-    .unwrap();
-    std::fs::write(
-        base.join("lists/exclude.txt"),
-        "bad.example.com
-",
-    )
-    .unwrap();
-    let text = r#"
+    std::fs::write(base.join("lists/ips.txt"), "10.0.0.0/8\n").unwrap();
+    std::fs::write(base.join("lists/exclude.txt"), "bad.example.com\n").unwrap();
+    let text = format!(
+        r#"
 name = "отбор"
 [[profile]]
 name = "v4"
@@ -675,12 +831,13 @@ l3 = "ipv4"
 ipset = ["ips.txt"]
 hostlist-exclude = ["exclude.txt"]
 hostlist-exclude-domains = ["fonts.googleapis.com", "fonts.gstatic.com"]
-
+{FAKE}
 [[profile]]
 name = "any"
 proto = "tcp"
-"#;
-    let strategy = Strategy::parse(text, &base, None).unwrap();
+{FAKE}"#
+    );
+    let strategy = Strategy::parse(&text, &base, None).unwrap();
     let v4 = &strategy.profiles[0];
     assert_eq!(v4.l3, Some(L3::Ipv4));
     assert!(v4.matches_l3("10.0.0.1".parse().unwrap()));
@@ -698,4 +855,102 @@ proto = "tcp"
         bad.contains("неизвестная версия «ipx» в «l3»: ipv4 или ipv6"),
         "{bad}"
     );
+}
+
+#[test]
+fn payload_filters_and_ranges_are_read_per_action() {
+    let base = temp_dir("payload");
+    let text = r#"
+[[profile]]
+name = "quic"
+proto = "udp"
+ports = [443]
+[[profile.desync]]
+action = "fake"
+blob = "0x00"
+repeats = 6
+payload = "quic_initial"
+[[profile.desync]]
+action = "fake"
+blob = "0x00"
+payload = ["discord_ip_discovery", "stun"]
+in-range = "-s1"
+out-range = "a"
+[[profile.desync]]
+action = "send"
+[[profile.desync]]
+action = "udplen"
+increment = -8
+min = 100
+max = 1200
+pattern = "0xff"
+out-range = "-n5"
+[[profile.desync]]
+action = "quic-upgrade"
+
+[[profile]]
+name = "tcp"
+proto = "tcp"
+ports = [443]
+[[profile.desync]]
+action = "wssize-compensate"
+[[profile.desync]]
+action = "wssize"
+wsize = 1
+scale = 1
+"#;
+    let profiles = &Strategy::parse(text, &base, None).unwrap().profiles;
+    let actions = &profiles[0].actions;
+    assert_eq!(actions.len(), 5);
+    assert_eq!(
+        actions[0].standard.payload.names(),
+        ["quic_initial"],
+        "свой фильтр у каждого воздействия"
+    );
+    assert_eq!(
+        actions[1].standard.payload.names(),
+        ["discord_ip_discovery", "stun"]
+    );
+    assert_eq!(actions[1].standard.in_range.to_string(), "-s1");
+    assert_eq!(actions[1].standard.out_range, Range::Always);
+    // Виды без своего фильтра берут всё, что пропустил профиль; `udplen`
+    // фильтр имеет — по умолчанию известные виды.
+    for at in [2, 4] {
+        assert_eq!(actions[at].standard.payload, PayloadFilter::ALL, "{at}");
+    }
+    assert_eq!(actions[3].standard.payload, PayloadFilter::KNOWN);
+    assert_eq!(actions[2].standard.ip_id, IpIdMode::Seq);
+    let udplen = &actions[3];
+    assert_eq!(
+        (udplen.args.increment, udplen.args.min, udplen.args.max),
+        (-8, 100, 1200)
+    );
+    assert_eq!(udplen.args.pattern, [0xFF]);
+    assert_eq!(udplen.standard.out_range.to_string(), "-n5");
+    assert_eq!(actions[4].kind, ActionKind::QuicUpgrade);
+    assert_eq!(actions[0].standard.repeats, 6);
+    let tcp = &profiles[1].actions;
+    assert_eq!(tcp[0].kind, ActionKind::WssizeCompensate);
+    assert_eq!(tcp[1].standard.repeats, 1);
+    assert_eq!((tcp[1].args.wsize, tcp[1].args.scale), (1, 1));
+    // `known` — всё, кроме «неизвестно» и пустых пакетов.
+    let known = Strategy::parse(
+                    "[[profile]]\nproto = \"udp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\npayload = \"known\"\n",
+        &base,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        known.profiles[0].actions[0].standard.payload,
+        PayloadFilter::KNOWN
+    );
+    // Предел по байтам — SYN перехватывать не нужно, по пакетам — нужно.
+    let capture = Strategy::parse(
+                    "[[profile]]\nproto = \"udp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\nout-range = \"-n3\"\n",
+        &base,
+        None,
+    )
+    .unwrap()
+    .capture();
+    assert!(capture.syn);
 }

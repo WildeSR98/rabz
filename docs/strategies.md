@@ -1,126 +1,191 @@
-# Стратегии запрета 1.10.4: инвентаризация и перенос
+# Стратегии запрета 2.0.0: инвентаризация и перенос
 
-Все 22 bat-файла сборки zapret-discord-youtube 1.10.4 перенесены в файлы стратегий движка (этап 6 плана, 29.11.2026): каждый загружается, тест `tests/strategies.rs` держит это. Здесь — как перенесено (раздел «Перенос»), инвентаризация по самим файлам сборки и параметры zapret, которые для этого понадобились. Параметры — как у `winws.exe` (ядро zapret 72.9).
+Все 24 bat-файла сборки zapret-discord-youtube 2.0.0 перенесены в файлы стратегий движка (этап 11, подэтап 1, 03.12.2026), а 23 файла 1.10.4 удалены: каждый новый файл загружается, тест `tests/strategies.rs` держит это. Здесь — как перенесено (раздел «Перенос»), инвентаризация по самим файлам сборки и параметры zapret2, которые для этого понадобились. Параметры — как у `winws2.exe` v1.0.7.
+
+Перенос файлов сделан раньше сверки воздействий: что уже исполняется как оригинал, а что только загружается, — в разделе «Состояние исполнения».
 
 ## Перенос
 
-Файлы в `strategies/`: `general.toml`, `general-alt.toml` … `general-alt13.toml`, `general-exp.toml`, `general-simple-fake.toml` (и `-alt`, `-alt2`), `general-fake-tls-auto.toml` (и `-alt`, `-alt2`, `-alt3`) — по одному на bat-файл. Рядом остаётся `zapret-discord-youtube-1.10.4.toml` — стратегия, воспроизводящую службу zapret на машине разработки; она не совпадает ни с одним bat-файлом (см. ниже).
+Файлы в `strategies/` — по одному на bat-файл сборки: `general.toml`, `general-alt.toml` … `general-alt14.toml`, `general-exp.toml`, `general-simple-fake.toml` (и `-alt`, `-alt2`), `general-fake-tls-auto.toml` (и `-alt` … `-alt4`). Рядом `zapret-discord-youtube-2.0.0.toml` — стратегия службы: команда `general.bat` с настройками, с которыми служба запрета 2.0.0 запускается по умолчанию. Отдельной команды службы, как в 1.10.4, в сборке нет.
 
 Перенос делает конвертер, вручную файлы не правятся:
 
 ```
-python -I tools/bundle2toml.py --bundle <папка сборки> --out strategies
+python -I tools/bundle2toml.py --bundle <папка сборки> --out strategies [--youtube-ws режим] [--game-filter off|all]
 ```
 
-Он разбирает команду `winws.exe` из каждого `general*.bat` и пишет TOML. Неизвестный параметр — ошибка: новая версия сборки не должна терять параметры молча. После разбора конвертер сверяет каждый профиль с командой: число листов совпадает, явные заготовки стоят в том же порядке.
+Нужна рабочая копия сборки, в которой уже есть `bin\` с заготовками: конвертер сверяет каждую заготовку с файлом, а её создаёт меню `service.bat`. Два ключа задают то, что в сборке выбирает это меню, — режим `Youtube WS` (по умолчанию `ws-disorder`) и игровой фильтр (по умолчанию `off`). Без ключей файлы не зависят от того, что настроено в рабочей копии; стратегия службы всегда пишется с настройками по умолчанию.
 
-Как параметры zapret ложатся в файл стратегии:
+Режимы `--command "general.bat"` и `--profiles "general.bat"` файлов не пишут: первый выдаёт готовую командную строку оригинала — ею запускают `winws2.exe` в госте, чтобы снять оригинал под захватом ([`Capture-Original.ps1`](../stand/hyperv/Capture-Original.ps1)), второй — структуру команды для проверки.
 
-| zapret | Стратегия движка |
+Конвертер разбирает язык zapret2: склейку строк через `^`, подстановки из `service.bat` (`%GameFilterTCP%`, `%GameFilterUDP%`, `%YoutubeWSOptions%`, `%YoutubeWSProfile%`), шаблоны профилей (`--template`, `--import`), вид нагрузки и пределы, стоящие в профиле, аргументы функций, загрузку заготовок из `blobs.lua`. Самопроверка: каждый параметр команды должен быть учтён при записи файла. Параметр, которому конвертер не знает места, — ошибка, а не пропуск: новая версия сборки не должна теряться молча. Так же ошибка — неизвестная функция или аргумент, отрицание вида нагрузки (`~`) и `seqovl=<маркер>` у разреза в обратном порядке: движок этого не умеет, ни одна из 24 стратегий их не использует.
+
+Как параметры zapret2 ложатся в файл стратегии:
+
+| zapret2 | Стратегия движка |
 |---|---|
 | `--filter-tcp`, `--filter-udp` | `proto`, `ports` |
-| `--filter-l3=ipv4` | `l3 = "ipv4"` |
 | `--filter-l7=a,b` | `l7 = [..]` |
+| `--name` | `name` |
 | `--hostlist`, `--hostlist-exclude`, `--ipset`, `--ipset-exclude` | те же имена без тире; `%LISTS%` отбрасывается — листы берутся из папки листов |
 | `--hostlist-domains`, `--hostlist-exclude-domains` | те же имена |
-| `--dpi-desync=fake,multisplit` | `mode = ["fake", "multisplit"]`; `syndata` первым — тоже в `mode` |
-| `--dpi-desync-repeats` | `repeats` |
-| `--dpi-desync-fake-tls=…` (и остальные заготовки) | `fake-tls = ["bin/…"]`; `%BIN%` → `bin/`; `0x…` и `!` — как есть |
-| `--dpi-desync-fake-tls-mod` | `fake-tls-mod` |
-| `--dpi-desync-split-pos`, `-split-seqovl`, `-split-seqovl-pattern` | `split-pos`, `seqovl`, `seqovl-pattern` |
-| `--dpi-desync-fakedsplit-pattern` | `fakedsplit-pattern` |
-| `--dpi-desync-hostfakesplit-mod=host=…,altorder=1` | `hostfakesplit-host`, `hostfakesplit-altorder = true` |
-| `--dpi-desync-fooling`, `--dpi-desync-badseq-increment` | `fooling`, `badseq-increment` |
-| `--dpi-desync-any-protocol`, `--dpi-desync-cutoff`, `--ip-id` | `any-protocol`, `cutoff`, `ip-id` |
-| `--wf-tcp`, `--wf-udp` | не переносятся: перехват в ядре движок строит сам из портов профилей |
+| `--template`, `--import` | не переносятся: шаблон профиля разворачивается в каждый профиль, который его импортирует |
+| `--lua-desync=функция:аргумент=…` | `[[profile.desync]]` с `action = "функция"` — по порядку команды; `_` в имени функции становится `-` (`quic_upgrade` → `quic-upgrade`, `wssize_first_retry` → `wssize-first-retry`) |
+| `repeats` | `repeats` |
+| `tcp_ts`, `tcp_seq`, `tcp_ack`, `tcp_ts_up`, `tcp_md5`, `ip_id` | `tcp-ts`, `tcp-seq`, `tcp-ack`, `tcp-ts-up`, `tcp-md5`, `ip-id` |
+| `blob=имя` | `blob = "bin/<файл>.bin"` — файл берётся из `lua\blobs.lua` по имени переменной Lua; `fake_default_tls` — встроенный фейк `"!"`; `blob=имя:0x…` и `--lua-init=имя=string.rep(…)` — байты `0x…` |
+| `tls_mod=rnd,dupsid,sni=…` | `tls-mod = ["rnd", "dupsid", "sni=…"]` |
+| `pos=1,sld+1,midsld+1` | `split-pos = ["1", "sld+1", "midsld+1"]` |
+| `seqovl=N`, `seqovl_pattern=имя` | `seqovl`, `seqovl-pattern` |
+| `nofake1`–`nofake4` | `nofake = [номера]` |
+| `host=…`, `midhost=…` | `hostfakesplit-host`, `midhost` |
+| `increment`, `min`, `max`, `pattern` (у `udplen`) | те же имена |
+| `wsize`, `scale` (у `wssize`) | те же имена |
+| `payload` — у профиля и у самой функции | `payload` у каждого воздействия: пересечение двух списков |
+| `--out-range`, `--in-range`, `dir=out` | `out-range`, `in-range`, `dir = "out"` — единственное направление, которое движок обрабатывает |
+| `--ipcache-lifetime` | `ipcache-lifetime` |
+| `--wf-tcp-out`, `--wf-udp-out` | не переносятся: фильтр в ядре движок строит сам из портов профилей; конвертер проверяет, что порты профилей покрыты |
+| `--wf-tcp-empty=1`, `--ipcache-hostname=1`, `--lua-init=@…wssize…` | не переносятся: это режим `Youtube WS`, движок включает его сам (этап 4) |
+
+Числовая позиция разреза считается как в zapret2: `N` — после N байт запроса, без `pos` — после второго. У движка остались и свои ключи, которых в сборке нет: `fake-ttl`, `fake-len`, `fake-syndata`, `fakedsplit-pattern` (ключи командной строки).
 
 Что перенесено не буквально:
 
-- **Умолчания zapret записаны явно.** Без своего фейка `winws` шлёт встроенный ClientHello с правками `rnd,rndsni,dupsid`, а для HTTP — встроенный запрос к `www.iana.org`. Движок в таком случае отправляет копию запроса, поэтому конвертер пишет `fake-tls = ["!"]`, `fake-tls-mod = ["rnd", "rndsni", "dupsid"]` и `fake-http = ["!"]` сам. Фейк, заданный файлом, правок не получает — как в zapret.
-- **`fake-tls-mod` относится к последней заготовке** — так работает `--dpi-desync-fake-tls-mod`: он меняет последний заданный фейк. В FAKE TLS AUTO правки достаются встроенному фейку, а не четырём нулям перед ним.
-- **Автолист.** В bat-файлах автохостлиста нет. Конвертер добавляет его туда же, где он в стратегии службы: профиль общих доменов ведёт автолист (`autolist = true`), таблица `[detector]` — как у службы. Это функция движка, а не сборки; у `general (ALT5)` профиля общих доменов нет — там автолиста нет.
-- **Профиль только с протоколом** (EXP, первый: `--filter-l7=quic` без портов) получает `proto = "udp"` и любые порты: порты в bat ограничивал только фильтр в ядре.
-- **Игровой фильтр.** `%GameFilterTCP%` и `%GameFilterUDP%` подставлены как `1024-65535` — значение при выключенном фильтре. Включённый фильтр сужает порты игры — для движка это другая правка портов в файлах.
-- **Таблица `[update]`** — та же, что у стратегии службы.
-
-Чего zapret делает иначе (движок сознательно не повторяет):
-
-- **Поток без имени хоста.** В zapret `hostlist-exclude` проверяется только когда имя известно, и профиль веба по адресам (№ 7) берёт такой поток сам — но без «любого протокола» пропускает его без воздействия. В движке профиль с хостлистом не подходит потоку без имени, и поток достаётся следующему — «любому протоколу TCP» (№ 8), который его обрабатывает. Касается только запросов без имени хоста на портах 80, 443 и 8443.
-
-Проверка после изменения конвертера: `cargo test --test strategies` (все 23 файла загружаются на заглушках) и прогон `rabz filters --strategy … --lists <листы сборки>` по каждому файлу из папки, где рядом лежит `bin\` сборки, — с настоящими листами и заготовками (29.11.2026: 23 из 23).
-
-Что стратегии дают на этом провайдере — в `stand/README.md`, раздел «Стратегии сборки в госте»: в госте Discord открывается под 12 стратегиями из 13 проверенных, YouTube — под 6; разрез ClientHello без фейков провайдер сбрасывает и у незаблокированного хоста (захват в госте). С оригиналом сверена только стратегия службы.
+- **Вид нагрузки и предел — у каждого воздействия.** В bat-файле `--payload`, `--out-range` и `--in-range` стоят посреди профиля и относятся к воздействиям после них. В файле каждое воздействие получает своё: вид нагрузки — пересечение текущего `--payload` профиля и собственного списка функции (у большинства функций это «известные» виды, у `send`, `syndata`, `wssize*` и `quic_upgrade` ограничения нет). Записывается только то, что отличается от умолчания воздействия. Пустое пересечение даёт `payload = []` — воздействие загружается и никогда не исполняется. Так в EXP построен голос Discord: вторая тройка (`--payload=unknown`) стоит под «известные» виды — по Lua в оригинале она тоже не действует, захватом это не проверялось.
+- **Игровой фильтр выключен.** Профили `GameFilter TCP` и `GameFilter UDP` стоят на порту 12, как у службы сборки по умолчанию, и ни на что не действуют. `--game-filter all` ставит им порты `1024-65535`. В файлах 1.10.4 эти профили были действующими: там выключенный фильтр означал порты `1024-65535`, а в 2.0.0 — порт 12.
+- **`Youtube WS` включён.** В каждый файл внесён профиль `GooglevideoWS` в режиме `ws-disorder`; `--youtube-ws disabled` его убирает (остальные режимы меняют только воздействия на ClientHello). ALT5 единственный задаёт `--ipcache-lifetime=86400` — в файле это `ipcache-lifetime`.
+- **Автолист.** В bat-файлах автохостлиста нет. Конвертер ставит `autolist = true` профилю `Domain TLS` — по имени — и пишет таблицу `[detector]`, как у движка. Это функция движка, а не сборки; в 2.0.0 профиль `Domain TLS` есть во всех 24 стратегиях, в том числе в ALT5.
+- **Профиль без портов.** В EXP профиль `Domain Quic` отбирается только по `--filter-l7=quic`: порты в bat ограничивал фильтр в ядре (`--wf-udp-out`), а не профиль. В файле он получает `proto = "udp"` и любые порты — движок перехватывает для него все UDP-порты, оригинал — только порты своего фильтра в ядре. Сверяется на этапе 2.
+- **Таблица `[update]`** — та же, что была у стратегии службы 1.10.4: базовый адрес репозитория запрета и пять распространяемых листов.
 
 ## Как устроены файлы
 
-Каждый файл — одна команда `winws.exe`: `--wf-tcp` и `--wf-udp` (порты для фильтра в ядре) и девять профилей через `--new`. Исключение — `general (ALT5).bat`: в нём шесть профилей. Двадцать третий файл, `service.bat`, стратегией не является: это меню сборки и установка службы.
+Каждый файл — одна команда `winws2.exe`: профили в порядке команды, воздействия — в порядке профиля. Профили во всех файлах одни и те же, различаются только воздействия:
 
-Профили во всех файлах (кроме ALT5) — одни и те же девять, различаются только воздействия:
-
-| № | Отбор | Роль |
+| Имя | Отбор | Роль |
 |---|---|---|
-| 1 | UDP 443, хостлисты `list-general`, `list-general-user` минус исключения | QUIC по доменам |
-| 2 | UDP 19294–19344, 50000–50100, `l7=discord,stun` | голос Discord |
-| 3 | TCP 2053, 2083, 2087, 2096, 8443, `hostlist-domains=discord.media` | медиа Discord |
-| 4 | TCP 443, `list-google`, `ip-id=zero` | YouTube |
-| 5 | TCP 80, 443, `list-general`, `list-general-user` минус исключения | остальные домены |
-| 6 | UDP 443, `ipset-all` минус исключения | QUIC по адресам |
-| 7 | TCP 80, 443, 8443, `ipset-all` минус исключения | веб по адресам |
-| 8 | TCP `%GameFilterTCP%`, `ipset-all`, `ipset-exclude`, любой протокол | любой протокол TCP |
-| 9 | UDP `%GameFilterUDP%`, `ipset-all`, `ipset-exclude`, любой протокол | любой протокол UDP |
+| GooglevideoWS | TCP 443, `googlevideo.com` | `Youtube WS`: подставные сбросы, правка окна, разрез по режиму |
+| Domain Quic | UDP 443, хостлисты `list-general`, `list-general-user` минус исключения | QUIC по доменам |
+| Discord Voice | UDP 19294–19344, 50000–50100, `l7=discord,stun` | голос Discord |
+| Discord Media | TCP 2053, 2083, 2087, 2096, 8443, `discord.media` | медиа Discord |
+| Youtube | TCP 443, `list-google` | YouTube |
+| Domain TLS | TCP 80, 443, `list-general`, `list-general-user` минус исключения; ведёт автолист | остальные домены |
+| IP Quic | UDP 443, `ipset-all` минус исключения | QUIC по адресам |
+| IP TLS | TCP 80, 443, 8443, `ipset-all` минус исключения | веб по адресам |
+| GameFilter TCP | TCP — порт игрового фильтра, `ipset-all` минус исключения, вид «все», предел | любой трафик TCP |
+| GameFilter UDP | UDP — порт игрового фильтра, `ipset-all` минус исключения, вид «все», предел | любой трафик UDP |
 
-`%GameFilterTCP%` и `%GameFilterUDP%` задаёт `service.bat`: при выключенном игровом фильтре это `1024-65535`, при включённом — диапазон портов игры из `utils\game_filter.enabled`. В стратегиях движка — `1024-65535`.
+Исключения — «минус исключения» — это ипсеты `ipset-exclude`, `ipset-exclude-user` и хостлисты `list-exclude`, `list-exclude-user`: шаблон `i` несёт первые, `h` импортирует его и добавляет вторые; профили по адресам импортируют `h`.
 
-Профили 1, 2, 6 и 9 почти во всех файлах одинаковы: QUIC — `fake` с `quic_initial_www_google_com` (6 или 11 повторов), голос — `fake` ×6, UDP любой протокол — `fake` ×10–12 с `ACTIVE_GAME_UDP`. Отличия: в EXP профиль 2 берёт ещё и `l7=unknown`, а профиль 1 — `l7=quic`.
+Отступления от этой схемы:
 
-`general.bat` из папки сборки не совпадает с командной строкой службы, работающей на машине разработки (там повторы 8, перекрытие 664 и дурение `ts`): файл `zapret-discord-youtube-1.10.4.toml` воспроизводит службу, а не этот bat-файл.
+- **ALT5** — семь профилей: нет Discord Media, Youtube и IP TLS, зато Domain TLS берёт их порты (80, 443, 2053, 2083, 2087, 2096, 8443) и хостлист `list-google`.
+- **ALT9, ALT13 и EXP** — одиннадцать профилей: между Discord Media и Youtube стоит ещё `Googlevideo` с тем же отбором, что у `GooglevideoWS` (TCP 443, `googlevideo.com`). Пока `Youtube WS` включён, этот профиль не выигрывает ни одного потока: отбор одинаков, а `GooglevideoWS` стоит раньше. В оригинале так же — выигрывает первый подошедший профиль. Профиль работает только при `--youtube-ws disabled`.
+- **EXP** — `Domain Quic` без портов (см. выше), у Discord Voice третий вид отбора `unknown` и воздействия в две группы по виду нагрузки.
 
-## Чего не хватало движку
+Профиль GameFilter TCP повторяет воздействия доменов и веба по адресам, разложенные по группам вида нагрузки: ClientHello, запрос HTTP, «неизвестно». Для «неизвестно» во многих файлах стоит своя пара — как правило, `tls_sferum` с правкой `rnd,sni=…`; в таблицах эта группа не показана. GameFilter UDP — фейки `ACTIVE_GAME`. Предел у обоих — от `-n2` до `-n5`.
 
-Всё из таблицы сделано 29.11.2026; понятия — в словаре ([CONTEXT.md](../CONTEXT.md)): разрез в обратном порядке, разрез с фейками, разрез по имени хоста, SYN с данными, маркер, дурение по номеру, дурение подписью, встроенный фейк, правка фейка.
+Заготовки, которые называют стратегии, — по именам из `blobs.lua`:
 
-| Возможность zapret | Где встречается | Что делает по документации |
-|---|---|---|
-| `fakedsplit`, `fakedsplit-pattern` | ALT | разрез с подменой начала шаблоном |
-| `hostfakesplit`, `hostfakesplit-mod=host=…[,altorder=1]` | ALT3, ALT9, ALT12, ALT13, SIMPLE FAKE, EXP | разрез по чужому имени хоста |
-| `multidisorder`, `split-pos=1,midsld` | FAKE TLS AUTO, ALT5 | сегменты не по порядку |
-| `syndata` | ALT5, ALT7 | данные в пакете SYN |
-| Именованные позиции разреза: `midsld`, `sniext+1` | FAKE TLS AUTO, ALT7 | разрез по структуре ClientHello |
-| Дурение `badseq` с `badseq-increment` (2, 1000, 10⁷), `md5sig`, список `ts,md5sig` | ALT4, SIMPLE FAKE ALT, FAKE TLS AUTO…, ALT8, ALT9 | фейк с неверным номером последовательности |
-| `--dpi-desync-fake-tls-mod`: `none`, `rnd`, `rndsni`, `dupsid`, `sni=…` | ALT3, ALT8, FAKE TLS AUTO… | правка заготовки под запрос |
-| Заготовки `0x…` и `!` | FAKE TLS AUTO; `!` ещё там, где zapret подставляет свой фейк | байты прямо в параметре; автофейк |
-| `filter-l3=ipv4` | ALT5 | отбор по версии IP |
-| `hostlist-exclude-domains=…` | EXP | исключение по домену без файла |
-| `l7=quic`, `l7=unknown` | EXP | отбор по протоколу прикладного уровня |
-| Профиль без листов, только с `ipset-exclude` | ALT5 | — |
+| Имя в Lua | Файл в `bin\` | Имя в Lua | Файл в `bin\` |
+|---|---|---|---|
+| `quic_google` | `quic_initial_www_google_com.bin` | `stun`, `stun2` | `stun.bin`, `stun2.bin` |
+| `quic_google2`, `quic_google3` | `…_www_google_com_2.bin`, `…_3.bin` | `tls_google`, `tls_google2`, `tls_google3` | `tls_clienthello_www_google_com.bin`, `…_2.bin`, `…_3.bin` |
+| `quic_rutube` | `quic_initial_rutube_ru.bin` | `tls_sferum` | `tls_clienthello_www_sferum_ru.bin` |
+| `quic_4pda` | `quic_initial_4pda_to.bin` | `tls_4pda` | `tls_clienthello_4pda_to.bin` |
+| `ACTIVE_DISCORD` | `ACTIVE_DISCORD_UDP.bin` | `tls_sochi_park` | `tls_clienthello_sochi_park.bin` |
+| `ACTIVE_GAME` | `ACTIVE_GAME_UDP.bin` | `fake_default_tls` | встроенный фейк `!` |
 
-Уже есть: `fake`, `multisplit` (позиции, перекрытие, шаблон), дурение `ts`, `ip-id`, любой протокол, предел, хостлисты, ипсеты, листы исключений, `hostlist-domains`, `l7=discord,stun`, заготовки TLS, HTTP, QUIC, Discord, STUN, неизвестного протокола.
+Кроме них встречаются байты прямо в команде: `0x00000000` (четыре нуля), `0x0f`, 256 нулей (`zero256`).
 
 ## Параметры воздействий по файлам
 
-Профили 3–5 и 7–8; в скобках — чем профиль 5 и 7 отличаются от 3 и 4. Общие для профиля величины: повторов `repeats`, если не сказано иного.
+Обозначения: **разрез** — `multisplit`, части по порядку; **обратный разрез** — `multidisorder`, части с последней; в скобках — позиции, шаблон и перекрытие. **Разрез с фейками** — `fakedsplit`, **разрез по имени** — `hostfakesplit`. **Встроенный** — встроенный фейк с правкой `rnd,dupsid,sni=www.google.com` (другое имя оговорено). `×N` — повторы; без него — один. **`ts` −600000** — дурение по таймштампу, **номер 2 / −66000** — дурение по номеру (`tcp_seq` / `tcp_ack`), **поднятый** — дурение с поднятым таймштампом.
 
-| Файл | Профили 3, 4, 5, 7, 8 |
-|---|---|
-| general | `multisplit`, перекрытие 568, позиция 1, шаблон `4pda_to`; без фейка и повторов |
-| ALT | `fake,fakedsplit`, шаблон `0x00`, повторы 6, `ts` |
-| ALT2 | `multisplit`, перекрытие 652, позиция 2, шаблон `www_google_com`; без фейка и повторов |
-| ALT3 | `fake,hostfakesplit`, `host=www.google.com` (в 5, 7, 8 — `ya.ru`), `altorder=1`, `ts`, `fake-tls-mod=rnd,dupsid,sni=…` |
-| ALT4 | `fake,multisplit` без перекрытия, повторы 6, `badseq` с инкрементом 1000 |
-| ALT5 | 3: TCP 80–8443, `l3=ipv4`, только `ipset-exclude`, `syndata,multidisorder`; 4: TCP `%GameFilterTCP%` по ипсету, `syndata,multidisorder`, любой протокол, предел `n4` |
-| ALT6 | `multisplit`, перекрытие 681, позиция 1, шаблон `www_google_com`; без фейка и повторов |
-| ALT7 | 3–5: `multisplit`, позиция `2,sniext+1`, перекрытие 679; 7, 8: `syndata` (в 8 — любой протокол, предел `n4`) |
-| ALT8 | `fake`, `fake-tls-mod=none`, повторы 6, `badseq` с инкрементом 2 |
-| ALT9 | `hostfakesplit`, `host=www.google.com` (в 5, 7, 8 — `ozon.ru`), повторы 4, `ts` (в 5 — `ts,md5sig`) |
-| ALT10 | `fake`, повторы 6, `ts`, заготовки `stun` и `4pda_to` (в 3 — только `4pda_to`, `fake-tls-mod=none`) |
-| ALT11 | `fake,multisplit`, повторы 8, `ts`: 3, 4 — перекрытие 681 с шаблоном `www_google_com`; 5, 7, 8 — перекрытие 664 с шаблоном `www_sferum_ru`, заготовки `stun2` и `www_sferum_ru` |
-| ALT12 | как ALT11 в 3, 5, 7, 8; в 4 — `hostfakesplit`, `host=www.google.com`, `ts` |
-| ALT13 | 3: `fake,multisplit`, повторы 7, перекрытие 681; 4: `hostfakesplit`, `host=www.google.com`; 5, 7, 8: `fake,hostfakesplit`, `host=mail.ru`, `altorder=1`, повторы 5, заготовки `sochi_park` и `stun2` |
-| EXP | 3: `fake,multisplit`, перекрытие 681, повторы 8; 4: `hostfakesplit`, `host=www.google.com`; 5, 7: перекрытие 480, шаблон `stun2`, повторы 4; 8: перекрытие 664, повторы 8; в 7 — `hostlist-exclude-domains=fonts.googleapis.com` |
-| SIMPLE FAKE | 3: `fake`, повторы 6, `ts`; 4: `hostfakesplit`, `host=www.google.com`, `ts`; 5, 7, 8: `fake`, повторы 6, `ts` |
-| SIMPLE FAKE ALT | `fake`, повторы 6, `badseq` с инкрементом 2 |
-| SIMPLE FAKE ALT2 | `fake`, повторы 6, `ts`, заготовки `stun2` и `www_sferum_ru` |
-| FAKE TLS AUTO | `fake,multidisorder`, позиция `1,midsld`, повторы 11, `badseq`, заготовки `0x00000000` и `!`, `fake-tls-mod=rnd,dupsid,sni=www.google.com` |
-| FAKE TLS AUTO ALT | `fake,fakedsplit`, позиция 1, повторы 8, `badseq` с инкрементом 2, `fake-tls-mod=rnd,dupsid,sni=…` |
-| FAKE TLS AUTO ALT2 | `fake,multisplit`, перекрытие 681, позиция 1, повторы 8, `badseq` с инкрементом 10⁷, `fake-tls-mod=rnd,dupsid,sni=…` |
-| FAKE TLS AUTO ALT3 | `fake,multisplit`, перекрытие 681, позиция 1, повторы 8, `ts`, `fake-tls-mod=rnd,dupsid,sni=…` |
+Медиа Discord, YouTube и Googlevideo; домены и веб по адресам (Domain TLS и IP TLS — если не сказано иного, воздействия в них одинаковы):
+
+| Файл | Discord Media · Youtube · Googlevideo | Domain TLS · IP TLS |
+|---|---|---|
+| general | разрез 1 (`tls_google`, 681); в Youtube `ip_id=zero` | разрез 1 (`tls_4pda`, 568) |
+| ALT | Discord Media: встроенный ×5, разрез с фейками `1,sld+1,midsld+1`, `nofake=4`; Youtube: то же с фейком ×6 и перекрытием 620; `ts` −600000, `ip_id=zero` | `stun2` ×6, `tls_google2` ×6, разрез с фейками ×6; `tls_sferum` ×6, разрез с фейками ×6 (`http_req`); `ts` −600000 |
+| ALT2 | разрез 2 (`tls_google`, 652); в Youtube `ip_id=zero` | разрез 2 (`tls_google`, 652) |
+| ALT3 | Discord Media: встроенный, разрез по имени `www.google.com`; Youtube: то же с `ip_id=zero`; `ts` −600000 | встроенный (`sni=ya.ru`), разрез по имени `ya.ru`; `tls_sferum`, разрез по имени `ya.ru` (`http_req`); `ts` −600000 |
+| ALT4 | Discord Media: `tls_google` ×6, разрез 2; Youtube: 4 нуля ×11, `tls_google3` ×6 с правкой, разрез `1,sld,sld+3,endhost-1` (`tls_google3`, 600); номер 1000 / −66000, поднятый, `ip_id=zero` | `stun` ×6, `tls_google` ×6, разрез 2; `tls_sferum` ×6, разрез 2 (`http_req`); номер 1000 / −66000, поднятый |
+| ALT5 | профилей нет | только Domain TLS: `syndata`, `tls_google3` ×7 с правкой, `stun2` ×3, обратный разрез `1,midsld`; номер −10000 / −66000, `ip_id=zero` |
+| ALT6 | разрез 1 (`tls_google`, 681); в Youtube `ip_id=zero` | разрез 1 (`tls_google`, 681) |
+| ALT7 | разрез `2,sld+2,midsld+2,endhost-3` (`tls_google3`, 600); в Youtube `ip_id=zero` | Domain TLS: тот же разрез; IP TLS: только `syndata` |
+| ALT8 | встроенный ×6; номер 2 / −66000, поднятый; в Youtube `ip_id=zero` | то же; `tls_sferum` ×6 (`http_req`) |
+| ALT9 | Discord Media: разрез по имени `www.google.com` ×4; Youtube: то же с `ip_id=zero`; Googlevideo: 4 нуля ×11, обратный разрез `1,sld+2,midsld+2,endhost-3`, `ip_id=zero` | разрез по имени `ozon.ru` ×4; `ts` −600000, в Domain TLS ещё дурение подписью |
+| ALT10 | `tls_google` ×6; в Youtube `ip_id=zero`; `ts` −600000 | `stun` ×6, `tls_4pda` ×6; `tls_sferum` ×6 (`http_req`); `ts` −600000 |
+| ALT11 | Discord Media: `tls_google` ×8, разрез 1 (`tls_google`, 681); Youtube: 4 нуля ×7, встроенный ×6 — с номером −10000 / −66000, разрез `sld,sld+3,endhost-1` (`tls_google3`, 600); `ts` −600000, в Youtube `ip_id=zero` | `stun2` ×8, `tls_sferum` ×8, разрез 1 (`tls_sferum`, 661); `tls_sferum` ×8 (`http_req`), разрез тот же; `ts` −600000 |
+| ALT12 | Discord Media: как ALT11; Youtube: разрез по имени `www.google.com`, `ts` −600000, `ip_id=zero` | как ALT11 |
+| ALT13 | Discord Media: `tls_google` ×7, разрез 1 (`tls_google`, 681); Youtube: разрез по имени `www.google.com` с `midhost=midsld-1` ×4; Googlevideo: 4 нуля ×11, `tls_sochi_park` ×4 с правкой, разрез `1,sld+2,midsld+2,endhost-3` (`tls_google2`, 717); `ip_id=zero`, `ts` −600000 | `tls_sochi_park` ×5, `stun2` ×5, разрез по имени `mail.ru` ×5; `tls_sochi_park` ×5 (`http_req`), разрез по имени `mail.ru` ×5; `ts` −600000 |
+| ALT14 | Discord Media: 4 нуля ×11, встроенный ×7, обратный разрез `1,midsld`; Youtube: то же с обратным разрезом `1,sld+2,midsld+2,endhost-3`; номер −10000 / −66000, `ip_id=zero` | `stun2` ×3, `tls_sochi_park` ×6, обратный разрез `1,midsld` — один вид `tls_client_hello,http_req`; номер −10000 / −66000 |
+| EXP | Discord Media: `tls_google` ×8, разрез 1 (`tls_google`, 681); Youtube: разрез по имени `www.google.com`; Googlevideo: 4 нуля ×11, `tls_sferum` ×4 с правкой, разрез `2,sld+2,midsld+2,endhost-3` (`tls_google2`, 717); `ip_id=zero`, `ts` −600000 | `tls_sferum` ×4, разрез 1 (`stun2`, 480); `ts` −600000; в IP TLS исключение `fonts.googleapis.com` |
+| SIMPLE FAKE | Discord Media: `tls_google` ×6; Youtube: разрез по имени `www.google.com`, `ip_id=zero`; `ts` −600000 | `tls_google` ×6; `tls_sferum` ×6 (`http_req`); `ts` −600000 |
+| SIMPLE FAKE ALT | `tls_google` ×6; номер 2 / −66000, поднятый; в Youtube `ip_id=zero` | то же; `tls_sferum` ×6 (`http_req`) |
+| SIMPLE FAKE ALT2 | `tls_google` ×6; в Youtube `ip_id=zero`; `ts` −600000 | `stun2` ×6; `tls_sferum` ×6 (`http_req`); `ts` −600000 |
+| FAKE TLS AUTO | Discord Media: 4 нуля ×11, встроенный ×11, обратный разрез `1,midsld`; Youtube: то же с `ip_id=zero`; номер −10000 / −66000 | то же; `tls_sferum` ×11 (`http_req`) |
+| FAKE TLS AUTO ALT | Discord Media: встроенный ×8, разрез с фейками `1,sld+2,midsld-1` ×8, `nofake=4`; Youtube: впереди 4 нуля ×5, `ip_id=zero`; номер 2 / −66000, поднятый | то же; `tls_sferum` ×8 (`http_req`) |
+| FAKE TLS AUTO ALT2 | Discord Media: встроенный ×8, разрез 1 (`tls_google`, 681); Youtube: `ip_id=zero`; номер 10⁷ / −66000 | то же; `tls_sferum` ×8 (`http_req`) |
+| FAKE TLS AUTO ALT3 | Discord Media: `0x0f` ×11, встроенный ×8, разрез `1,midsld-1,endhost-1` (`tls_google2`, 717); Youtube: встроенный ×7, `ip_id=zero`; `ts` −600000 | то же; `tls_sferum` ×8 (`http_req`); `ts` −600000 |
+| FAKE TLS AUTO ALT4 | Discord Media: 4 нуля ×6, встроенный ×5, разрез `sld,sld+3,endhost-1` (`tls_google3`, 600); номер −10000 / −66000, `ip_id=zero` | 4 нуля ×11, встроенный ×11, обратный разрез `1,midsld`; `tls_sferum` ×11 (`http_req`); номер −10000 / −66000 |
+
+QUIC, голос Discord и игровой фильтр (`×N` без имени — заготовка `quic_google`, а в колонке GameFilter UDP — `ACTIVE_GAME`):
+
+| Файл | Domain Quic · IP Quic | Discord Voice | GameFilter TCP: предел | GameFilter UDP |
+|---|---|---|---|---|
+| general | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | `ACTIVE_GAME` ×12, −n2 |
+| ALT | `quic_google2` ×4, `quic_google3` ×1, копия запроса · ×6 | `ACTIVE_DISCORD` ×6, `quic_google2` ×3 | −n4 | ×12, −n3 |
+| ALT2 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×12, −n2 |
+| ALT3 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n4 | ×10, −n4 |
+| ALT4 | `quic_google2` ×2, `quic_google3` ×1, длина датаграммы · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×10, −n2 |
+| ALT5 | `quic_google2` ×5, `quic_google3` ×1, длина датаграммы · ×6 | `ACTIVE_DISCORD` ×6, `quic_google3` ×1 | −n4: `syndata`, обратный разрез 2 | ×14, −n3 |
+| ALT6 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×12, −n2 |
+| ALT7 | `quic_google` ×6, переход на QUIC 2 · ×6 | `ACTIVE_DISCORD` ×6 | −n4: только `syndata` | ×12, −n2 |
+| ALT8 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×12, −n2 |
+| ALT9 | `quic_google2` ×4, `quic_google3` ×1, копия запроса — с `ip_id=zero` · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×12, −n2 |
+| ALT10 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×12, −n2 |
+| ALT11 | `quic_google2` ×4, `quic_google3` ×1, длина датаграммы · ×11 | `ACTIVE_DISCORD` ×6 | −n4 | ×10, −n4 |
+| ALT12 | ×11 · ×11 | `stun` ×3 и `ACTIVE_DISCORD` ×3, `ACTIVE_DISCORD` ×3 | −n4 | ×10, −n4 |
+| ALT13 | `quic_google` ×5, переход на QUIC 2 · ×11 | `ACTIVE_DISCORD` ×5 | −n4 | ×10, −n4 |
+| ALT14 | `quic_google2` ×6, `quic_google3` ×1, длина датаграммы · то же | `quic_google2` ×5, `ACTIVE_DISCORD` ×2 | −n4 | ×10, −n4 |
+| EXP | `quic_google2` ×4, `quic_google3` ×1, копия запроса — с `ip_id=zero`; профиль без портов · ×11 | `quic_google2` ×6, `quic_google3` ×1, длина датаграммы; те же три с пустым фильтром видов | −n4 | `quic_4pda` ×5, `ACTIVE_GAME` ×5, −n4 |
+| SIMPLE FAKE | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n4 | ×12, −n3 |
+| SIMPLE FAKE ALT | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n3 | ×10, −n2 |
+| SIMPLE FAKE ALT2 | ×6 · ×6 | `ACTIVE_DISCORD` ×6 | −n5 | ×12, −n3 |
+| FAKE TLS AUTO | `quic_google2` ×2, `quic_google3` ×1, длина датаграммы с узором `0x00000000` · ×11 | `ACTIVE_DISCORD` ×6, `quic_google2` ×3 | −n4 | ×10, −n2 |
+| FAKE TLS AUTO ALT | `quic_google2` ×3, `quic_google3` ×2, копия запроса — с `ip_id=zero` · ×11 | `ACTIVE_DISCORD` ×6 | −n3 | ×10, −n2 |
+| FAKE TLS AUTO ALT2 | ×11 · ×11 | `ACTIVE_DISCORD` ×6 | −n3 | ×10, −n2 |
+| FAKE TLS AUTO ALT3 | `quic_rutube` ×5, переход на QUIC 2 · ×11 | `ACTIVE_DISCORD` ×6 | −n4 | ×10, −n3 |
+| FAKE TLS AUTO ALT4 | `quic_rutube` ×5, переход на QUIC 2 · ×11 | `ACTIVE_DISCORD` ×6, `quic_google2` ×3, `quic_google3` ×1 | −n4 | ×10, −n2 |
+
+Воздействия профиля `GooglevideoWS` во всех файлах одни и те же, от режима зависит только последнее: `wssize-first-retry` и `wssize-compensate` с `in-range = "-s1"`, `wssize` с окном 1 и множителем 1, затем на ClientHello — `multidisorder:pos=1,midsld-1` (`ws-disorder`, `ip_id=zero`). В `ws-fake` впереди идут пять фейков по 4 нуля с номером −10000 / −66000, а разрез — `1,midsld`; в `ws-disorder2` разрез — `1,sld+2,midsld+2,endhost-3`.
+
+## Состояние исполнения
+
+Исполняются (перенос завершён; раскладка сверяется с Lua и снимками оригинала на этапе 2):
+
+- `fake` — заготовки, встроенный фейк с правками, дурение по таймштампу, по номеру, с поднятым таймштампом и подписью, режим `ip_id`, повторы;
+- `multisplit`, `multidisorder` — позиции, перекрытие с шаблоном, разрез собранного из сегментов запроса;
+- `fakedsplit` с `nofake`, `hostfakesplit` с `midhost`, `syndata`;
+- цепочка воздействий — по порядку; вид нагрузки и предел — у каждого воздействия.
+
+Только загружаются:
+
+- `send`, `udplen`, `quic-upgrade` — этап 3;
+- `wssize`, `wssize-compensate`, `wssize-first-retry` — этап 4: от профиля `GooglevideoWS` сейчас исполняется только разрез по режиму, без сбросов и правки окна; входящие пакеты и пустые ACK движок не перехватывает.
+
+Что ещё сверяется с оригиналом на этапе 2:
+
+- `syndata` в профилях с листами (ALT5, ALT7): подхватывает ли оригинал профиль на SYN, когда имя хоста ещё неизвестно.
+- Захват профиля `Domain Quic` без портов в EXP — шире, чем у оригинала (см. «Перенос»).
+- Профили только с листами исключений (IP TLS) и поток без имени хоста.
+
+## Проверка
+
+`cargo test --test strategies` — все 25 файлов загружаются на заглушках: имена и порядок профилей, порт 12 у профилей игрового фильтра, захват порта 443 по TCP и UDP, автолист на `Domain TLS`, файлы попарно различны, стратегия службы совпадает с `general` по описанию. `cargo test` целиком — разбор языка и исполнения на синтетических запросах.
+
+С настоящими листами и заготовками: `rabz filters --strategy <файл>` из папки, где рядом лежат `bin\` и `lists\` сборки (03.12.2026: 25 из 25).
+
+Что стратегии дают на этом провайдере в госте, для 2.0.0 пока не измерено: движок сверяется с оригиналом на пробах в этапе 5. Результаты 1.10.4 — в `stand/README.md`, раздел «Стратегии сборки в госте: 29.11.2026».

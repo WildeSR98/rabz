@@ -1,10 +1,10 @@
 //! Встроенный фейк zapret для TLS — ClientHello на 680 байт — и его правки.
 //!
 //! Байты взяты из исходника zapret 72.9 (`nfq/desync.c`,
-//! `fake_tls_clienthello_default`): так движок отправляет тот же фейк, что и
-//! `winws` с `--dpi-desync-fake-tls=!` или без своего фейка, и его фейк HTTP.
-//! Правки повторяют `fake-tls-mod`: `sni=` и `rndsni` применяются один раз при
-//! загрузке стратегии, `rnd` и `dupsid` — к каждому запросу.
+//! `fake_tls_clienthello_default`); встроенный `fake_default_tls` zapret2 — те
+//! же 680 байт (сверено 03.12.2026). Так движок отправляет тот же фейк, что и
+//! оригинал, и его фейк HTTP. Правки повторяют `tls_mod`: `sni=` и `rndsni`
+//! применяются один раз при загрузке стратегии, `rnd` и `dupsid` — к каждому запросу.
 
 use crate::config::TlsFakeMod;
 use crate::packet::tls;
@@ -91,8 +91,11 @@ pub fn random_sni(blob: &mut [u8], rng: &mut Rng) -> Option<()> {
     Some(())
 }
 
-/// Заменяет имя хоста в SNI заготовки, поправляя шесть полей длины — от записи
-/// TLS до самого имени. `None` — это не ClientHello с именем или длина не влезла.
+/// Заменяет имя хоста в SNI заготовки, поправив пять полей длины — от
+/// рукопожатия до самого имени. Длина записи в заголовке остаётся прежней:
+/// так делает `tls_mod` zapret2 (в снимке оригинала при имени на два знака
+/// короче запись так и значится длиной 769, а фейк выходит 677 байт).
+/// `None` — это не ClientHello с именем или длина не влезла.
 pub fn set_sni(blob: &mut Vec<u8>, sni: &[u8]) -> Option<()> {
     let layout = tls::client_hello_sni_layout(blob)?;
     let old_len = blob.len();
@@ -127,9 +130,8 @@ pub fn set_sni(blob: &mut Vec<u8>, sni: &[u8]) -> Option<()> {
         }
         Some(())
     }
-    // Длина записи (2), рукопожатия (3), расширений (2), расширения SNI (2),
-    // списка имён (2) и самого имени (2).
-    grow(blob, 3, 2, delta)?;
+    // Длина рукопожатия (3), расширений (2), расширения SNI (2), списка имён (2)
+    // и самого имени (2). Длина записи не трогается.
     grow(blob, 6, 3, delta)?;
     grow(blob, layout.ext_len_at, 2, delta)?;
     grow(blob, layout.ext_at - 2, 2, delta)?;
@@ -146,7 +148,7 @@ pub fn set_sni(blob: &mut Vec<u8>, sni: &[u8]) -> Option<()> {
 pub fn runtime(
     fake: &[u8],
     request: &[u8],
-    module: TlsFakeMod,
+    module: &TlsFakeMod,
     rng: &mut Rng,
     out: &mut [u8],
 ) -> Option<usize> {
@@ -175,15 +177,18 @@ mod tests {
     use super::*;
     use crate::testutil;
 
-    /// Длины записи, рукопожатия, расширений и SNI сходятся между собой и с размером.
+    /// Длины рукопожатия, расширений и SNI сходятся между собой и с размером.
+    /// Длину записи проверяет отдельно тот, кто зовёт: после `sni=` она остаётся прежней.
     fn lengths_agree(fake: &[u8]) -> (usize, usize) {
+        // Парсер идёт по длине записи — подставляем настоящую.
+        let mut whole = fake.to_vec();
+        whole[3..5].copy_from_slice(&((fake.len() - 5) as u16).to_be_bytes());
+        let fake = &whole[..];
         let layout = tls::client_hello_sni_layout(fake).unwrap();
         let u16_at = |at: usize| usize::from(u16::from_be_bytes([fake[at], fake[at + 1]]));
-        let record = u16_at(3);
         let handshake =
             (usize::from(fake[6]) << 16) | (usize::from(fake[7]) << 8) | usize::from(fake[8]);
-        assert_eq!(record + 5, fake.len());
-        assert_eq!(handshake + 4, record);
+        assert_eq!(9 + handshake, fake.len());
         let extensions = u16_at(layout.ext_len_at);
         assert_eq!(layout.ext_len_at + 2 + extensions, 9 + handshake);
         let sni_ext = u16_at(layout.ext_at - 2);
@@ -193,30 +198,48 @@ mod tests {
         (layout.ext_at + sni_ext, layout.host_at + layout.host_len)
     }
 
+    fn record_len(fake: &[u8]) -> usize {
+        usize::from(u16::from_be_bytes([fake[3], fake[4]]))
+    }
+
     #[test]
     fn builtin_is_a_client_hello_with_a_session() {
         let (_, host) = tls::client_hello_sni_at(&BUILTIN).unwrap();
         assert_eq!(host, b"www.microsoft.com");
         assert_eq!(BUILTIN[43], 32, "сеанс — 32 байта");
         lengths_agree(&BUILTIN);
+        assert_eq!(5 + record_len(&BUILTIN), BUILTIN.len());
     }
 
     #[test]
     fn sni_is_replaced_with_all_lengths_following() {
         let (old_tail, _) = lengths_agree(&BUILTIN);
-        // Короче: все шесть полей длины уменьшаются, хвост после SNI тот же.
+        // Короче: пять полей длины уменьшаются, хвост после SNI тот же, а длина
+        // записи в заголовке остаётся прежней — как в снимке оригинала (ALT).
         let mut fake = BUILTIN.to_vec();
-        set_sni(&mut fake, b"ya.ru").unwrap();
-        assert_eq!(tls::client_hello_sni(&fake).unwrap(), b"ya.ru");
-        assert_eq!(fake.len(), BUILTIN.len() - 12);
+        set_sni(&mut fake, b"www.google.com").unwrap();
+        assert_eq!(tls::client_hello_sni(&fake).unwrap(), b"www.google.com");
+        // «www.microsoft.com» → «www.google.com»: на три байта короче.
+        assert_eq!(fake.len(), BUILTIN.len() - 3);
+        assert_eq!(
+            record_len(&fake),
+            record_len(&BUILTIN),
+            "поле длины записи не трогается"
+        );
         let (tail, _) = lengths_agree(&fake);
         assert_eq!(&fake[tail..], &BUILTIN[old_tail..]);
-        // Длиннее: хвост переезжает, ничего не теряется.
+        let mut shorter = BUILTIN.to_vec();
+        set_sni(&mut shorter, b"ya.ru").unwrap();
+        assert_eq!(tls::client_hello_sni(&shorter).unwrap(), b"ya.ru");
+        assert_eq!(shorter.len(), BUILTIN.len() - 12);
+        lengths_agree(&shorter);
+        // Длиннее: хвост переезжает, ничего не теряется. Запись в заголовке так и
+        // значится короче — парсер по ней не читает, имя смотрим в рукопожатии.
         let mut fake = BUILTIN.to_vec();
         set_sni(&mut fake, b"www.networksolutions.com").unwrap();
         assert_eq!(
-            tls::client_hello_sni(&fake).unwrap(),
-            b"www.networksolutions.com"
+            tls::handshake_sni(&fake[5..]),
+            Some(b"www.networksolutions.com".as_slice())
         );
         assert_eq!(fake.len(), BUILTIN.len() + 7);
         let (tail, _) = lengths_agree(&fake);
@@ -236,7 +259,7 @@ mod tests {
         let len = runtime(
             &BUILTIN,
             &request,
-            TlsFakeMod {
+            &TlsFakeMod {
                 rnd: true,
                 dup_sid: false,
             },
@@ -253,7 +276,7 @@ mod tests {
         runtime(
             &BUILTIN,
             &request,
-            TlsFakeMod {
+            &TlsFakeMod {
                 rnd: false,
                 dup_sid: true,
             },
@@ -270,13 +293,13 @@ mod tests {
         };
         let mut short_session = request.clone();
         short_session[43] = 0;
-        runtime(&BUILTIN, &short_session, dupsid, &mut rng, &mut out).unwrap();
+        runtime(&BUILTIN, &short_session, &dupsid, &mut rng, &mut out).unwrap();
         assert_eq!(&out[44..76], &BUILTIN[44..76]);
-        runtime(&BUILTIN, &request[..50], dupsid, &mut rng, &mut out).unwrap();
+        runtime(&BUILTIN, &request[..50], &dupsid, &mut rng, &mut out).unwrap();
         assert_eq!(&out[44..76], &BUILTIN[44..76]);
         // Фейк без заголовка или буфер короток — ничего.
-        assert!(runtime(&[0u8; 10], &request, dupsid, &mut rng, &mut out).is_none());
-        assert!(runtime(&BUILTIN, &request, dupsid, &mut rng, &mut [0u8; 10]).is_none());
+        assert!(runtime(&[0u8; 10], &request, &dupsid, &mut rng, &mut out).is_none());
+        assert!(runtime(&BUILTIN, &request, &dupsid, &mut rng, &mut [0u8; 10]).is_none());
     }
 
     #[test]

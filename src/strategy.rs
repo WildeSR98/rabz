@@ -1,10 +1,12 @@
 //! Стратегия: набор профилей и общие настройки, прочитанные из файла.
 //!
-//! Файл стратегии — TOML. Для потока берётся первый подошедший профиль, поэтому
-//! порядок профилей в файле — это порядок проверки. Заготовки фейков и шаблоны
-//! считаются от папки самого файла, если в `[files]` не задан другой `base`.
-//! Листы и автолист — от папки листов, которую задают настройки движка; без
-//! неё — это `lists` от `base` стратегии.
+//! Файл стратегии — TOML на языке zapret2. Для потока берётся первый подошедший
+//! профиль, поэтому порядок профилей в файле — это порядок проверки. Воздействия
+//! профиля — цепочка `[[profile.desync]]`: на одном пакете они исполняются по
+//! порядку и так же ложатся в провод. Заготовки фейков и шаблоны считаются от
+//! папки самого файла, если в `[files]` не задан другой `base`. Листы и автолист —
+//! от папки листов, которую задают настройки движка; без неё — это `lists` от
+//! `base` стратегии.
 //!
 //! ```toml
 //! name = "пример"
@@ -20,30 +22,21 @@
 //! l7 = ["discord", "stun"]       # только для udp: quic discord stun unknown
 //! autolist = true                # профиль ведёт автолист
 //!
-//! [profile.desync]
-//! mode = ["fake", "multisplit"]  # по умолчанию ["fake"]; ещё multidisorder, fakedsplit,
-//!                                # hostfakesplit и syndata (SYN с данными)
-//! repeats = 8
-//! fake-tls = ["bin/tls_clienthello_www_google_com.bin", "0x00", "!"]   # файл, байты в значении
-//!                                                                     # или встроенный фейк zapret
-//! fake-tls-mod = ["rnd", "dupsid", "sni=www.google.com"]  # правки последней заготовки fake-tls
-//! fake-quic = ["bin/quic_initial_www_google_com.bin"]
-//! fake-http = ["…"]              # и ещё fake-unknown, fake-discord, fake-stun, fake-unknown-udp
-//! fake-ttl = 0                   # 0 — как у запроса
-//! split-pos = [1, "midsld"]      # числа и маркеры запроса: method, host, endhost, sld, midsld,
-//!                                # endsld, sniext — со смещением, например sniext+1
-//! seqovl = 681
-//! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"   # или 0x… — байты прямо в значении
-//! fakedsplit-pattern = "0x00"    # чем заполнять фейки fakedsplit; по умолчанию нули
-//! hostfakesplit-host = "google.com"  # чужое имя хоста для hostfakesplit; без него — случайное
-//! hostfakesplit-altorder = true  # хвост запроса уходит раньше настоящего имени
-//! fake-syndata = "0x00"          # данные SYN для syndata; по умолчанию 16 нулей
-//! fooling = ["ts"]               # и ещё badseq, md5sig
-//! badseq-increment = 1000        # сдвиг номера последовательности фейка; по умолчанию −10000
-//! badack-increment = -66000     # сдвиг подтверждения фейка; по умолчанию −66000
-//! ip-id = "zero"                 # seq или zero
-//! any-protocol = true
-//! cutoff = "n4"                  # n — пакеты, d — пакеты с данными, s — относительный номер
+//! [[profile.desync]]             # воздействия — цепочка; исполняются по порядку
+//! action = "fake"                # fake, multisplit, multidisorder, fakedsplit, hostfakesplit,
+//! blob = ["bin/tls_clienthello_www_google_com.bin"]   # syndata, send, udplen, quic-upgrade, wssize, …
+//! repeats = 8                    # «!» — встроенный фейк, «0x…» — байты прямо в значении
+//! tls-mod = ["rnd", "dupsid", "sni=www.google.com"]
+//! tcp-ts = -600000               # дурение: tcp-ts, tcp-seq, tcp-ack, tcp-ts-up, tcp-md5
+//! ip-id = "zero"                 # seq, zero, rnd, none
+//! payload = "tls_client_hello"   # вид нагрузки: список видов, all или known
+//! out-range = "-n4"              # предел: a, x или -nN, -dN, -sN — у каждого воздействия свой
+//!
+//! [[profile.desync]]
+//! action = "multisplit"
+//! split-pos = [1, "midsld-1"]    # число — после N байт; маркеры: method, host, endhost, sld,
+//! seqovl = 681                   #   midsld, endsld, sniext — со смещением, например sniext+1
+//! seqovl-pattern = "bin/tls_clienthello_www_google_com.bin"
 //!
 //! [detector]
 //! fail-threshold = 3             # неудач подряд до записи в автолист
@@ -61,9 +54,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{
-    Capture, Cutoff, CutoffKind, DesyncConfig, MAX_FAKE_LEN, Marker, PortRange, SplitPos,
+    Action, ActionKind, Capture, IpIdMode, MAX_ACTIONS, MAX_FAKE_LEN, Marker, PayloadFilter,
+    PortRange, Range, SplitPos, overlap_from,
 };
-use crate::desync::IpIdMode;
 use crate::lists::{HostList, IpSet};
 use crate::toml::{Entry, Table, Value};
 
@@ -124,7 +117,7 @@ impl L3 {
     }
 }
 
-/// Один профиль: отбор потоков и воздействие на них.
+/// Один профиль: отбор потоков и цепочка воздействий на них.
 #[derive(Clone, Debug)]
 pub struct Profile {
     pub name: String,
@@ -139,7 +132,11 @@ pub struct Profile {
     pub hostlist_exclude: Option<Arc<HostList>>,
     pub ipset: Option<Arc<IpSet>>,
     pub ipset_exclude: Option<Arc<IpSet>>,
-    pub desync: DesyncConfig,
+    /// Воздействия в порядке исполнения.
+    pub actions: Vec<Action>,
+    /// Профиль ведёт автолист: подходит любому потоку на своих портах, а
+    /// воздействие получает поток, чей хост есть в листе или в автолисте.
+    pub autolist: bool,
 }
 
 impl Profile {
@@ -184,9 +181,9 @@ impl Profile {
             return false;
         }
         if let Some(list) = &self.hostlist {
-            return list.contains(host) || (self.desync.autolist && autolist(host));
+            return list.contains(host) || (self.autolist && autolist(host));
         }
-        if self.desync.autolist {
+        if self.autolist {
             return autolist(host);
         }
         // Включающего хостлиста нет: профиль целиком по адресу, исключения проверены выше.
@@ -242,6 +239,9 @@ pub struct Strategy {
     /// Файл автолиста; `None` — автолист не ведётся.
     pub autolist_file: Option<PathBuf>,
     pub detector: DetectorConfig,
+    /// Сколько секунд живёт запись «адрес → имя» для Youtube WS
+    /// (`--ipcache-lifetime` zapret2); `None` — как у оригинала без параметра.
+    pub ipcache_lifetime: Option<u32>,
 }
 
 impl Strategy {
@@ -293,6 +293,20 @@ impl Strategy {
             None => Update::default(),
         };
         let name = string(&root, "name", "")?.unwrap_or_else(|| "стратегия".to_owned());
+        let ipcache_lifetime = match root.get("ipcache-lifetime") {
+            None => None,
+            Some(Entry::Value(Value::Int(seconds)))
+                if (1..=i64::from(u32::MAX)).contains(seconds) =>
+            {
+                Some(*seconds as u32)
+            }
+            Some(_) => {
+                return Err(
+                    "«ipcache-lifetime» — срок жизни записи «адрес → имя» в секундах: целое положительное число"
+                        .to_owned(),
+                )
+            }
+        };
         Ok(Self {
             name,
             profiles,
@@ -300,14 +314,16 @@ impl Strategy {
             update,
             autolist_file: detector.1,
             detector: detector.0,
+            ipcache_lifetime,
         })
     }
 
     /// Стратегия из параметров командной строки, без файла.
     ///
     /// TCP-профиль отбирает запросы по хостлисту, а при `tcp_by_address` —
-    /// ещё и по адресу назначения; UDP-профиль (если `udp` задан) — датаграммы
-    /// QUIC Initial по адресу. Воздействие у профилей общее.
+    /// ещё и по адресу назначения; UDP-профиль (если `udp_ports` задан) —
+    /// датаграммы по адресу. Цепочка воздействий общая; воздействия, которые
+    /// работают только с TCP, в UDP-профиль не попадают.
     pub fn from_options(
         name: &str,
         hostlist: Option<HostList>,
@@ -315,10 +331,15 @@ impl Strategy {
         tcp_ports: Vec<PortRange>,
         tcp_by_address: bool,
         udp_ports: Vec<PortRange>,
-        desync: DesyncConfig,
+        actions: Vec<Action>,
     ) -> Self {
         let hostlist = hostlist.map(Arc::new);
         let ipset = ipset.map(Arc::new);
+        let udp_actions: Vec<Action> = actions
+            .iter()
+            .filter(|action| !action.kind.tcp_only())
+            .cloned()
+            .collect();
         let mut profiles = Vec::new();
         if !tcp_ports.is_empty() {
             if hostlist.is_some() {
@@ -332,7 +353,8 @@ impl Strategy {
                     hostlist_exclude: None,
                     ipset: None,
                     ipset_exclude: None,
-                    desync: desync.clone(),
+                    actions: actions.clone(),
+                    autolist: false,
                 });
             }
             if tcp_by_address {
@@ -340,13 +362,14 @@ impl Strategy {
                     name: "tcp по адресу".to_owned(),
                     proto: Proto::Tcp,
                     l3: None,
-                    ports: tcp_ports.clone(),
+                    ports: tcp_ports,
                     l7: Vec::new(),
                     hostlist: None,
                     hostlist_exclude: None,
                     ipset: ipset.clone(),
                     ipset_exclude: None,
-                    desync: desync.clone(),
+                    actions: actions.clone(),
+                    autolist: false,
                 });
             }
         }
@@ -361,7 +384,8 @@ impl Strategy {
                 hostlist_exclude: None,
                 ipset,
                 ipset_exclude: None,
-                desync,
+                actions: udp_actions,
+                autolist: false,
             });
         }
         Self {
@@ -371,6 +395,7 @@ impl Strategy {
             update: Update::default(),
             autolist_file: None,
             detector: DetectorConfig::default(),
+            ipcache_lifetime: None,
         }
     }
 
@@ -390,14 +415,13 @@ impl Strategy {
                     Capture::add(ports, *range);
                 }
             }
-            if profile
-                .desync
-                .cutoff
-                .is_some_and(|cutoff| cutoff.kind == CutoffKind::Packets)
-            {
+            if profile.actions.iter().any(|action| {
+                action.standard.out_range.counts_packets()
+                    || action.standard.in_range.counts_packets()
+            }) {
                 capture.syn = true;
             }
-            if profile.desync.autolist {
+            if profile.autolist {
                 capture.inbound = true;
             }
         }
@@ -405,7 +429,7 @@ impl Strategy {
     }
 }
 
-/// Краткое описание профиля для отчёта: порты, отбор, воздействие.
+/// Краткое описание профиля для отчёта: порты, отбор, цепочка воздействий.
 pub fn describe(profile: &Profile) -> String {
     let ports: Vec<String> = profile.ports.iter().map(ToString::to_string).collect();
     let ports = if ports.is_empty() {
@@ -451,90 +475,17 @@ pub fn describe(profile: &Profile) -> String {
         select.push("любой поток".to_owned());
     }
 
-    let desync = &profile.desync;
     let mut action = Vec::new();
-    if desync.fake {
-        let files = [
-            ("TLS", &desync.fake_tls),
-            ("HTTP", &desync.fake_http),
-            ("QUIC", &desync.fake_quic),
-            ("Discord", &desync.fake_discord),
-            ("STUN", &desync.fake_stun),
-            ("неизвестный TCP", &desync.fake_unknown),
-            ("неизвестный UDP", &desync.fake_unknown_udp),
-        ];
-        let mut sources: Vec<String> = files
-            .iter()
-            .filter(|(_, files)| !files.is_empty())
-            .map(|(what, files)| format!("{what}: {} файл(ов)", files.len()))
-            .collect();
-        if !desync.fake_blobs.is_empty() {
-            sources.push(format!("{} файл(ов)", desync.fake_blobs.len()));
-        }
-        if sources.is_empty() {
-            sources.push("умолчания".to_owned());
-        }
-        action.push(format!(
-            "фейки ({}) ×{}",
-            sources.join(", "),
-            desync.fake_repeats
-        ));
-        if let Some(ttl) = desync.fake_ttl {
-            action.push(format!("TTL фейка {ttl}"));
-        }
+    for at in &profile.actions {
+        action.push(describe_action(at));
     }
-    if desync.split {
-        let mut positions: Vec<String> = desync
-            .split_positions
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        positions.extend(desync.split_markers.iter().map(ToString::to_string));
-        let overlap = if desync.split_overlap.is_empty() {
-            String::new()
-        } else {
-            format!(", перекрытие {} байт", desync.split_overlap.len())
-        };
-        let named = desync.hfs_host.as_deref().map(|host| format!(" ({host})"));
-        let flavor = match (desync.fakedsplit, desync.hostfakesplit, desync.disorder) {
-            (true, _, _) => " с фейками из шаблона".to_owned(),
-            (_, true, false) => format!(" с фейком имени хоста{}", named.unwrap_or_default()),
-            (_, _, true) => " в обратном порядке".to_owned(),
-            _ => String::new(),
-        };
-        action.push(format!("разрез {}{flavor}{overlap}", positions.join(",")));
-    }
-    if desync.syndata {
-        action.push(format!("SYN с данными {} байт", desync.fake_syndata.len()));
-    }
-    if desync.fooling_ts {
-        action.push("дурение по таймштампу".to_owned());
-    }
-    if desync.fooling_badseq {
-        action.push(format!(
-            "дурение по номеру: {:+} к последовательности, {:+} к подтверждению",
-            desync.badseq_increment, desync.badack_increment
-        ));
-    }
-    if desync.fooling_md5sig {
-        action.push("дурение подписью MD5".to_owned());
-    }
-    if desync.ip_id == IpIdMode::Zero {
-        action.push("ip_id zero".to_owned());
-    }
-    if desync.any_protocol {
-        action.push("любой протокол".to_owned());
-    }
-    if let Some(cutoff) = desync.cutoff {
-        action.push(format!("предел {cutoff}"));
-    }
-    if desync.autolist {
+    if profile.autolist {
         action.push("автолист".to_owned());
     }
     let action = if action.is_empty() {
         "без воздействия".to_owned()
     } else {
-        action.join(", ")
+        action.join("; ")
     };
     format!(
         "{} [{} {ports}] — отбор: {}; воздействие: {}",
@@ -547,6 +498,131 @@ pub fn describe(profile: &Profile) -> String {
         select.join("; "),
         action
     )
+}
+
+/// Воздействие одной строкой: вид со своими аргументами, затем дурение и пределы.
+fn describe_action(action: &Action) -> String {
+    let args = &action.args;
+    let mut text = match action.kind {
+        ActionKind::Fake => {
+            let mut sources: Vec<String> = args
+                .blobs
+                .iter()
+                .map(|blob| {
+                    if blob.as_slice() == crate::tlsfake::BUILTIN {
+                        "встроенный ClientHello".to_owned()
+                    } else if blob.as_slice() == crate::tlsfake::HTTP_BUILTIN {
+                        "встроенный HTTP".to_owned()
+                    } else {
+                        format!("{} байт", blob.len())
+                    }
+                })
+                .collect();
+            if sources.is_empty() {
+                sources.push("умолчания".to_owned());
+            }
+            format!("фейки ({})", sources.join(", "))
+        }
+        ActionKind::Multisplit => format!("разрез {}", positions(&args.positions)),
+        ActionKind::Multidisorder => {
+            format!("разрез в обратном порядке {}", positions(&args.positions))
+        }
+        ActionKind::Fakedsplit => {
+            let mut text = format!("разрез с фейками {}", positions(&args.positions));
+            let off: Vec<String> = args
+                .nofake
+                .iter()
+                .enumerate()
+                .filter(|(_, off)| **off)
+                .map(|(index, _)| (index + 1).to_string())
+                .collect();
+            if !off.is_empty() {
+                text.push_str(&format!(", без фейка {}", off.join(",")));
+            }
+            text
+        }
+        ActionKind::Hostfakesplit => {
+            let mut text = "разрез по имени хоста".to_owned();
+            if let Some(host) = &args.host {
+                text.push_str(&format!(" ({host})"));
+            }
+            if let Some(midhost) = &args.midhost {
+                text.push_str(&format!(", имя режется в {midhost}"));
+            }
+            text
+        }
+        ActionKind::Syndata => format!("SYN с данными {} байт", args.syndata.len()),
+        ActionKind::Send => "копия запроса".to_owned(),
+        ActionKind::Udplen => format!("длина датаграммы {:+}", args.increment),
+        ActionKind::QuicUpgrade => "переход на QUIC 2".to_owned(),
+        ActionKind::Wssize => format!(
+            "правка окна (окно {}, множитель {})",
+            args.wsize, args.scale
+        ),
+        ActionKind::WssizeCompensate => "множитель окна в пустых ACK".to_owned(),
+        ActionKind::WssizeFirstRetry => "подставной сброс первого ClientHello".to_owned(),
+    };
+    if !args.overlap.is_empty() {
+        text.push_str(&format!(", перекрытие {} байт", args.overlap.len()));
+    }
+    if let Some(ttl) = args.fake_ttl {
+        text.push_str(&format!(", TTL фейка {ttl}"));
+    }
+    let standard = &action.standard;
+    if standard.repeats != 1 {
+        text.push_str(&format!(" ×{}", standard.repeats));
+    }
+    let mut fooling = Vec::new();
+    if let Some(delta) = standard.tcp_ts {
+        fooling.push(format!("по таймштампу {delta:+}"));
+    }
+    match (standard.tcp_seq, standard.tcp_ack) {
+        (None, None) => {}
+        (seq, ack) => {
+            let show = |value: Option<i32>, what: &str| {
+                value.map_or_else(String::new, |value| format!("{what} {value:+}"))
+            };
+            let mut parts: Vec<String> = [show(seq, "номер"), show(ack, "подтверждение")]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.is_empty() {
+                parts.push("задано".to_owned());
+            }
+            fooling.push(format!("по номеру ({})", parts.join(", ")));
+        }
+    }
+    if standard.tcp_ts_up {
+        fooling.push("с поднятым таймштампом".to_owned());
+    }
+    if standard.tcp_md5 {
+        fooling.push("подписью MD5".to_owned());
+    }
+    if !fooling.is_empty() {
+        text.push_str(&format!(", дурение {}", fooling.join(", ")));
+    }
+    if standard.ip_id != IpIdMode::Seq {
+        text.push_str(&format!(", ip_id {}", standard.ip_id.name()));
+    }
+    if standard.payload != action.kind.default_payload() {
+        text.push_str(&format!(", вид нагрузки {}", standard.payload));
+    }
+    if standard.out_range != Range::Always {
+        text.push_str(&format!(", предел {}", standard.out_range));
+    }
+    if standard.in_range != Range::Never {
+        text.push_str(&format!(", предел ответов {}", standard.in_range));
+    }
+    text
+}
+
+/// Позиции разреза одной строкой.
+fn positions(positions: &[SplitPos]) -> String {
+    positions
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Весь диапазон портов — для профиля без ключа `ports`.
@@ -574,7 +650,7 @@ pub fn read_files(paths: &[PathBuf], what: &str) -> Result<String, String> {
 }
 
 /// Прочитанные листы: одинаковые наборы файлов читаются один раз и разделяются
-/// профилями — ипсет на tens of тысяч записей встречается в четырёх профилях.
+/// профилями — ипсет на десятки тысяч записей встречается в четырёх профилях.
 #[derive(Default)]
 struct FileCache {
     hostlists: Vec<(String, Arc<HostList>)>,
@@ -630,6 +706,23 @@ impl FileCache {
     }
 }
 
+/// Ключи таблицы `[[profile]]`.
+const PROFILE_KEYS: [&str; 13] = [
+    "name",
+    "proto",
+    "l3",
+    "ports",
+    "l7",
+    "hostlist",
+    "hostlist-domains",
+    "hostlist-exclude",
+    "hostlist-exclude-domains",
+    "ipset",
+    "ipset-exclude",
+    "autolist",
+    "desync",
+];
+
 fn profile(
     table: &Table,
     index: usize,
@@ -644,6 +737,14 @@ fn profile(
         Some("udp") => Proto::Udp,
         _ => return Err(at("не задан «proto»: нужен «tcp» или «udp»".to_owned())),
     };
+    if table.table("desync").is_some() {
+        return Err(at(
+            "раздел [profile.desync] — формат стратегий 1.10.4. Воздействия задаются массивом \
+             [[profile.desync]] с ключом action — как --lua-desync в zapret2"
+                .to_owned(),
+        ));
+    }
+    unknown_keys(table, &PROFILE_KEYS, &at)?;
     let mut ports = Vec::new();
     for text in string_list(table, "ports", "")? {
         let range = PortRange::parse(&text).ok_or_else(|| {
@@ -682,8 +783,37 @@ fn profile(
     let ipset_exclude = cache
         .ipset(&paths(table, "ipset-exclude", lists)?)
         .map_err(&at)?;
-    let mut desync = desync(table.table("desync"), base).map_err(at)?;
-    desync.autolist = flag(table, "autolist", "")?.unwrap_or(false);
+    let mut actions = Vec::new();
+    for (number, table) in table.tables("desync").iter().enumerate() {
+        let numbered = |message: String| at(format!("воздействие {}: {message}", number + 1));
+        let action = action(table, &numbered, base)?;
+        if action.kind.tcp_only() && proto == Proto::Udp {
+            return Err(numbered(format!(
+                "«{}» работает только с TCP, а профиль — udp",
+                action.kind.name()
+            )));
+        }
+        if action.kind.udp_only() && proto == Proto::Tcp {
+            return Err(numbered(format!(
+                "«{}» работает только с UDP, а профиль — tcp",
+                action.kind.name()
+            )));
+        }
+        action.validate().map_err(&numbered)?;
+        actions.push(action);
+    }
+    if actions.is_empty() {
+        return Err(at(
+            "нет ни одного воздействия: нужен хотя бы один [[profile.desync]]".to_owned(),
+        ));
+    }
+    if actions.len() > MAX_ACTIONS {
+        return Err(at(format!(
+            "воздействий {} больше {MAX_ACTIONS}",
+            actions.len()
+        )));
+    }
+    let autolist = flag(table, "autolist", "")?.unwrap_or(false);
     Ok(Profile {
         name,
         proto,
@@ -694,176 +824,263 @@ fn profile(
         hostlist_exclude,
         ipset,
         ipset_exclude,
-        desync,
+        actions,
+        autolist,
     })
 }
 
-fn desync(table: Option<&Table>, base: &Path) -> Result<DesyncConfig, String> {
-    // Умолчания — как у zapret: один фейк с TTL запроса, без разреза.
-    let mut desync = DesyncConfig {
-        fake_ttl: None,
-        ..DesyncConfig::default()
-    };
-    let Some(table) = table else {
-        return Ok(desync);
-    };
-    let modes = string_list(table, "mode", "")?;
-    for mode in &modes {
-        if !matches!(
-            mode.as_str(),
-            "fake" | "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit" | "syndata"
-        ) {
-            return Err(format!(
-                "неизвестное воздействие «{mode}»: есть fake, multisplit, multidisorder, fakedsplit, hostfakesplit и syndata"
-            ));
-        }
+/// Стандартные аргументы воздействия — общие для всех видов.
+const STANDARD_KEYS: [&str; 12] = [
+    "action",
+    "repeats",
+    "tcp-ts",
+    "tcp-seq",
+    "tcp-ack",
+    "tcp-ts-up",
+    "tcp-md5",
+    "ip-id",
+    "payload",
+    "dir",
+    "out-range",
+    "in-range",
+];
+
+/// Все свои аргументы — чтобы отличить неизвестный ключ от аргумента другого вида.
+const OWN_KEYS: [&str; 18] = [
+    "blob",
+    "tls-mod",
+    "fake-ttl",
+    "fake-len",
+    "split-pos",
+    "seqovl",
+    "seqovl-pattern",
+    "fakedsplit-pattern",
+    "nofake",
+    "hostfakesplit-host",
+    "midhost",
+    "fake-syndata",
+    "increment",
+    "min",
+    "max",
+    "pattern",
+    "wsize",
+    "scale",
+];
+
+/// Свои аргументы, имеющие смысл у вида воздействия.
+fn own_keys(kind: ActionKind) -> &'static [&'static str] {
+    match kind {
+        ActionKind::Fake => &["blob", "tls-mod", "fake-ttl", "fake-len"],
+        ActionKind::Multisplit => &["split-pos", "seqovl", "seqovl-pattern"],
+        ActionKind::Multidisorder => &["split-pos"],
+        ActionKind::Fakedsplit => &[
+            "split-pos",
+            "seqovl",
+            "seqovl-pattern",
+            "fakedsplit-pattern",
+            "nofake",
+        ],
+        ActionKind::Hostfakesplit => &["hostfakesplit-host", "midhost"],
+        ActionKind::Syndata => &["fake-syndata"],
+        ActionKind::Send | ActionKind::QuicUpgrade => &[],
+        ActionKind::Udplen => &["increment", "min", "max", "pattern"],
+        ActionKind::Wssize => &["wsize", "scale"],
+        ActionKind::WssizeCompensate | ActionKind::WssizeFirstRetry => &[],
     }
-    if !modes.is_empty() {
-        desync.fake = modes.iter().any(|mode| mode == "fake");
-        desync.disorder = modes.iter().any(|mode| mode == "multidisorder");
-        desync.fakedsplit = modes.iter().any(|mode| mode == "fakedsplit");
-        desync.syndata = modes.iter().any(|mode| mode == "syndata");
-        desync.hostfakesplit = modes.iter().any(|mode| mode == "hostfakesplit");
-        desync.split = modes.iter().any(|mode| {
-            matches!(
-                mode.as_str(),
-                "multisplit" | "multidisorder" | "fakedsplit" | "hostfakesplit"
-            )
-        });
-    }
-    desync.fake_repeats = count(table, "repeats")?.unwrap_or(1) as u8;
-    desync.fake_ttl = count(table, "fake-ttl")?
-        .filter(|&ttl| ttl != 0)
-        .map(|ttl| ttl as u8);
-    desync.fake_seq_offset = count(table, "fake-seq-offset")?.unwrap_or(0) as u32;
-    desync.fake_len = count(table, "fake-len")?.unwrap_or(0);
-    desync.fake_tls = blobs(table, "fake-tls", base)?;
-    desync.fake_http = blobs(table, "fake-http", base)?;
-    desync.fake_unknown = blobs(table, "fake-unknown", base)?;
-    desync.fake_quic = blobs(table, "fake-quic", base)?;
-    desync.fake_discord = blobs(table, "fake-discord", base)?;
-    desync.fake_stun = blobs(table, "fake-stun", base)?;
-    desync.fake_unknown_udp = blobs(table, "fake-unknown-udp", base)?;
-    // Правки фейка TLS: `sni=` и `rndsni` применяются к последней заготовке
-    // сразу, `rnd` и `dupsid` — к каждому запросу. Так в winws:
-    // `--dpi-desync-fake-tls-mod` меняет последний заданный фейк.
-    let mut sni = None;
-    let mut random_sni = false;
-    for item in string_list(table, "fake-tls-mod", "")? {
-        let (name, value) = item
-            .split_once('=')
-            .map_or((item.as_str(), None), |(name, value)| {
-                (name, Some(value.to_owned()))
-            });
-        match name {
-            "none" => {}
-            "rnd" => desync.tls_mod.rnd = true,
-            "dupsid" => desync.tls_mod.dup_sid = true,
-            "sni" => sni = Some(value),
-            "rndsni" => random_sni = true,
-            other => {
-                return Err(format!(
-                    "неизвестная правка фейка «{other}»: есть none, rnd, rndsni, dupsid и sni=имя"
-                ));
-            }
-        }
-    }
-    if random_sni {
-        let fake = desync
-            .fake_tls
-            .last_mut()
-            .ok_or_else(|| "fake-tls-mod с rndsni, а fake-tls не задан".to_owned())?;
-        crate::tlsfake::random_sni(fake, &mut crate::rng::Rng::from_entropy()).ok_or_else(
-            || {
-                "rndsni в fake-tls-mod: последняя заготовка fake-tls — не ClientHello с именем"
-                    .to_owned()
-            },
-        )?;
-    }
-    if let Some(sni) = sni {
-        let sni = sni
-            .filter(|sni| !sni.is_empty() && sni.len() <= 63 && sni.is_ascii())
-            .ok_or_else(|| "sni= в fake-tls-mod: имя хоста из 1..=63 знаков ASCII".to_owned())?;
-        let fake = desync
-            .fake_tls
-            .last_mut()
-            .ok_or_else(|| "sni= в fake-tls-mod, а fake-tls не задан".to_owned())?;
-        crate::tlsfake::set_sni(fake, sni.as_bytes()).ok_or_else(|| {
-            "sni= в fake-tls-mod: последняя заготовка fake-tls — не ClientHello с именем".to_owned()
-        })?;
-    }
-    // Позиции разреза — числа и маркеры запроса в одном списке.
-    for item in string_list(table, "split-pos", "")? {
-        if let Some(pos) = SplitPos::parse(&item) {
-            desync.split_markers.push(pos);
-            continue;
-        }
-        let at = item.trim().parse::<usize>().map_err(|_| {
-            format!(
-                "не разобрать позицию разреза «{item}»: число или маркер ({}) со смещением, например midsld+1",
-                Marker::names().collect::<Vec<_>>().join(", ")
-            )
-        })?;
-        desync.split_positions.push(at);
-    }
-    // `fakedsplit` без позиций режет первый байт, `hostfakesplit` режет по имени
-    // хоста — так в zapret; остальным разрезам без позиций достаётся второй байт.
-    if desync.split
-        && !desync.fakedsplit
-        && !desync.hostfakesplit
-        && desync.split_positions.is_empty()
-        && desync.split_markers.is_empty()
-    {
-        desync.split_positions = vec![2];
-    }
-    let overlap = count(table, "seqovl")?.unwrap_or(0);
-    let pattern = match string(table, "seqovl-pattern", "")? {
-        Some(spec) => blob_spec(&spec, base, "шаблон перекрытия")?,
-        None => Vec::new(),
-    };
-    desync.split_overlap = DesyncConfig::overlap_from(&pattern, overlap);
-    desync.fakedsplit_pattern = match string(table, "fakedsplit-pattern", "")? {
-        Some(spec) => blob_spec(&spec, base, "шаблон fakedsplit")?,
-        None => Vec::new(),
-    };
-    if let Some(spec) = string(table, "fake-syndata", "")? {
-        desync.fake_syndata = blob_spec(&spec, base, "данные SYN")?;
-    }
-    desync.hfs_host = string(table, "hostfakesplit-host", "")?;
-    desync.hfs_altorder = flag(table, "hostfakesplit-altorder", "")?.unwrap_or(false);
-    for fooling in string_list(table, "fooling", "")? {
-        match fooling.as_str() {
-            "ts" => desync.fooling_ts = true,
-            "badseq" => desync.fooling_badseq = true,
-            "md5sig" => desync.fooling_md5sig = true,
-            other => {
-                return Err(format!(
-                    "неизвестное дурение «{other}»: есть ts, badseq и md5sig"
-                ));
-            }
-        }
-    }
-    // Сдвиги badseq — как у zapret: −10000 к номеру последовательности, −66000 к подтверждению.
-    desync.badseq_increment = signed(table, "badseq-increment")?.unwrap_or(desync.badseq_increment);
-    desync.badack_increment = signed(table, "badack-increment")?.unwrap_or(desync.badack_increment);
-    desync.ip_id = match string(table, "ip-id", "")?.as_deref() {
-        None | Some("seq") => IpIdMode::Seq,
-        Some("zero") => IpIdMode::Zero,
-        Some(other) => return Err(format!("неизвестный режим ip_id «{other}»: seq или zero")),
-    };
-    desync.any_protocol = flag(table, "any-protocol", "")?.unwrap_or(false);
-    desync.cutoff = match string(table, "cutoff", "")? {
-        Some(text) => Some(
-            Cutoff::parse(&text)
-                .ok_or_else(|| format!("не разобрать предел «{text}»: например n4, d4 или s100"))?,
-        ),
-        None => None,
-    };
-    desync.validate()?;
-    Ok(desync)
 }
 
-/// Таблица `[update]`: `base-url` — адрес папки репозитория, остальные записи —
+/// Одно воздействие из `[[profile.desync]]`.
+fn action(table: &Table, at: &dyn Fn(String) -> String, base: &Path) -> Result<Action, String> {
+    let Some(kind_name) = string(table, "action", "")? else {
+        return Err(at("не задан «action» — вид воздействия".to_owned()));
+    };
+    let Some(kind) = ActionKind::parse(&kind_name) else {
+        return Err(at(format!(
+            "неизвестное воздействие «{kind_name}»: есть {}",
+            ActionKind::names().collect::<Vec<_>>().join(", ")
+        )));
+    };
+    let own = own_keys(kind);
+    for (key, _) in table.entries() {
+        let key = key.as_str();
+        if STANDARD_KEYS.contains(&key) || own.contains(&key) {
+            continue;
+        }
+        if OWN_KEYS.contains(&key) {
+            let note = if matches!(key, "seqovl" | "seqovl-pattern")
+                && kind == ActionKind::Multidisorder
+            {
+                " (перекрытие по маркеру в multidisorder движок не поддерживает)"
+            } else {
+                ""
+            };
+            return Err(at(format!(
+                "аргумент «{key}» не относится к воздействию «{kind_name}»{note}"
+            )));
+        }
+        return Err(at(format!("неизвестный ключ «{key}»")));
+    }
+
+    let mut action = Action::new(kind);
+    let standard = &mut action.standard;
+    if let Some(repeats) = count(table, "repeats")? {
+        standard.repeats = u8::try_from(repeats)
+            .map_err(|_| at(format!("число повторов {repeats} больше 255")))?;
+    }
+    standard.tcp_ts = signed(table, "tcp-ts")?;
+    standard.tcp_seq = signed(table, "tcp-seq")?;
+    standard.tcp_ack = signed(table, "tcp-ack")?;
+    standard.tcp_ts_up = flag(table, "tcp-ts-up", "")?.unwrap_or(false);
+    standard.tcp_md5 = flag(table, "tcp-md5", "")?.unwrap_or(false);
+    standard.ip_id = match string(table, "ip-id", "")? {
+        None => IpIdMode::Seq,
+        Some(text) => IpIdMode::parse(&text).ok_or_else(|| {
+            at(format!(
+                "неизвестный режим ip_id «{text}»: seq, zero, rnd или none"
+            ))
+        })?,
+    };
+    if let Some(filter) = payload_filter(table)? {
+        standard.payload = filter;
+    }
+    // Движок воздействует только на исходящие пакеты — единственное направление,
+    // которое использует сборка.
+    if let Some(dir) = string(table, "dir", "")? {
+        if dir != "out" {
+            return Err(at(format!(
+                "направление «{dir}» не поддерживается: движок воздействует на исходящие пакеты (dir = \"out\")"
+            )));
+        }
+    }
+    standard.out_range = range(table, "out-range")?.unwrap_or(Range::Always);
+    standard.in_range = range(table, "in-range")?.unwrap_or(Range::Never);
+
+    let args = &mut action.args;
+    match kind {
+        ActionKind::Fake => {
+            args.blobs = blobs(table, "blob", base)?;
+            if args.blobs.is_empty() {
+                return Err(at("нужно «blob» — заготовка фейка".to_owned()));
+            }
+            // Правки заготовки: `sni=` и `rndsni` — к последней заготовке сразу,
+            // `rnd` и `dupsid` — к каждому запросу.
+            let mut sni = None;
+            let mut random_sni = false;
+            let mods = string_list(table, "tls-mod", "")?;
+            for item in mods.iter().flat_map(|item| item.split(',')) {
+                match item.trim() {
+                    "" | "none" => {}
+                    "rnd" => args.tls_mod.rnd = true,
+                    "dupsid" => args.tls_mod.dup_sid = true,
+                    "sni" => {
+                        return Err(at("sni в tls-mod требует имени: sni=имя".to_owned()));
+                    }
+                    item if item.starts_with("sni=") => sni = Some(&item[4..]),
+                    "rndsni" => random_sni = true,
+                    other => {
+                        return Err(at(format!(
+                            "неизвестная правка фейка «{other}»: есть none, rnd, rndsni, dupsid и sni=имя"
+                        )));
+                    }
+                }
+            }
+            let fake = args.blobs.last_mut().expect("заготовка есть");
+            if random_sni {
+                crate::tlsfake::random_sni(fake, &mut crate::rng::Rng::from_entropy()).ok_or_else(
+                    || at("rndsni в tls-mod: заготовка — не ClientHello с именем".to_owned()),
+                )?;
+            }
+            if let Some(sni) = sni {
+                if sni.is_empty() || sni.len() > 63 || !sni.is_ascii() {
+                    return Err(at(
+                        "sni= в tls-mod: имя хоста из 1..=63 знаков ASCII".to_owned()
+                    ));
+                }
+                crate::tlsfake::set_sni(fake, sni.as_bytes()).ok_or_else(|| {
+                    at("sni= в tls-mod: заготовка — не ClientHello с именем".to_owned())
+                })?;
+            }
+            args.fake_ttl = count(table, "fake-ttl")?
+                .filter(|&ttl| ttl != 0)
+                .map(|ttl| ttl as u8);
+            args.fake_len = count(table, "fake-len")?.unwrap_or(0);
+        }
+        ActionKind::Multisplit | ActionKind::Multidisorder | ActionKind::Fakedsplit => {
+            // Без позиций оригинал режет после второго байта.
+            args.positions = split_positions(table, "split-pos")?;
+            if args.positions.is_empty() {
+                args.positions = vec![SplitPos::after(2)];
+            }
+            if kind != ActionKind::Multidisorder {
+                let overlap = count(table, "seqovl")?.unwrap_or(0);
+                let pattern = match string(table, "seqovl-pattern", "")? {
+                    Some(spec) => blob_spec(&spec, base, "шаблон перекрытия")?,
+                    None => Vec::new(),
+                };
+                args.overlap = overlap_from(&pattern, overlap);
+            }
+            if kind == ActionKind::Fakedsplit {
+                args.fakedsplit_pattern = match string(table, "fakedsplit-pattern", "")? {
+                    Some(spec) => blob_spec(&spec, base, "шаблон fakedsplit")?,
+                    None => Vec::new(),
+                };
+                for item in string_list(table, "nofake", "")? {
+                    let number: u8 = item
+                        .trim()
+                        .parse()
+                        .map_err(|_| at(format!("не разобрать nofake «{item}»: 1, 2, 3 или 4")))?;
+                    if !(1..=4).contains(&number) {
+                        return Err(at(format!("nofake {number} вне диапазона 1..=4")));
+                    }
+                    args.nofake[usize::from(number) - 1] = true;
+                }
+            }
+        }
+        ActionKind::Hostfakesplit => {
+            args.host = string(table, "hostfakesplit-host", "")?;
+            if let Some(text) = string(table, "midhost", "")? {
+                args.midhost = Some(SplitPos::parse(&text).ok_or_else(|| {
+                    at(format!(
+                        "не разобрать midhost «{text}»: маркер ({}) со смещением, например midsld-1",
+                        Marker::names().collect::<Vec<_>>().join(", ")
+                    ))
+                })?);
+            }
+        }
+        ActionKind::Syndata => {
+            if let Some(spec) = string(table, "fake-syndata", "")? {
+                args.syndata = blob_spec(&spec, base, "данные SYN")?;
+            }
+        }
+        ActionKind::Udplen => {
+            args.increment = signed(table, "increment")?.unwrap_or(args.increment);
+            args.min = count(table, "min")?.unwrap_or(0);
+            args.max = count(table, "max")?.unwrap_or(0);
+            if args.max < args.min {
+                return Err(at(format!(
+                    "предел длины {}–{}: минимальный больше максимального",
+                    args.min, args.max
+                )));
+            }
+            if let Some(spec) = string(table, "pattern", "")? {
+                args.pattern = blob_spec(&spec, base, "узор udplen")?;
+            }
+        }
+        ActionKind::Wssize => {
+            args.wsize = u16::try_from(count(table, "wsize")?.unwrap_or(1))
+                .map_err(|_| at("окно должно быть не больше 65535".to_owned()))?;
+            args.scale = u8::try_from(count(table, "scale")?.unwrap_or(0))
+                .map_err(|_| at("множитель окна должен быть не больше 255".to_owned()))?;
+        }
+        ActionKind::Send
+        | ActionKind::QuicUpgrade
+        | ActionKind::WssizeCompensate
+        | ActionKind::WssizeFirstRetry => {}
+    }
+    Ok(action)
+}
+
+/// Читает таблицу `[update]`: `base-url` — адрес папки репозитория, остальные записи —
 /// «имя файла в папке листов»: «путь у репозитория».
 fn update(table: &Table) -> Result<Update, String> {
     let at = |message: String| format!("таблица «update»: {message}");
@@ -973,6 +1190,75 @@ fn string_list(table: &Table, key: &str, context: &str) -> Result<Vec<String>, S
         .collect()
 }
 
+/// Ключи таблицы, которых нет в `known`, — ошибка: опечатка не должна теряться молча.
+fn unknown_keys(
+    table: &Table,
+    known: &[&str],
+    at: &dyn Fn(String) -> String,
+) -> Result<(), String> {
+    for (key, _) in table.entries() {
+        if !known.contains(&key.as_str()) {
+            return Err(at(format!("неизвестный ключ «{key}»")));
+        }
+    }
+    Ok(())
+}
+
+/// Имена всех видов нагрузки — для сообщений об ошибке.
+fn payload_names() -> String {
+    crate::config::PayloadKind::ALL
+        .iter()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Фильтр вида нагрузки: список видов через запятую (строкой или массивом),
+/// `all` или `known`. `None` — ключа нет.
+fn payload_filter(table: &Table) -> Result<Option<PayloadFilter>, String> {
+    let Some(entry) = table.get("payload") else {
+        return Ok(None);
+    };
+    let items = match entry {
+        Entry::Value(Value::Str(text)) => vec![text.clone()],
+        Entry::Value(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::Str(text) => Ok(text.clone()),
+                _ => Err(type_error("payload", "", "строка или массив строк")),
+            })
+            .collect::<Result<Vec<String>, String>>()?,
+        _ => return Err(type_error("payload", "", "строка или массив строк")),
+    };
+    let names: Vec<String> = items
+        .iter()
+        .flat_map(|item| item.split(','))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Ok(Some(PayloadFilter::NONE));
+    }
+    PayloadFilter::parse(&names.join(","))
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "неизвестный вид нагрузки в «payload»: есть {}, all, known",
+                payload_names()
+            )
+        })
+}
+
+/// Предел по направлению — `out-range` и `in-range`.
+fn range(table: &Table, key: &str) -> Result<Option<Range>, String> {
+    match string(table, key, "")? {
+        None => Ok(None),
+        Some(text) => Range::parse(&text).map(Some).ok_or_else(|| {
+            format!("не разобрать предел «{text}» в «{key}»: a, x или -n4, -d4, -s100")
+        }),
+    }
+}
+
 /// Пути из списка строк, присоединённые к `dir` (абсолютный берётся как есть).
 fn paths(table: &Table, key: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(string_list(table, key, "")?
@@ -994,19 +1280,41 @@ fn read_blob(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Список заготовок: файл относительно `base` или байты `0x…`; для TLS и HTTP
-/// ещё `!` — встроенный фейк zapret.
+/// Список заготовок воздействия: файл относительно `base`, байты `0x…` или
+/// встроенный фейк запрета — `!` (ClientHello TLS) и `!http` (запрос HTTP).
 fn blobs(table: &Table, key: &str, base: &Path) -> Result<Vec<Vec<u8>>, String> {
     string_list(table, key, "")?
         .into_iter()
         .map(|spec| {
-            let what = format!("фейк {key}");
+            let what = format!("заготовка {key}");
             match spec.trim() {
-                "!" if key == "fake-tls" => Ok(crate::tlsfake::BUILTIN.to_vec()),
-                "!" if key == "fake-http" => Ok(crate::tlsfake::HTTP_BUILTIN.to_vec()),
-                "!" => Err("«!» — встроенный фейк — есть только для TLS и HTTP".to_owned()),
+                "!" => Ok(crate::tlsfake::BUILTIN.to_vec()),
+                "!http" => Ok(crate::tlsfake::HTTP_BUILTIN.to_vec()),
                 spec => blob_spec(spec, base, &what),
             }
+        })
+        .collect()
+}
+
+/// Позиции разреза: числа и маркеры запроса в одном списке, в порядке задания;
+/// список можно записать и одной строкой через запятую.
+fn split_positions(table: &Table, key: &str) -> Result<Vec<SplitPos>, String> {
+    string_list(table, key, "")?
+        .into_iter()
+        .flat_map(|item| {
+            item.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .map(|item| {
+            SplitPos::parse(&item).ok_or_else(|| {
+                format!(
+                    "не разобрать позицию разреза «{item}»: число или маркер ({}) со смещением, например midsld+1",
+                    Marker::names().collect::<Vec<_>>().join(", ")
+                )
+            })
         })
         .collect()
 }
