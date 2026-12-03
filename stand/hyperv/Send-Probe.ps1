@@ -7,6 +7,9 @@
 #   quic-unlisted   QUIC Initial with a ClientHello for a host outside the hostlists
 #   discord-voice   Discord address discovery request (74 bytes) to a voice port
 #   tcp-any         four garbage segments over TCP to a high port
+#   tcp-many        an HTTP request in six segments over TCP to a high port,
+#                   150 ms apart: the server waits for the end of the headers,
+#                   so all six leave before any answer
 #   udp-any         five garbage datagrams to a high port
 #   tls-two         browser-sized ClientHello (name at the end) written to a
 #                   TLS port in one go: the stack cuts it into two segments
@@ -25,7 +28,7 @@ param(
 
 $ports = @{
     'quic-one' = 47001; 'quic-two' = 47002; 'quic-unlisted' = 47003;
-    'discord-voice' = 47004; 'tcp-any' = 47005; 'udp-any' = 47006; 'tls-two' = 47007
+    'discord-voice' = 47004; 'tcp-any' = 47005; 'udp-any' = 47006; 'tls-two' = 47007; 'tcp-many' = 47008
 }
 if (-not $Port) { $Port = $ports[$Probe] }
 $local = New-Object Net.IPEndPoint([Net.IPAddress]::Any, $Port)
@@ -71,6 +74,29 @@ switch ($Probe) {
                 Start-Sleep -Milliseconds 200
             }
             Start-Sleep -Milliseconds 600
+        } catch {
+            "probe: $_"
+        } finally {
+            $client.Close()
+        }
+    }
+    'tcp-many' {
+        $client = New-Object Net.Sockets.TcpClient($local)
+        try {
+            $async = $client.BeginConnect($Ip, 8080, $null, $null)
+            if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }
+            $client.EndConnect($async)
+            $client.NoDelay = $true
+            $client.ReceiveTimeout = 3000
+            $stream = $client.GetStream()
+            foreach ($line in 'GET / HTTP/', "1.1`r`n", "Host: x`r`n", "A: b`r`n", "C: d`r`n", "`r`n") {
+                $bytes = [Text.Encoding]::ASCII.GetBytes($line)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+                Start-Sleep -Milliseconds 150
+            }
+            $buffer = New-Object byte[] 64
+            try { "server answered: $($stream.Read($buffer, 0, 64)) bytes" } catch { 'no answer within 3 s' }
         } catch {
             "probe: $_"
         } finally {
