@@ -932,8 +932,9 @@ fn action(table: &Table, at: &dyn Fn(String) -> String, base: &Path) -> Result<A
     standard.tcp_ack = signed(table, "tcp-ack")?;
     standard.tcp_ts_up = flag(table, "tcp-ts-up", "")?.unwrap_or(false);
     standard.tcp_md5 = flag(table, "tcp-md5", "")?.unwrap_or(false);
+    // Без своего `ip-id` — умолчание вида воздействия.
     standard.ip_id = match string(table, "ip-id", "")? {
-        None => IpIdMode::Seq,
+        None => kind.default_ip_id(),
         Some(text) => IpIdMode::parse(&text).ok_or_else(|| {
             at(format!(
                 "неизвестный режим ip_id «{text}»: seq, zero, rnd или none"

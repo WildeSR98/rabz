@@ -905,8 +905,14 @@ class Renderer:
             if value != "out":
                 raise ConvertError(f"{at}: dir={value} — движок воздействует только на исходящие (dir=out)")
         own = payload_set(args.pop("payload"), at) if "payload" in args else None
-        # Профиль и функция берут пересечение видов; функция без своего фильтра
-        # берёт всё, что пропустил профиль.
+        # У воздействия два фильтра видов нагрузки. Фильтр экземпляра — текущий
+        # `--payload` профиля, пересечённый с собственным `payload` функции. И
+        # внутренняя проверка самой функции: её `payload_check` читает только
+        # свой аргумент, а без него берёт «известные» (в разборе оригинала в
+        # скобках — одни собственные аргументы: `fake(payload="all", …)`).
+        # Функции без такого аргумента — `send`, `quic_upgrade` — внутренней
+        # проверки не делают. Действует пересечение обоих фильтров; поэтому в
+        # команде сборки после `--payload=unknown` пишут явный `payload=all`.
         default = KNOWN_PAYLOADS if action.function in FUNCTIONS_WITH_PAYLOAD else ALL_PAYLOADS
         kinds = payload_set(action.payload, at) if action.payload is not None else ALL_PAYLOADS
         kinds &= own if own is not None else default

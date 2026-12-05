@@ -8,15 +8,17 @@
 //! Профиль превращает запрос в серию пакетов: воздействия цепочки исполняются
 //! по порядку — у каждого свои фейки, копия запроса или разрез, — и так же
 //! ложатся в провод. Воздействие, которое шлёт фейки или копию, пропускает
-//! оригинал дальше по цепочке; разрез отправляет части и отбрасывает оригинал.
+//! оригинал дальше по цепочке; разрез отправляет части и отбрасывает оригинал;
+//! `udplen` отправляет вместо оригинала датаграмму другой длины.
 //! Так раскладывает запрос zapret2.
 
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::config::{
-    Action, ActionKind, BATCH_MAX, Config, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP, PayloadKind,
-    Standard,
+    Action, ActionKind, BATCH_MAX, Config, IpIdMode, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP,
+    PayloadKind, Standard,
 };
 use crate::decide::{Decider, Decision, Event, Step};
 use crate::desync::{self, Fooling, IpIds, MAX_SPLIT_PARTS, Rewrite, Segment};
@@ -453,6 +455,9 @@ struct Series {
     packets: Vec<Built>,
     /// Разрез удался: оригинал запроса не отправляется.
     split: bool,
+    /// Датаграмма запроса с другой длиной (`udplen`): уходит вместо оригинала
+    /// с его же заголовками.
+    replaced: Option<Vec<u8>>,
     /// Фейк с дурением по таймштампу без самой опции не отправлен.
     skipped: bool,
     /// Буфера не хватило на какой-то пакет серии: запрос уходит целиком.
@@ -757,8 +762,77 @@ fn syn_with_data(
         fake: true,
         fooling: Fooling::Full,
     };
-    let mut packets = tools.packets(&segment, &action.standard)?;
+    // `ip_id` воздействия на SYN с данными не действует: zapret2 в `syndata`
+    // номер не назначает, SYN уходит с номером оригинала.
+    let standard = Standard {
+        ip_id: IpIdMode::Keep,
+        ..action.standard.clone()
+    };
+    let mut packets = tools.packets(&segment, &standard)?;
     (packets.len() == 1).then(|| packets.pop().unwrap())
+}
+
+/// Копия запроса воздействия `send`: полное дурение воздействия, а без своего
+/// `ip_id` — номер оригинала. Сам запрос проходит вслед за копией.
+fn send(action: &Action, datagram: &[u8], tools: &mut Tools<'_>, series: &mut Series) {
+    // Дурение по таймштампу без опции: копия не отправляется.
+    if ts_blind(&action.standard, Fooling::Full, tools.pkt) {
+        series.skipped = true;
+        return;
+    }
+    let segment = Segment {
+        rewrite: Rewrite {
+            payload: Some(datagram),
+            ..Rewrite::default()
+        },
+        repeats: action.standard.repeats,
+        fake: true,
+        fooling: Fooling::Full,
+    };
+    if let Some(packets) = tools.packets(&segment, &action.standard) {
+        series.packets.extend(packets);
+    }
+}
+
+/// Фейк воздействия `quic-upgrade`: заголовок Initial запроса с признаком
+/// второй версии и нулями до 1200 байт — с дурением и `ip_id` воздействия.
+fn quic_upgrade(
+    action: &Action,
+    datagram: &[u8],
+    tools: &mut Tools<'_>,
+    pattern: &mut [u8],
+    series: &mut Series,
+) {
+    let Some(payload) = desync::quic_upgrade(datagram, pattern) else {
+        return;
+    };
+    let segment = Segment {
+        rewrite: Rewrite {
+            payload: Some(payload),
+            ..Rewrite::default()
+        },
+        repeats: action.standard.repeats,
+        fake: true,
+        fooling: Fooling::Full,
+    };
+    if let Some(packets) = tools.packets(&segment, &action.standard) {
+        series.packets.extend(packets);
+    }
+}
+
+/// Новая нагрузка датаграммы воздействия `udplen` — `None`, если по длине
+/// датаграмма не подходит и оригинал её не меняет.
+fn udplen(action: &Action, datagram: &[u8], out: &mut [u8]) -> Option<Vec<u8>> {
+    let args = &action.args;
+    desync::udplen(
+        datagram,
+        args.increment,
+        args.min,
+        args.max,
+        &args.pattern,
+        out,
+    )
+    .map(|longer| longer.to_vec())
 }
 
 /// Исполняет цепочку воздействий по запросу и собирает серию пакетов — без
@@ -797,6 +871,9 @@ fn build_series(
         broken: false,
     };
     let mut series = Series::default();
+    // Копия `send`, `quic-upgrade` и `udplen` работают с тем, что несёт сам
+    // пакет, а не с собранным блоком; после `udplen` — с изменённой датаграммой.
+    let mut datagram: Cow<'_, [u8]> = Cow::Borrowed(pkt.payload());
     for (index, action) in actions.iter().enumerate() {
         if chain.active >> index & 1 == 0 {
             continue;
@@ -833,13 +910,17 @@ fn build_series(
             ActionKind::Hostfakesplit => {
                 hostfakesplit(action, request, l7, &mut tools, pattern, &mut series)
             }
-            // Копия запроса, длина датаграммы, переход на QUIC 2 и правки окна — этапы 3 и 4.
-            ActionKind::Send
-            | ActionKind::Udplen
-            | ActionKind::QuicUpgrade
-            | ActionKind::Wssize
-            | ActionKind::WssizeCompensate
-            | ActionKind::WssizeFirstRetry => {}
+            ActionKind::Send => send(action, &datagram, &mut tools, &mut series),
+            ActionKind::QuicUpgrade => {
+                quic_upgrade(action, &datagram, &mut tools, pattern, &mut series)
+            }
+            ActionKind::Udplen => {
+                if let Some(longer) = udplen(action, &datagram, pattern) {
+                    datagram = Cow::Owned(longer);
+                }
+            }
+            // Правки окна — этап 4.
+            ActionKind::Wssize | ActionKind::WssizeCompensate | ActionKind::WssizeFirstRetry => {}
             // SYN с данными исполняется на самом SYN.
             ActionKind::Syndata => {}
         }
@@ -847,6 +928,24 @@ fn build_series(
             // Серии не будет: запрос уходит целиком, ничего не отбрасывается.
             series.split = false;
             break;
+        }
+    }
+    if let Cow::Owned(longer) = datagram {
+        // Датаграмма другой длины — с заголовками и `ip_id` оригинала.
+        let rewritten = desync::rewrite(
+            pkt,
+            tools.scratch,
+            Rewrite {
+                payload: Some(&longer),
+                ..Rewrite::default()
+            },
+        );
+        match rewritten {
+            Some(result) => series.replaced = Some(tools.scratch[..result.len].to_vec()),
+            None => {
+                tools.broken = true;
+                series.split = false;
+            }
         }
     }
     series.broken = tools.broken;
@@ -1069,7 +1168,8 @@ impl<'a> Sender<'a> {
             // не отправляются.
             Stats::add(&self.stats.splits, 1);
         } else {
-            self.pass(pkt_bytes, addr, rest)?;
+            // Датаграмма, изменённая `udplen`, уходит вместо оригинала.
+            self.pass(series.replaced.as_deref().unwrap_or(pkt_bytes), addr, rest)?;
         }
         self.flush()?;
         if !self.last_send_failed {

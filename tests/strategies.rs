@@ -429,8 +429,8 @@ fn special_strategies_keep_what_makes_them_special() {
     assert_eq!(youtube.args.host.as_deref(), Some("www.google.com"));
 
     // EXP: QUIC по хостлисту без портов, исключение домена у IP TLS и мёртвые
-    // воздействия голоса Discord — фильтр профиля «неизвестно» не пересекается
-    // с умолчанием «известные» у fake и udplen.
+    // воздействия голоса Discord: фильтр экземпляра «неизвестно» не пересекается
+    // с внутренней проверкой функции — без своего `payload` она берёт «известные».
     let exp = load(&root, "general-exp.toml");
     let quic = profile(&exp, "Domain Quic");
     assert_eq!(quic.l7, [L7Filter::Quic]);
@@ -462,6 +462,11 @@ fn special_strategies_keep_what_makes_them_special() {
         voice.actions[3..]
             .iter()
             .all(|act| act.standard.payload == PayloadFilter::NONE)
+    );
+    assert!(
+        voice.actions[3..]
+            .iter()
+            .all(|act| act.standard.out_range.to_string() == "-n4")
     );
     let _ = std::fs::remove_dir_all(&root);
 }

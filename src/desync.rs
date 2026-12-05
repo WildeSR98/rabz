@@ -21,7 +21,9 @@
 //!   части разреза — лишь поднятие опции таймштампа и `ip_id`;
 //! * позиции разреза задаются числом байт от начала запроса или [`Marker`] —
 //!   логическим местом в запросе (`midsld`, `sniext+1`), которое
-//!   [`resolve_marker`] превращает в смещение.
+//!   [`resolve_marker`] превращает в смещение;
+//! * `quic_upgrade` и `udplen` меняют датаграмму UDP: первая строит заголовок
+//!   Initial второй версии из заголовка запроса, вторая меняет длину датаграммы.
 
 use crate::config::{Action, Args, IpIdMode, Marker, SplitPos, Standard};
 use crate::flow::L7;
@@ -846,6 +848,75 @@ pub fn segment<'a>(
             ..base
         }
     })
+}
+
+/// Длина датаграммы воздействия `quic-upgrade`.
+pub const QUIC_UPGRADE_LEN: usize = 1200;
+
+/// Нагрузка воздействия `quic-upgrade` — в начало буфера `out`: заголовок
+/// Initial второй версии (`d0 6b 33 43 cf`) с теми же DCID и SCID, что у
+/// датаграммы Initial первой версии `datagram`, и нули до 1200 байт.
+///
+/// `None` — датаграмма не подходит: не Initial первой версии, длина DCID вне
+/// 8..20, длина SCID больше 20 или заголовок обрезан. Воздействия нет.
+pub fn quic_upgrade<'a>(datagram: &[u8], out: &'a mut [u8]) -> Option<&'a mut [u8]> {
+    // Версия — байты 1–5, за ней длина DCID.
+    let version = datagram.get(1..6)?;
+    if version[..4] != [0, 0, 0, 1] {
+        return None;
+    }
+    let dcid = usize::from(datagram[5]);
+    if !(8..=20).contains(&dcid) {
+        return None;
+    }
+    let scid = usize::from(*datagram.get(6 + dcid)?);
+    if scid > 20 {
+        return None;
+    }
+    // Заголовок Initial: первый байт, версия, длина и DCID, длина и SCID.
+    let header = 7 + dcid + scid;
+    let request = datagram.get(..header)?;
+    let out = out.get_mut(..QUIC_UPGRADE_LEN)?;
+    out[..5].copy_from_slice(&[0xd0, 0x6b, 0x33, 0x43, 0xcf]);
+    out[5..header].copy_from_slice(&request[5..]);
+    out[header..].fill(0);
+    Some(out)
+}
+
+/// Нагрузка воздействия `udplen` — в начало буфера `out`: датаграмма,
+/// удлинённая на `increment` байт узором `pattern` (пустой — нули) или
+/// укороченная на них. Длина датаграммы должна укладываться в `min`..=`max`
+/// (0 — без границы).
+///
+/// `None` — длина вне пределов, приращение нулевое или датаграмма укоротилась
+/// бы до нуля: оригинал датаграмму не меняет.
+pub fn udplen<'a>(
+    datagram: &[u8],
+    increment: i32,
+    min: usize,
+    max: usize,
+    pattern: &[u8],
+    out: &'a mut [u8],
+) -> Option<&'a mut [u8]> {
+    if (min > 0 && datagram.len() < min) || (max > 0 && datagram.len() > max) {
+        return None;
+    }
+    let len = match increment.cmp(&0) {
+        std::cmp::Ordering::Greater => datagram.len() + increment as usize,
+        std::cmp::Ordering::Less => {
+            let len = datagram.len() as i64 + i64::from(increment);
+            if len < 1 {
+                return None;
+            }
+            len as usize
+        }
+        std::cmp::Ordering::Equal => return None,
+    };
+    let out = out.get_mut(..len)?;
+    let kept = len.min(datagram.len());
+    out[..kept].copy_from_slice(&datagram[..kept]);
+    fill_pattern(&mut out[kept..], pattern);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1867,5 +1938,114 @@ mod tests {
         assert_eq!(Packet::parse(&bytes).unwrap().payload, 32 + 20);
         bytes[32] = 0; // конец опций раньше Timestamps
         assert_eq!(tcp_tsval(&Packet::parse(&bytes).unwrap()), None);
+    }
+
+    /// Initial первой версии с DCID `dcid` байт и SCID `scid` байт; за
+    /// заголовком — 20 байт номера пакета и тега `0x77`.
+    fn quic_initial(dcid: usize, scid: usize, version: [u8; 4]) -> Vec<u8> {
+        let mut datagram = vec![0xc3];
+        datagram.extend(version);
+        datagram.push(dcid as u8);
+        datagram.extend(std::iter::repeat_n(0x11, dcid));
+        datagram.push(scid as u8);
+        datagram.extend(std::iter::repeat_n(0x22, scid));
+        datagram.extend([0x77; 20]);
+        datagram
+    }
+
+    #[test]
+    fn quic_upgrade_rewrites_the_initial_header_of_version_1() {
+        // Как в захвате оригинала: за фейком уходит Initial второй версии с
+        // идентификаторами запроса, остальное — нули.
+        let datagram = quic_initial(8, 4, [0, 0, 0, 1]);
+        let mut out = [0xEE; QUIC_UPGRADE_LEN + 100];
+        let got = quic_upgrade(&datagram, &mut out).unwrap();
+        assert_eq!(got.len(), QUIC_UPGRADE_LEN);
+        assert_eq!(
+            &got[..19],
+            &[
+                0xd0, 0x6b, 0x33, 0x43, 0xcf, 8, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 4,
+                0x22, 0x22, 0x22, 0x22
+            ]
+        );
+        assert!(got[19..].iter().all(|&byte| byte == 0));
+        // Номер пакета и тег запроса не переходят.
+        assert!(!got.contains(&0x77));
+        assert_eq!(out[QUIC_UPGRADE_LEN], 0xEE, "за нагрузкой буфер не тронут");
+        // Максимальные идентификаторы.
+        let datagram = quic_initial(20, 20, [0, 0, 0, 1]);
+        let got = quic_upgrade(&datagram, &mut out).unwrap();
+        assert_eq!(&got[..7], &[0xd0, 0x6b, 0x33, 0x43, 0xcf, 20, 0x11]);
+        assert_eq!(got[26], 20, "длина SCID стоит за DCID");
+        assert!(got[27..47].iter().all(|&byte| byte == 0x22));
+        assert!(got[47..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn quic_upgrade_leaves_other_datagrams_alone() {
+        let mut out = [0u8; QUIC_UPGRADE_LEN];
+        // Уже второй версии — не первая.
+        assert!(quic_upgrade(&quic_initial(8, 4, [0x6b, 0x33, 0x43, 0xcf]), &mut out).is_none());
+        // Длина DCID вне 8..20.
+        assert!(quic_upgrade(&quic_initial(7, 4, [0, 0, 0, 1]), &mut out).is_none());
+        assert!(quic_upgrade(&quic_initial(21, 4, [0, 0, 0, 1]), &mut out).is_none());
+        // Длина SCID больше 20, не помещается в датаграмме, заголовок обрезан.
+        assert!(quic_upgrade(&quic_initial(8, 21, [0, 0, 0, 1]), &mut out).is_none());
+        let datagram = quic_initial(20, 0, [0, 0, 0, 1]);
+        assert!(quic_upgrade(&datagram[..26], &mut out).is_none());
+        assert!(quic_upgrade(&datagram[..27], &mut out).is_some());
+        // Короткая датаграмма и буфер меньше 1200 байт.
+        assert!(quic_upgrade(&[0xc3, 0, 0, 0, 1, 8], &mut out).is_none());
+        assert!(quic_upgrade(&quic_initial(8, 4, [0, 0, 0, 1]), &mut out[..1199]).is_none());
+    }
+
+    #[test]
+    fn udplen_grows_the_datagram_with_the_pattern() {
+        // Как в профиле Domain Quic стратегии ALT4: 1200 байт, +32, без узора.
+        let datagram = vec![0xA5; 1200];
+        let mut out = [0xEE; 1300];
+        let got = udplen(&datagram, 32, 1200, 1300, &[], &mut out).unwrap();
+        assert_eq!(got.len(), 1232);
+        assert_eq!(&got[..1200], datagram.as_slice());
+        assert!(got[1200..].iter().all(|&byte| byte == 0));
+        // То же в FAKE TLS AUTO: узор `zero4`.
+        let got = udplen(&datagram, 32, 1200, 1300, &[0; 4], &mut out).unwrap();
+        assert_eq!(got.len(), 1232);
+        // Узор идёт по кругу с первого байта; за нагрузкой буфер не тронут.
+        let mut out = [0xEE; 1300];
+        let got = udplen(&datagram, 7, 0, 0, b"abcd", &mut out).unwrap();
+        assert_eq!(&got[1200..], b"abcdabc");
+        assert_eq!(out[1207], 0xEE);
+    }
+
+    #[test]
+    fn udplen_shrinks_or_leaves_the_datagram_alone() {
+        let datagram = vec![0xA5; 1200];
+        let mut out = [0xEE; 1300];
+        let got = udplen(&datagram, -32, 1200, 1300, b"abcd", &mut out).unwrap();
+        assert_eq!(got, &datagram[..1168]);
+        // Длина вне пределов — датаграмма не меняется.
+        assert!(udplen(&datagram[..1199], 32, 1200, 1300, &[], &mut out).is_none());
+        assert!(udplen(&datagram, 32, 0, 1199, &[], &mut out).is_none());
+        assert!(udplen(&datagram[..300], 32, 1200, 1300, &[], &mut out).is_none());
+        // Нулевое приращение и укорочение до нуля оригинал не делает.
+        assert!(udplen(&datagram, 0, 0, 0, &[], &mut out).is_none());
+        assert!(udplen(&datagram, -1200, 0, 0, &[], &mut out).is_none());
+        assert!(udplen(&datagram, -1199, 0, 0, &[], &mut out).unwrap().len() == 1);
+        // Без приращения в аргументах — умолчание zapret2: +2.
+        let args = Args {
+            increment: 2,
+            ..Args::default()
+        };
+        let got = udplen(
+            b"1234",
+            args.increment,
+            args.min,
+            args.max,
+            &args.pattern,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(got, b"1234\0\0");
     }
 }

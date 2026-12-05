@@ -732,3 +732,166 @@ fn a_small_buffer_breaks_the_series_instead_of_truncating_it() {
     assert!(series.broken);
     assert!(!series.split);
 }
+
+/// Датаграмма QUIC Initial первой версии: DCID 8 байт, SCID нет, 1200 байт.
+fn initial(version: u32) -> Vec<u8> {
+    testutil::quic_initial(
+        version,
+        &[0x11; 8],
+        0,
+        &testutil::crypto_frame(0, &[1]),
+        1200,
+    )
+}
+
+/// Датаграмма на 443 с `ip_id` 0x1234 и TTL 128 — как в захвате оригинала.
+fn datagram(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = testutil::udp_ipv4(CLIENT, SERVER, 47001, 443, payload);
+    bytes[8] = 128;
+    testutil::fix_checksums(&mut bytes);
+    bytes
+}
+
+/// Цепочка профилей Domain Quic стратегий ALT, ALT4 и FAKE TLS AUTO: два фейка
+/// и третье воздействие; `repeats` — повторы первого фейка.
+fn quic_profile(repeats: u8, third: ActionKind, tune: impl FnOnce(&mut Action)) -> Vec<Action> {
+    vec![
+        action(ActionKind::Fake, |a| {
+            a.standard.repeats = repeats;
+            a.args.blobs = vec![vec![0xC3; 1250]];
+        }),
+        action(ActionKind::Fake, |a| {
+            a.args.blobs = vec![vec![0xDB; 1200]];
+        }),
+        action(third, tune),
+    ]
+}
+
+#[test]
+fn send_copies_the_datagram_with_the_original_ip_id() {
+    // Как в захвате оригинала (ALT, Domain Quic): фейк x4, фейк, копия запроса
+    // с номером оригинала, затем сам запрос.
+    let request = initial(1);
+    let bytes = datagram(&request);
+    let actions = quic_profile(4, ActionKind::Send, |_| {});
+    let series = run(&actions, PayloadKind::QuicInitial, true, &bytes, None);
+    assert!(!series.split && !series.broken && series.replaced.is_none());
+    assert_eq!(counts(&series), [(4, true), (1, true), (1, true)]);
+    assert_eq!(ip_ids(&series), [0x1234, 0x1235, 0x1234]);
+    assert_eq!(payloads(&series)[2], request.as_slice());
+    assert_eq!(ttls(&series), [128; 3]);
+    assert!(
+        series
+            .packets
+            .iter()
+            .all(|built| testutil::checksums_valid(&built.0))
+    );
+
+    // Свои повтор и `ip_id` у копии — как у любого сгенерированного пакета.
+    let actions = quic_profile(4, ActionKind::Send, |a| {
+        a.standard.repeats = 2;
+        a.standard.ip_id = IpIdMode::Zero;
+    });
+    let series = run(&actions, PayloadKind::QuicInitial, true, &bytes, None);
+    assert_eq!(counts(&series), [(4, true), (1, true), (2, true)]);
+    assert_eq!(ip_ids(&series), [0x1234, 0x1235, 0]);
+}
+
+#[test]
+fn quic_upgrade_adds_a_version_2_initial_after_the_fakes() {
+    // Как в захвате оригинала (ALT7, Domain Quic): фейк x6, затем Initial
+    // второй версии с идентификаторами запроса и нулями до 1200 байт; запрос проходит.
+    let request = initial(1);
+    let bytes = datagram(&request);
+    let actions = vec![
+        action(ActionKind::Fake, |a| {
+            a.standard.repeats = 6;
+            a.args.blobs = vec![vec![0xC3; 1200]];
+        }),
+        Action::new(ActionKind::QuicUpgrade),
+    ];
+    let series = run(&actions, PayloadKind::QuicInitial, true, &bytes, None);
+    assert!(!series.split && !series.broken && series.replaced.is_none());
+    assert_eq!(counts(&series), [(6, true), (1, true)]);
+    assert_eq!(ip_ids(&series), [0x1234, 0x1235]);
+    let upgrade = payloads(&series)[1];
+    assert_eq!(upgrade.len(), crate::desync::QUIC_UPGRADE_LEN);
+    assert_eq!(&upgrade[..6], &[0xd0, 0x6b, 0x33, 0x43, 0xcf, 8]);
+    assert_eq!(&upgrade[5..15], &request[5..15]);
+    assert!(upgrade[15..].iter().all(|&byte| byte == 0));
+    assert!(
+        series
+            .packets
+            .iter()
+            .all(|built| testutil::checksums_valid(&built.0))
+    );
+
+    // Не первая версия — фейка нет, запрос проходит без воздействий.
+    let bytes = datagram(&initial(0x6b33_43cf));
+    let series = run(&actions, PayloadKind::QuicInitial, true, &bytes, None);
+    assert_eq!(counts(&series), [(6, true)]);
+    assert!(!series.split);
+}
+
+#[test]
+fn udplen_replaces_the_datagram_and_keeps_its_ip_id() {
+    // Как в захвате оригинала (ALT4, Domain Quic): фейк x2, фейк, затем датаграмма
+    // 1232 байта — запрос с 32 нулями в конце и номером оригинала — вместо запроса.
+    let request = initial(1);
+    let bytes = datagram(&request);
+    let udplen = |a: &mut Action| {
+        a.args.increment = 32;
+        a.args.min = 1200;
+        a.args.max = 1300;
+    };
+    let series = run(
+        &quic_profile(2, ActionKind::Udplen, udplen),
+        PayloadKind::QuicInitial,
+        true,
+        &bytes,
+        None,
+    );
+    assert!(!series.split && !series.broken && !series.skipped);
+    assert_eq!(counts(&series), [(2, true), (1, true)]);
+    assert_eq!(ip_ids(&series), [0x1234, 0x1235]);
+    let replaced = Packet::parse(series.replaced.as_deref().unwrap()).unwrap();
+    assert_eq!(replaced.payload().len(), 1232);
+    assert_eq!(&replaced.payload()[..1200], request.as_slice());
+    assert!(replaced.payload()[1200..].iter().all(|&byte| byte == 0));
+    assert_eq!(series.replaced.as_deref().unwrap()[4..6], [0x12, 0x34]);
+    assert_eq!(series.replaced.as_deref().unwrap()[8], 128);
+    assert!(testutil::checksums_valid(
+        series.replaced.as_deref().unwrap()
+    ));
+
+    // Длина вне пределов — датаграмма не меняется.
+    let bytes = datagram(&request[..300]);
+    let series = run(
+        &quic_profile(2, ActionKind::Udplen, udplen),
+        PayloadKind::Unknown,
+        true,
+        &bytes,
+        None,
+    );
+    assert!(series.replaced.is_none());
+    assert_eq!(counts(&series), [(2, true), (1, true)]);
+}
+
+#[test]
+fn actions_after_udplen_see_the_lengthened_datagram() {
+    // `udplen` меняет датаграмму до того, как её скопирует `send`.
+    let request = initial(1);
+    let bytes = datagram(&request);
+    let actions = vec![
+        action(ActionKind::Udplen, |a| {
+            a.args.increment = 32;
+        }),
+        Action::new(ActionKind::Send),
+    ];
+    let series = run(&actions, PayloadKind::QuicInitial, true, &bytes, None);
+    assert_eq!(payloads(&series)[0].len(), 1232);
+    assert_eq!(
+        series.replaced.as_deref().map(|bytes| bytes.len()),
+        Some(1232 + 28)
+    );
+}

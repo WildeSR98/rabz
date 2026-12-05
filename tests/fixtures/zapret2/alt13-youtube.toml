@@ -63,7 +63,7 @@ ip_id = 17283
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -74,7 +74,7 @@ ip_id = 17284
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -85,7 +85,7 @@ ip_id = 17285
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -118,7 +118,7 @@ ip_id = 17288
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -129,7 +129,7 @@ ip_id = 17289
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -140,7 +140,7 @@ ip_id = 17290
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 131
@@ -151,7 +151,7 @@ ip_id = 17291
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 146

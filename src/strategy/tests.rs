@@ -919,7 +919,9 @@ scale = 1
         assert_eq!(actions[at].standard.payload, PayloadFilter::ALL, "{at}");
     }
     assert_eq!(actions[3].standard.payload, PayloadFilter::KNOWN);
-    assert_eq!(actions[2].standard.ip_id, IpIdMode::Seq);
+    // Копия `send` без своего `ip-id` сохраняет номер оригинала, как в zapret2.
+    assert_eq!(actions[2].standard.ip_id, IpIdMode::Keep);
+    assert_eq!(actions[4].standard.ip_id, IpIdMode::Seq);
     let udplen = &actions[3];
     assert_eq!(
         (udplen.args.increment, udplen.args.min, udplen.args.max),

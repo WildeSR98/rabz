@@ -72,7 +72,7 @@ ip_id = 17276
 options = "NOP NOP TS"
 ts = -600000
 ack = 0
-payload = "2e7777772e676f6f676c652e636f6d"
+same = 1
 
 [[packet]]
 seq = 146

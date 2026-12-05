@@ -601,6 +601,16 @@ impl ActionKind {
         }
     }
 
+    /// Режим `ip_id` сгенерированных пакетов без своего `ip_id`: у `send`
+    /// копия запроса сохраняет номер оригинала (`ip_id=none` в его Lua), у
+    /// остальных видов — `seq`.
+    pub fn default_ip_id(self) -> IpIdMode {
+        match self {
+            Self::Send => IpIdMode::Keep,
+            _ => IpIdMode::Seq,
+        }
+    }
+
     /// Работает только с TCP.
     pub fn tcp_only(self) -> bool {
         matches!(
@@ -616,9 +626,10 @@ impl ActionKind {
         )
     }
 
-    /// Работает только с UDP.
+    /// Работает только с UDP: `udplen` меняет датаграмму, `quic-upgrade` в Lua
+    /// отступает от любого другого пакета.
     pub fn udp_only(self) -> bool {
-        matches!(self, Self::Udplen)
+        matches!(self, Self::Udplen | Self::QuicUpgrade)
     }
 
     /// Разрез: отправляет части и отбрасывает оригинал.
@@ -756,6 +767,7 @@ impl Action {
             kind,
             standard: Standard {
                 payload: kind.default_payload(),
+                ip_id: kind.default_ip_id(),
                 ..Standard::default()
             },
             args: Args::default(),
@@ -1338,6 +1350,7 @@ mod tests {
         assert!(ActionKind::Multisplit.tcp_only());
         assert!(ActionKind::Syndata.tcp_only());
         assert!(ActionKind::Udplen.udp_only());
+        assert!(ActionKind::QuicUpgrade.udp_only());
         assert!(!ActionKind::Fake.tcp_only() && !ActionKind::Fake.udp_only());
         assert!(ActionKind::Multidisorder.is_split());
         assert!(!ActionKind::Fake.is_split());
@@ -1368,6 +1381,12 @@ mod tests {
             "данные SYN по умолчанию — 16 нулей"
         );
         assert_eq!(Action::new(ActionKind::Udplen).args.increment, 2);
+        // Без своего `ip_id` копия `send` сохраняет номер оригинала, остальные — `seq`.
+        assert_eq!(Action::new(ActionKind::Send).standard.ip_id, IpIdMode::Keep);
+        assert_eq!(
+            Action::new(ActionKind::QuicUpgrade).standard.ip_id,
+            IpIdMode::Seq
+        );
     }
 
     #[test]
