@@ -1138,6 +1138,85 @@ fn autolist_profile_passes_unlisted_hosts_until_they_fail_three_times() {
 }
 
 #[test]
+fn autolist_profile_leaves_unlisted_hosts_to_profiles_by_address() {
+    // Как у оригинала: хосту вне листов достаётся профиль по адресу, а не
+    // пропуск. Профиль с автолистом не должен его заслонять.
+    let mut domains = profile(
+        "Domain TLS",
+        Proto::Tcp,
+        &[443],
+        Some("youtube.com\n"),
+        None,
+        kinds(&[ActionKind::Fake]),
+    );
+    domains.autolist = true;
+    let mut addresses = profile(
+        "IP TLS",
+        Proto::Tcp,
+        &[443],
+        None,
+        Some("0.0.0.0/0"),
+        kinds(&[ActionKind::Multisplit]),
+    );
+    // У профиля по адресу — лист исключений, как у шаблона `h` сборки.
+    addresses.hostlist_exclude = Some(Arc::new(HostList::from_text("blocked.example\n")));
+    let strategy = strategy(vec![domains, addresses]);
+    let autolist = AutoList::empty();
+    let (mut decider, mut flows) = harness(&strategy, Some(&autolist));
+    let watched = |flows: &FlowTable, port: u16| {
+        flows
+            .get(&FlowKey::new(
+                &Packet::parse(&tcp(port, 443, 1, &[])).unwrap(),
+                true,
+            ))
+            .unwrap()
+            .watch
+    };
+
+    // Хост в листе — профиль с автолистом, поток не наблюдается.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(1000, 443, 1, &client_hello("www.youtube.com")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), Some((0, TLS)));
+    assert!(!watched(&flows, 1000));
+    // Хост вне листов — профиль по адресу; детектор поток наблюдает.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(1001, 443, 1, &client_hello("example.com")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), Some((1, TLS)));
+    assert!(watched(&flows, 1001));
+    // Имя из автолиста — снова профиль с автолистом.
+    autolist.add(b"found.example").unwrap();
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(1002, 443, 1, &client_hello("found.example")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), Some((0, TLS)));
+    assert!(!watched(&flows, 1002));
+    // Имя в исключениях у обоих профилей — пакет проходит, поток наблюдается.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(1003, 443, 1, &client_hello("blocked.example")),
+        true,
+        0,
+    );
+    assert_eq!(hit(&step), None);
+    assert!(watched(&flows, 1003));
+}
+
+#[test]
 fn success_or_a_long_pause_resets_the_failure_series() {
     let mut p = profile(
         "trap",

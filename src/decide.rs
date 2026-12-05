@@ -553,31 +553,20 @@ impl<'a> Decider<'a> {
         let has_host = host.is_some();
         if flow.profile.is_none() || (!had_host && has_host) {
             flow.profile = Some(self.find_profile(flow, proto, kind, host));
-            flow.listed = flow.profile_index().is_some_and(|index| {
-                let profile = &self.strategy.profiles[index as usize];
-                !profile.autolist
-                    || host.is_some_and(|host| {
-                        profile.lists_host(host, &|host| {
-                            self.autolist
-                                .is_some_and(|autolist| autolist.contains(host))
-                        })
-                    })
-            });
+            // Детектор наблюдает поток, если его имени нет в листах профиля с
+            // автолистом, — каким бы профилем ни достался поток.
+            let port = flow.key.map_or(0, |key| key.server_port);
             flow.watch = has_host
-                && !flow.listed
-                && flow
-                    .profile_index()
-                    .is_some_and(|index| self.strategy.profiles[index as usize].autolist);
+                && self.strategy.profiles.iter().any(|profile| {
+                    profile.autolist
+                        && self.selects(profile, flow, port, proto, kind)
+                        && !host.is_some_and(|host| self.listed(profile, host))
+                });
         }
         let Some(index) = flow.profile_index() else {
             return Decision::Pass;
         };
         let profile = &self.strategy.profiles[index as usize];
-        // Профиль с автолистом подходит любому потоку на своих портах, но
-        // воздействие получает только поток хоста из листа или из автолиста.
-        if profile.autolist && !flow.listed {
-            return Decision::Pass;
-        }
         let mut active = 0u64;
         for (at, action) in profile.actions.iter().enumerate() {
             if action_allows(action, kind, proto)
@@ -605,8 +594,7 @@ impl<'a> Decider<'a> {
     /// в пределах своего предела.
     ///
     /// SYN с данными или с опцией TCP Fast Open не трогается: их изменение
-    /// ломает соединение. Профиль с автолистом пропускается — иначе он
-    /// заслонял бы SYN на своих портах.
+    /// ломает соединение.
     fn syndata(&self, flow: &Flow, pkt: &Packet<'_>, seq: u32) -> Decision {
         if !pkt.payload().is_empty() || crate::desync::has_fastopen(pkt) {
             return Decision::Pass;
@@ -617,9 +605,7 @@ impl<'a> Decider<'a> {
             .iter()
             .enumerate()
             .find_map(|(index, profile)| {
-                if profile.autolist
-                    || !self.matches(profile, flow, port, Proto::Tcp, PayloadKind::Empty, None)
-                {
+                if !self.matches(profile, flow, port, Proto::Tcp, PayloadKind::Empty, None) {
                     return None;
                 }
                 let action = profile.actions.iter().position(|action| {
@@ -653,8 +639,22 @@ impl<'a> Decider<'a> {
             .map(|index| index as u16)
     }
 
+    /// Хост проходит по хостлистам профиля; автолист — часть хостлиста профиля
+    /// с автолистом.
+    fn listed(&self, profile: &Profile, host: &[u8]) -> bool {
+        profile.lists_host(host, &|host| {
+            self.autolist
+                .is_some_and(|autolist| autolist.contains(host))
+        })
+    }
+
     /// Подходит ли профиль потоку: транспорт, порт назначения, протокол
     /// прикладного уровня, адрес назначения и листы.
+    ///
+    /// Профиль с хостлистом — включающим, исключающим или автолистом — подходит,
+    /// только когда имя хоста известно и проходит по листам. Иначе он заслонял бы
+    /// профили по адресу, которые идут следом: хосту вне листов достаётся
+    /// профиль по адресу, как у оригинала, а не пропуск.
     fn matches(
         &self,
         profile: &Profile,
@@ -664,25 +664,28 @@ impl<'a> Decider<'a> {
         kind: PayloadKind,
         host: Option<&[u8]>,
     ) -> bool {
+        (!profile.has_hostlists() || host.is_some_and(|host| self.listed(profile, host)))
+            && self.selects(profile, flow, port, proto, kind)
+    }
+
+    /// Подходит ли профиль потоку по адресу и транспорту — без хостлистов.
+    fn selects(
+        &self,
+        profile: &Profile,
+        flow: &Flow,
+        port: u16,
+        proto: Proto,
+        kind: PayloadKind,
+    ) -> bool {
         // Виды без своего протокола (пустые пакеты, WireGuard, DHT) подходят
         // только профилю без отбора по протоколу.
         let filter = kind.l7_filter();
         profile.proto == proto
             && profile.matches_port(port)
             && (profile.l7.is_empty() || filter.is_some_and(|filter| profile.matches_l7(filter)))
-            // Профиль с хостлистом не подходит, пока имя хоста неизвестно.
-            && ((profile.autolist || host.is_some()) || !profile.has_hostlists())
             && flow.key.is_some_and(|key| {
                 profile.matches_address(key.server) && profile.matches_l3(key.server)
             })
-            && (profile.autolist
-                || !profile.has_hostlists()
-                || host.is_some_and(|host| {
-                    profile.lists_host(host, &|host| {
-                        self.autolist
-                            .is_some_and(|autolist| autolist.contains(host))
-                    })
-                }))
     }
 
     // --- Детектор --------------------------------------------------------------

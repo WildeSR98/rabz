@@ -157,9 +157,6 @@ pub struct Flow {
     pub host: [u8; HOST_MAX],
     /// Привязанный профиль или «профиль не найден»; `None` — поиск ещё не шёл.
     pub profile: Option<Option<u16>>,
-    /// Хост есть в листах привязанного профиля (для профиля с автолистом —
-    /// в хостлисте или в автолисте).
-    pub listed: bool,
     /// Счётчики для `cutoff`.
     pub packets: u32,
     pub data: u32,
@@ -199,7 +196,6 @@ impl Default for Flow {
             host_len: 0,
             host: [0; HOST_MAX],
             profile: None,
-            listed: false,
             packets: 0,
             data: 0,
             seq0: 0,
