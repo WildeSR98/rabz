@@ -134,8 +134,8 @@ pub struct Profile {
     pub ipset_exclude: Option<Arc<IpSet>>,
     /// Воздействия в порядке исполнения.
     pub actions: Vec<Action>,
-    /// Профиль ведёт автолист: подходит любому потоку на своих портах, а
-    /// воздействие получает поток, чей хост есть в листе или в автолисте.
+    /// Профиль ведёт автолист: хосты из его файла считаются записанными в
+    /// хостлист профиля.
     pub autolist: bool,
 }
 
@@ -239,10 +239,13 @@ pub struct Strategy {
     /// Файл автолиста; `None` — автолист не ведётся.
     pub autolist_file: Option<PathBuf>,
     pub detector: DetectorConfig,
-    /// Сколько секунд живёт запись «адрес → имя» для Youtube WS
+    /// Сколько секунд живёт запись «адрес → имя» для правок окна
     /// (`--ipcache-lifetime` zapret2); `None` — как у оригинала без параметра.
     pub ipcache_lifetime: Option<u32>,
 }
+
+/// Срок жизни записи «адрес → имя» без `ipcache-lifetime` — как в zapret2.
+pub const IPCACHE_LIFETIME: u32 = 7200;
 
 impl Strategy {
     /// Читает файл стратегии; относительные пути считаются от его папки.
@@ -399,10 +402,25 @@ impl Strategy {
         }
     }
 
+    /// Есть ли в стратегии правки окна (`Youtube WS`): с ними потокам нужны
+    /// пустые пакеты, рукопожатие сервера и кэш адресов.
+    pub fn has_window(&self) -> bool {
+        self.profiles
+            .iter()
+            .any(|profile| profile.actions.iter().any(|action| action.kind.is_window()))
+    }
+
     /// Что перехватывать: объединение портов всех профилей и признаки, нужные
-    /// детектору и счётчикам пакетов.
+    /// детектору, счётчикам пакетов и правкам окна.
     pub fn capture(&self) -> Capture {
         let mut capture = Capture::default();
+        let window = self.has_window();
+        if window {
+            // Правки окна (`--wf-tcp-empty=1` zapret2): пустые пакеты исходящего
+            // направления и рукопожатие сервера.
+            capture.empty = true;
+            capture.synack = true;
+        }
         for profile in &self.profiles {
             let ports = match profile.proto {
                 Proto::Tcp => &mut capture.tcp,
@@ -555,10 +573,19 @@ fn describe_action(action: &Action) -> String {
         ActionKind::Send => "копия запроса".to_owned(),
         ActionKind::Udplen => format!("длина датаграммы {:+}", args.increment),
         ActionKind::QuicUpgrade => "переход на QUIC 2".to_owned(),
-        ActionKind::Wssize => format!(
-            "правка окна (окно {}, множитель {})",
-            args.wsize, args.scale
-        ),
+        ActionKind::Wssize => {
+            let mut text = String::from("правка окна");
+            if let Some(wsize) = args.wsize {
+                text.push_str(&format!(" (окно {wsize}"));
+                if let Some(scale) = args.scale {
+                    text.push_str(&format!(", множитель {scale}"));
+                }
+                text.push(')');
+            } else if let Some(scale) = args.scale {
+                text.push_str(&format!(" (множитель {scale})"));
+            }
+            text
+        }
         ActionKind::WssizeCompensate => "множитель окна в пустых ACK".to_owned(),
         ActionKind::WssizeFirstRetry => "подставной сброс первого ClientHello".to_owned(),
     };
@@ -1068,9 +1095,14 @@ fn action(table: &Table, at: &dyn Fn(String) -> String, base: &Path) -> Result<A
             }
         }
         ActionKind::Wssize => {
-            args.wsize = u16::try_from(count(table, "wsize")?.unwrap_or(1))
+            // Без аргумента окно (множитель) не правится — как в zapret2.
+            args.wsize = count(table, "wsize")?
+                .map(u16::try_from)
+                .transpose()
                 .map_err(|_| at("окно должно быть не больше 65535".to_owned()))?;
-            args.scale = u8::try_from(count(table, "scale")?.unwrap_or(0))
+            args.scale = count(table, "scale")?
+                .map(u8::try_from)
+                .transpose()
                 .map_err(|_| at("множитель окна должен быть не больше 255".to_owned()))?;
         }
         ActionKind::Send

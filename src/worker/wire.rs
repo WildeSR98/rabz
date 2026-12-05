@@ -11,6 +11,11 @@
 //! * `[[round]]` — поток из нескольких датаграмм UDP: каждая проходит через
 //!   решающий и сборку серии, как в воркере. Так сверяются пределы (`-n3`) и
 //!   сборка ClientHello из двух Initial.
+//! * `[[flow]]` — поток Youtube WS целиком (`stand/wire/youtube_ws.py`): два
+//!   соединения к одному адресу. Первое оригинал сбрасывает подставными RST, во
+//!   втором переписаны окно и множитель клиента. Каждый входной пакет
+//!   (`[flow.stream.in]`) проходит через решающий, и всё, что уйдёт в провод и
+//!   в свой стек (`[[flow.stream.out]]`), сверяется со снимком.
 //!
 //! Повторяющаяся нагрузка записана в снимок один раз (`same = N`).
 
@@ -424,6 +429,7 @@ fn emitted(
             udp,
             mss,
             active,
+            window,
         } => (
             *profile,
             Chain {
@@ -432,6 +438,7 @@ fn emitted(
                 mss: *mss,
                 active: *active,
                 request: None,
+                window: *window,
             },
             &[],
         ),
@@ -443,6 +450,7 @@ fn emitted(
             active,
             request,
             rest,
+            window,
         } => (
             *profile,
             Chain {
@@ -451,10 +459,10 @@ fn emitted(
                 mss: *mss,
                 active: *active,
                 request: Some(request),
+                window: *window,
             },
             rest,
         ),
-        Decision::Syndata { .. } => panic!("{label}: SYN с данными в раундах UDP не бывает"),
     };
     let series = build_series(
         &strategy.profiles[profile].actions,
@@ -559,8 +567,7 @@ fn check_single(path: &Path) {
     let chain = Chain {
         kind: wire.kind,
         udp: wire.udp,
-        // MSS потока — как у оригинала: меньший из MSS клиента и сервера. На
-        // ходу движок пока знает только MSS клиента из SYN (этап 4 — SYN-ACK).
+        // MSS потока — как у оригинала: меньший из MSS клиента и сервера.
         mss: wire.mss,
         active,
         request: if wire.segments.is_empty() {
@@ -568,6 +575,7 @@ fn check_single(path: &Path) {
         } else {
             Some(&wire.request[..])
         },
+        window: WindowEdit::default(),
     };
     let pkt = Packet::parse(&bytes).unwrap();
     let mut rng = Rng::new(5);
@@ -649,6 +657,423 @@ fn check_rounds(path: &Path) {
     }
 }
 
+/// Соединение снимка потока: порт клиента, начальные номера и обмены с движком.
+struct StreamFlow {
+    sport: u16,
+    client_isn: u32,
+    server_isn: u32,
+    streams: Vec<Stream>,
+}
+
+/// Обмен снимка потока: пакет, пришедший в движок, и что на него должно уйти.
+struct Stream {
+    at: u64,
+    inbound: bool,
+    input: StreamPacket,
+    /// Пакет и признак «в свой стек»; иначе — в провод.
+    out: Vec<(StreamPacket, bool)>,
+}
+
+/// Пакет снимка потока: номера относительно ISN клиента + 1 и ISN сервера + 1.
+#[derive(Clone)]
+struct StreamPacket {
+    flags: u8,
+    seq: i64,
+    ack: Option<i64>,
+    win: u16,
+    options: Vec<String>,
+    mss: Option<u16>,
+    ws: Option<u8>,
+    /// Timestamps: значение и эхо.
+    ts: Option<(u32, u32)>,
+    ttl: u8,
+    /// Сверяется у пакетов, идущих от входного; у серии на проводе его
+    /// (`ip_id=zero`) заменяет Windows своим счётчиком.
+    ip_id: Option<u16>,
+    payload: Vec<u8>,
+}
+
+/// Пакет снимка потока: обмены соединений, клиент и сервер провода.
+type StreamFixture = (String, Strategy, [u8; 4], [u8; 4], Vec<StreamFlow>);
+
+fn stream_packet(table: &Table) -> StreamPacket {
+    let ts = table
+        .get("ts")
+        .and_then(Entry::as_value)
+        .and_then(Value::as_array)
+        .map(|items| {
+            let pair: Vec<i64> = items.iter().filter_map(Value::as_int).collect();
+            (
+                u32::try_from(pair[0]).unwrap(),
+                u32::try_from(pair[1]).unwrap(),
+            )
+        });
+    StreamPacket {
+        flags: bits(field(table, "flags")),
+        seq: int(table, "seq"),
+        ack: optional_int(table, "ack"),
+        win: u16::try_from(int(table, "win")).unwrap(),
+        options: match table.get("options") {
+            Some(_) => field(table, "options")
+                .split(' ')
+                .map(str::to_owned)
+                .collect(),
+            None => Vec::new(),
+        },
+        mss: optional_int(table, "mss").map(|mss| u16::try_from(mss).unwrap()),
+        ws: optional_int(table, "ws").map(|ws| u8::try_from(ws).unwrap()),
+        ts,
+        ttl: u8::try_from(int(table, "ttl")).unwrap(),
+        ip_id: optional_int(table, "ip_id").map(|id| u16::try_from(id).unwrap()),
+        payload: table
+            .get("payload")
+            .map(|_| unhex(field(table, "payload")))
+            .unwrap_or_default(),
+    }
+}
+
+fn load_streams(path: &Path) -> StreamFixture {
+    let (name, root, strategy) = load(path);
+    let wire = root.table("wire").unwrap();
+    let client = address(field(wire, "client"));
+    let server = address(field(wire, "server"));
+    let mut flows = Vec::new();
+    for table in root.tables("flow") {
+        let mut streams = Vec::new();
+        for stream in table.tables("stream") {
+            let incoming = stream.table("in").unwrap();
+            let input = stream_packet(incoming);
+            let mut out: Vec<(StreamPacket, bool)> = Vec::new();
+            for table in stream.tables("out") {
+                let mut packet = stream_packet(table);
+                // Нагрузка по ссылке: `true` — входного пакета, число — того out-пакета.
+                match table.get("same").and_then(Entry::as_value) {
+                    Some(Value::Bool(true)) => packet.payload = input.payload.clone(),
+                    Some(Value::Int(at)) => {
+                        let source = usize::try_from(*at).unwrap();
+                        assert!(source < out.len(), "{name}: same ссылается вперёд");
+                        packet.payload = out[source].0.payload.clone();
+                    }
+                    _ => {}
+                }
+                out.push((packet, field(table, "to") == "stack"));
+            }
+            streams.push(Stream {
+                at: u64::try_from(int(stream, "at")).unwrap(),
+                inbound: field(incoming, "dir") == "in",
+                input,
+                out,
+            });
+        }
+        flows.push(StreamFlow {
+            sport: u16::try_from(int(table, "sport")).unwrap(),
+            client_isn: u32::try_from(int(table, "client_isn")).unwrap(),
+            server_isn: u32::try_from(int(table, "server_isn")).unwrap(),
+            streams,
+        });
+    }
+    (name, strategy, client, server, flows)
+}
+
+/// Опции TCP по видам из снимка — со значениями пакета.
+fn stream_options(packet: &StreamPacket) -> Vec<u8> {
+    let mut options = Vec::new();
+    for kind in &packet.options {
+        match kind.as_str() {
+            "NOP" => options.push(1),
+            "MSS" => options.extend(testutil::option(2, &packet.mss.unwrap().to_be_bytes())),
+            "WS" => options.extend(testutil::option(3, &[packet.ws.unwrap()])),
+            "SACKP" => options.extend(testutil::option(4, &[])),
+            "TS" => {
+                let (tsval, tsecr) = packet.ts.unwrap();
+                options.extend(testutil::option(
+                    8,
+                    &[tsval.to_be_bytes(), tsecr.to_be_bytes()].concat(),
+                ));
+            }
+            other => panic!("в снимке потока нет опции «{other}»"),
+        }
+    }
+    options
+}
+
+/// Пакет снимка потока в байтах: адреса и порты провода, номера — абсолютные.
+fn stream_bytes(
+    packet: &StreamPacket,
+    inbound: bool,
+    flow: &StreamFlow,
+    client: [u8; 4],
+    server: [u8; 4],
+) -> Vec<u8> {
+    let (src, dst) = if inbound {
+        (server, client)
+    } else {
+        (client, server)
+    };
+    let (sport, dport) = if inbound {
+        (443, flow.sport)
+    } else {
+        (flow.sport, 443)
+    };
+    let (own, peer) = if inbound {
+        (flow.server_isn, flow.client_isn)
+    } else {
+        (flow.client_isn, flow.server_isn)
+    };
+    let mut bytes = testutil::tcp_ipv4_options(
+        src,
+        dst,
+        sport,
+        dport,
+        own.wrapping_add(1).wrapping_add(packet.seq as u32),
+        peer.wrapping_add(1)
+            .wrapping_add(packet.ack.unwrap_or(0) as u32),
+        packet.flags,
+        packet.win,
+        &stream_options(packet),
+        &packet.payload,
+    );
+    bytes[4..6].copy_from_slice(&packet.ip_id.unwrap_or(0x1234).to_be_bytes());
+    bytes[8] = packet.ttl;
+    testutil::fix_checksums(&mut bytes);
+    bytes
+}
+
+/// Значения опций TCP пакета: MSS, Window Scale, Timestamps.
+fn option_values(bytes: &[u8], at: usize) -> (Option<u16>, Option<u8>, Option<(u32, u32)>) {
+    let mut values = (None, None, None);
+    let mut cursor = at + 20;
+    let end = at + usize::from((bytes[at + 12] >> 4) * 4);
+    while cursor < end && bytes[cursor] != 0 {
+        let (kind, length) = match bytes[cursor] {
+            1 => (1, 1),
+            kind => (kind, usize::from(bytes[cursor + 1]).max(2)),
+        };
+        let body = if kind == 1 {
+            &bytes[..0]
+        } else {
+            &bytes[cursor + 2..cursor + length]
+        };
+        match kind {
+            2 if body.len() == 2 => values.0 = Some(u16::from_be_bytes([body[0], body[1]])),
+            3 if !body.is_empty() => values.1 = Some(body[0]),
+            8 if body.len() == 8 => {
+                values.2 = Some((
+                    u32::from_be_bytes(body[..4].try_into().unwrap()),
+                    u32::from_be_bytes(body[4..].try_into().unwrap()),
+                ));
+            }
+            _ => {}
+        }
+        cursor += length;
+    }
+    values
+}
+
+/// Что поставит в очередь воркер по решению на пакет потока: `(байты, в свой стек)`.
+fn stream_sent(
+    label: &str,
+    strategy: &Strategy,
+    decision: &Decision,
+    bytes: &[u8],
+    rng: &mut Rng,
+    scratch: &mut [u8],
+    pattern: &mut [u8],
+) -> Vec<(Vec<u8>, bool)> {
+    let (profile, chain): (usize, Chain<'_>) = match decision {
+        Decision::Pass => return vec![(bytes.to_vec(), false)],
+        Decision::Hold | Decision::Assembled { .. } => {
+            panic!("{label}: сборка в потоке Youtube WS")
+        }
+        Decision::Chain {
+            profile,
+            kind,
+            udp,
+            mss,
+            active,
+            window,
+        } => (
+            *profile,
+            Chain {
+                kind: *kind,
+                udp: *udp,
+                mss: *mss,
+                active: *active,
+                request: None,
+                window: *window,
+            },
+        ),
+    };
+    let pkt = Packet::parse(bytes).unwrap();
+    if chain.window.reset {
+        // Подставной сброс: RST сервера в свой стек, затем RST+ACK клиента в провод.
+        let mut out = Vec::new();
+        for reverse in [true, false] {
+            let len = desync::forged_reset(&pkt, scratch, reverse).unwrap();
+            out.push((scratch[..len].to_vec(), reverse));
+        }
+        return out;
+    }
+    let series = build_series(
+        &strategy.profiles[profile].actions,
+        &chain,
+        &pkt,
+        rng,
+        scratch,
+        pattern,
+    );
+    assert!(
+        !series.broken && !series.skipped && !series.dropped,
+        "{label}: серия собрана"
+    );
+    let mut out = Vec::new();
+    for (bytes, repeats, _) in &series.packets {
+        for _ in 0..*repeats {
+            out.push((bytes.clone(), false));
+        }
+    }
+    if !series.split {
+        // Правка окна уходит вместо исходного пакета.
+        out.push((
+            series.replaced.clone().unwrap_or_else(|| bytes.to_vec()),
+            false,
+        ));
+    }
+    out
+}
+
+/// Сверяет один пакет движка с пакетом снимка потока.
+#[allow(clippy::too_many_arguments)]
+fn assert_stream_packet(
+    label: &str,
+    bytes: &[u8],
+    stack: bool,
+    want: &StreamPacket,
+    want_stack: bool,
+    flow: &StreamFlow,
+    client: [u8; 4],
+    server: [u8; 4],
+) {
+    assert_eq!(stack, want_stack, "{label}: в свой стек или в провод");
+    assert!(
+        testutil::checksums_valid(bytes),
+        "{label}: контрольные суммы"
+    );
+    // В свой стек идёт только RST сервера; всё остальное — от клиента.
+    let from_client = bytes[12..16] == client;
+    assert_eq!(from_client, !stack, "{label}: отправитель");
+    let (src, dst) = if from_client {
+        (client, server)
+    } else {
+        (server, client)
+    };
+    assert_eq!(&bytes[12..16], &src, "{label}: адрес отправителя");
+    assert_eq!(&bytes[16..20], &dst, "{label}: адрес получателя");
+    let (sport, dport) = if from_client {
+        (flow.sport, 443)
+    } else {
+        (443, flow.sport)
+    };
+    let pkt = Packet::parse(bytes).unwrap();
+    let tcp = pkt.tcp().unwrap();
+    let at = pkt.transport;
+    let port = |offset: usize| u16::from_be_bytes([bytes[at + offset], bytes[at + offset + 1]]);
+    assert_eq!((port(0), port(2)), (sport, dport), "{label}: порты");
+    let (own, peer) = if from_client {
+        (flow.client_isn, flow.server_isn)
+    } else {
+        (flow.server_isn, flow.client_isn)
+    };
+    assert_eq!(
+        i64::from(tcp.seq.wrapping_sub(own.wrapping_add(1)) as i32),
+        want.seq,
+        "{label}: номер последовательности"
+    );
+    if let Some(ack) = want.ack {
+        assert_eq!(
+            i64::from(tcp.ack.wrapping_sub(peer.wrapping_add(1)) as i32),
+            ack,
+            "{label}: подтверждение"
+        );
+    }
+    assert_eq!(tcp.flags, want.flags, "{label}: флаги");
+    assert_eq!(tcp.window, want.win, "{label}: окно");
+    assert_eq!(option_kinds(bytes, at), want.options, "{label}: опции TCP");
+    let (mss, ws, ts) = option_values(bytes, at);
+    assert_eq!(mss, want.mss, "{label}: MSS");
+    assert_eq!(ws, want.ws, "{label}: множитель окна");
+    assert_eq!(ts, want.ts, "{label}: таймштампы");
+    assert_eq!(bytes[8], want.ttl, "{label}: TTL");
+    if let Some(id) = want.ip_id {
+        assert_eq!(&bytes[4..6], &id.to_be_bytes(), "{label}: ip_id");
+    }
+    assert_eq!(pkt.payload(), want.payload, "{label}: нагрузка");
+}
+
+/// Поток Youtube WS: оба соединения через решающий, как в воркере.
+fn check_streams(path: &Path) -> usize {
+    let (name, strategy, client, server, flows) = load_streams(path);
+    assert!(
+        strategy.has_window(),
+        "{name}: в стратегии есть правки окна"
+    );
+    let mut decider = Decider::new(&strategy, None);
+    let mut table = FlowTable::new(8);
+    let mut rng = Rng::new(5);
+    let mut scratch = [0u8; 4096];
+    let mut pattern = [0u8; crate::decide::ASSEMBLY_MAX];
+    let mut resets = 0;
+    for (index, flow) in flows.iter().enumerate() {
+        for (number, stream) in flow.streams.iter().enumerate() {
+            let label = format!("{name}, соединение {index}, обмен {number}");
+            let bytes = stream_bytes(&stream.input, stream.inbound, flow, client, server);
+            let pkt = Packet::parse(&bytes).unwrap();
+            let step = decider.handle(
+                &mut table,
+                &pkt,
+                [0; ADDR_LEN],
+                !stream.inbound,
+                false,
+                stream.at,
+            );
+            assert!(step.release.is_empty(), "{label}: без задержанных пакетов");
+            let mut out = Vec::new();
+            if stream.inbound {
+                // Входящий пакет движок только смотрит: в стек он идёт сам.
+                assert!(
+                    matches!(step.action, Decision::Pass),
+                    "{label}: входящий пакет проходит"
+                );
+            } else {
+                out.extend(stream_sent(
+                    &label,
+                    &strategy,
+                    &step.action,
+                    &bytes,
+                    &mut rng,
+                    &mut scratch,
+                    &mut pattern,
+                ));
+            }
+            assert_eq!(out.len(), stream.out.len(), "{label}: число пакетов");
+            for ((bytes, stack), (want, want_stack)) in out.iter().zip(&stream.out) {
+                assert_stream_packet(
+                    &label,
+                    bytes,
+                    *stack,
+                    want,
+                    *want_stack,
+                    flow,
+                    client,
+                    server,
+                );
+                resets += usize::from(*stack);
+            }
+        }
+    }
+    resets
+}
+
 #[test]
 fn series_match_the_originals_wire_layout() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zapret2");
@@ -656,6 +1081,14 @@ fn series_match_the_originals_wire_layout() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        // Потоки Youtube WS — отдельным тестом.
+        .filter(|path| {
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ws-")
+        })
         .collect();
     files.sort();
     assert_eq!(files.len(), 19, "снимки оригинала 2.0.0");
@@ -665,5 +1098,41 @@ fn series_match_the_originals_wire_layout() {
         } else {
             check_rounds(path);
         }
+    }
+}
+
+#[test]
+fn youtube_ws_matches_the_originals_wire() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zapret2");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "toml")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("ws-")
+        })
+        .collect();
+    files.sort();
+    let names: Vec<_> = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["ws-disorder.toml", "ws-disorder2.toml", "ws-fake.toml"],
+        "снимки Youtube WS"
+    );
+    for path in &files {
+        // Первое соединение к адресу сбрасывается, второе — с правками окна.
+        assert_eq!(
+            check_streams(path),
+            1,
+            "{}: подставной сброс",
+            path.display()
+        );
     }
 }

@@ -25,11 +25,20 @@
 //! * `quic_upgrade` и `udplen` меняют датаграмму UDP: первая строит заголовок
 //!   Initial второй версии из заголовка запроса, вторая меняет длину датаграммы.
 
+use std::net::IpAddr;
+
 use crate::config::{Action, Args, IpIdMode, Marker, SplitPos, Standard};
 use crate::flow::L7;
 use crate::packet::checksum;
 use crate::packet::{L4, Packet, TCP_PSH, http, tls};
 use crate::rng::Rng;
+
+const TCP_ACK: u8 = 0x10;
+const TCP_RST: u8 = 0x04;
+/// Виды опций TCP: Window Scale, MD5 signature, TCP-AO.
+const OPTION_SCALE: u8 = 3;
+const OPTION_MD5: u8 = 19;
+const OPTION_AO: u8 = 29;
 
 /// Больше частей разреза не заводим: по одной на позицию плюс остаток.
 pub const MAX_SPLIT_PARTS: usize = 9;
@@ -136,6 +145,34 @@ pub fn tcp_mss(pkt: &Packet<'_>) -> Option<u16> {
     Some(u16::from_be_bytes(value.try_into().ok()?))
 }
 
+/// Значение опции Window Scale в сегменте, если она есть.
+pub fn tcp_scale(pkt: &Packet<'_>) -> Option<u8> {
+    let header = pkt.tcp().map(|_| &pkt.buf[pkt.transport..pkt.payload])?;
+    Some(header[option_offset(header, OPTION_SCALE, 3)?])
+}
+
+/// Опция такого вида есть в сегменте — любой длины.
+fn has_option(pkt: &Packet<'_>, kind: u8) -> bool {
+    let Some(header) = pkt.tcp().map(|_| &pkt.buf[pkt.transport..pkt.payload]) else {
+        return false;
+    };
+    let mut at = 20;
+    while at + 2 <= header.len() {
+        match header[at] {
+            0 => break,
+            1 => at += 1,
+            found if found == kind => return true,
+            _ => at += usize::from(header[at + 1]).max(2),
+        }
+    }
+    false
+}
+
+/// Сегмент подписан опцией MD5 signature или TCP-AO: правки окна его не трогают.
+pub fn authenticated(pkt: &Packet<'_>) -> bool {
+    has_option(pkt, OPTION_MD5) || has_option(pkt, OPTION_AO)
+}
+
 /// Какие контрольные суммы в копии пересчитаны.
 ///
 /// `None` — сумма не менялась; ей остаётся флаг исходного пакета, и ядро само
@@ -171,6 +208,10 @@ pub struct Rewrite<'a> {
     /// Добавить в TCP-заголовок опцию MD5 signature (вид 19, длина 18) с этой
     /// подписью: заголовок растёт на 18 байтов и выравнивание NOP.
     pub md5sig: Option<[u8; 16]>,
+    /// Новое окно TCP (правка окна `wssize`).
+    pub window: Option<u16>,
+    /// Новое значение опции Window Scale; без опции в пакете игнорируется.
+    pub scale: Option<u8>,
 }
 
 /// Результат копирования.
@@ -287,6 +328,17 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
         };
         out[at + 13] = flags;
     }
+    if let Some(window) = rw.window {
+        out[at + 14..at + 16].copy_from_slice(&window.to_be_bytes());
+    }
+    if let Some(scale) = rw.scale {
+        if let Some(offset) = option_offset(&out[at..pkt.payload], OPTION_SCALE, 3) {
+            // Множитель только уменьшается — как в `wsize_rewrite` zapret2.
+            if scale < out[at + offset] {
+                out[at + offset] = scale;
+            }
+        }
+    }
     let mut tsval_written = false;
     if let Some(tsval) = rw.tsval {
         if let Some(offset) = option_offset(&out[at..], 8, 10).map(|offset| at + offset) {
@@ -299,6 +351,8 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
         && rw.ack.is_none()
         && rw.md5sig.is_none()
         && rw.psh.is_none()
+        && rw.window.is_none()
+        && rw.scale.is_none()
         && !rw.ts_up
         && !tsval_written
         && rw.prefix.is_empty()
@@ -311,6 +365,68 @@ fn rewrite_tcp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mu
         out[at + 16..at + 18].copy_from_slice(&sum.to_be_bytes());
         checksums.tcp = Some(true);
     }
+}
+
+/// Подставной сброс (`wssize-first-retry`): заголовки пакета без нагрузки и без
+/// опций TCP — окно 0, TTL и `ip_id` оригинала.
+///
+/// С `reverse` пакет идёт будто от сервера: адреса, порты и номера
+/// последовательности меняются местами (`dis_reverse`), флаги — RST; иначе
+/// флаги — RST+ACK. Возвращает длину записанного пакета.
+pub fn forged_reset(pkt: &Packet<'_>, out: &mut [u8], reverse: bool) -> Option<usize> {
+    let tcp = pkt.tcp()?;
+    let len = pkt.transport + 20;
+    let out = out.get_mut(..len)?;
+    out[..pkt.transport].copy_from_slice(&pkt.buf[..pkt.transport]);
+    // IP-заголовок с опциями или расширениями — как в оригинале.
+    let (src, dst) = if reverse {
+        (pkt.dst, pkt.src)
+    } else {
+        (pkt.src, pkt.dst)
+    };
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            out[12..16].copy_from_slice(&src.octets());
+            out[16..20].copy_from_slice(&dst.octets());
+            out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            out[8..24].copy_from_slice(&src.octets());
+            out[24..40].copy_from_slice(&dst.octets());
+            let payload_len = (len - 40) as u16;
+            out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        }
+        _ => return None,
+    }
+    let at = pkt.transport;
+    let mut ports = [0u8; 4];
+    ports.copy_from_slice(&pkt.buf[at..at + 4]);
+    if reverse {
+        // Порты меняются местами.
+        ports.swap(0, 2);
+        ports.swap(1, 3);
+    }
+    out[at..at + 4].copy_from_slice(&ports);
+    let (seq, ack) = if reverse {
+        (tcp.ack, tcp.seq)
+    } else {
+        (tcp.seq, tcp.ack)
+    };
+    out[at + 4..at + 8].copy_from_slice(&seq.to_be_bytes());
+    out[at + 8..at + 12].copy_from_slice(&ack.to_be_bytes());
+    // Заголовок TCP без опций, окно 0, без срочных данных.
+    out[at + 12] = 5 << 4;
+    out[at + 13] = if reverse { TCP_RST } else { TCP_RST | TCP_ACK };
+    out[at + 14..at + 20].fill(0);
+    if !pkt.is_ipv6() {
+        out[10..12].fill(0);
+        let header_len = (out[0] & 0x0F) as usize * 4;
+        let sum = checksum::ipv4_header(&out[..header_len])?;
+        out[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+    let sum = checksum::tcp(src, dst, &out[at..])?;
+    out[at + 16..at + 18].copy_from_slice(&sum.to_be_bytes());
+    Some(len)
 }
 
 fn rewrite_udp(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>, checksums: &mut Checksums) {

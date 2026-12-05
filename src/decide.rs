@@ -7,20 +7,32 @@
 //! только когда в потоке впервые становится известно имя хоста.
 //!
 //! Крупный запрос — ClientHello браузера около 1,8 КБ — приходит частями: по
-//! сегментам TCP или по пакетам QUIC, причём имя хоста лежит в конце. Чтобы его
+//! сегментам TCP или по пакетам QUIC, причем имя хоста лежит в конце. Чтобы его
 //! прочитать, первые части задерживаются в потоке, а когда запрос собран,
 //! цепочка воздействий исполняется один раз по всему блоку; остальные
 //! задержанные сегменты отбрасываются, если сработал разрез, иначе уходят как
 //! есть. Не дождавшись продолжения, задержанное отпускают как есть.
+//!
+//! Правки окна (`Youtube WS`) ведут поток от SYN до первых данных. Имя хоста
+//! для SYN берётся из кэша «адрес → имя» — его назвал раньше другой поток к тому
+//! же адресу, — поэтому профиль известен ещё до запроса. Первое соединение к
+//! адресу сбрасывается: `wssize-first-retry` шлёт подставные RST в обе стороны
+//! и отбрасывает ClientHello. Повторные идут с окном и множителем клиента,
+//! переписанными `wssize`, а окно пустых ACK после первых данных умножает
+//! `wssize-compensate`.
 
-use crate::config::{Action, ActionKind, PayloadKind};
+use std::net::IpAddr;
+
+use crate::config::{Action, ActionKind, Args, PayloadKind};
+use crate::desync;
 use crate::detect::FailSeries;
 use crate::flow::{
-    ADDR_LEN, Flow, FlowKey, FlowTable, HOST_MAX, Held, Hold, L7, Reassembly, Verdict,
+    ADDR_LEN, Flow, FlowKey, FlowTable, HOST_MAX, Held, Hold, L7, Peer, Reassembly, Verdict, Window,
 };
+use crate::ipcache::IpCache;
 use crate::lists::AutoList;
 use crate::packet::{L4, Packet, Tcp, http, l7, quic, tls};
-use crate::strategy::{DetectorConfig, Profile, Proto, Strategy};
+use crate::strategy::{DetectorConfig, IPCACHE_LIFETIME, Profile, Proto, Strategy};
 
 /// Сколько миллисекунд ждать продолжения задержанного запроса.
 pub const HOLD_MS: u64 = 150;
@@ -31,6 +43,18 @@ const HOLD_PACKETS_MAX: usize = 8;
 
 const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
+const TCP_ACK: u8 = 0x10;
+const TCP_FIN: u8 = 0x01;
+
+/// Подставных сбросов на адрес назначения и порт за окно бюджета — как в zapret2.
+const RESET_LIMIT: u8 = 8;
+/// Окно бюджета подставных сбросов, секунд.
+const RESET_PERIOD_S: u32 = 10;
+/// Адресов с бюджетом подставных сбросов.
+const RESET_DESTINATIONS: usize = 256;
+/// Столько секунд повторный ClientHello после сброса отбрасывается; позже
+/// воздействие отсекается.
+const RETRY_GRACE_S: u32 = 2;
 
 /// Что сделать с пакетом.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,6 +73,7 @@ pub enum Decision {
         udp: bool,
         mss: Option<u16>,
         active: u64,
+        window: WindowEdit,
     },
     /// Запрос собран из сегментов: цепочка исполняется один раз по всему
     /// блоку `request` с заголовками первого сегмента; `rest` — остальные
@@ -61,10 +86,21 @@ pub enum Decision {
         active: u64,
         request: Vec<u8>,
         rest: Vec<Held>,
+        window: WindowEdit,
     },
-    /// Заменить SYN клиента SYN с приклеенными данными (воздействие `action`
-    /// профиля); исходный SYN не отправляется.
-    Syndata { profile: usize, action: usize },
+}
+
+/// Правка окна пакета (`Youtube WS`) — то, что решающий вывел из состояния
+/// потока.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowEdit {
+    /// Окно, с которым уходят и сам пакет, и каждый пакет серии по нему.
+    pub window: Option<u16>,
+    /// Новый множитель в опции Window Scale самого пакета.
+    pub scale: Option<u8>,
+    /// Первый ClientHello сбрасывается подставными RST (`wssize-first-retry`):
+    /// пакет не отправляется, остальные воздействия на нём отменяются.
+    pub reset: bool,
 }
 
 /// Событие для журнала.
@@ -90,6 +126,15 @@ pub struct Step {
     pub failed: bool,
 }
 
+/// Бюджет подставных сбросов одного адреса назначения и порта.
+struct ResetBudget {
+    server: IpAddr,
+    port: u16,
+    /// Начало окна бюджета, секунды внутренних часов.
+    start_s: u32,
+    count: u8,
+}
+
 /// Решает по пакетам одного воркера; таблица потоков передаётся снаружи.
 pub struct Decider<'a> {
     strategy: &'a Strategy,
@@ -102,10 +147,18 @@ pub struct Decider<'a> {
     /// Буфер расшифрованного пакета QUIC и буфер его кадров CRYPTO.
     clean: [u8; quic::BUFFER_LEN],
     crypto: [u8; quic::BUFFER_LEN],
+    /// В стратегии есть правки окна (`Youtube WS`).
+    window: bool,
+    /// Кэш «адрес → имя» (`--ipcache-hostname` zapret2); ведётся только с
+    /// правками окна — им имя хоста нужно на SYN.
+    ipcache: Option<IpCache>,
+    /// Бюджеты подставных сбросов по адресам назначения.
+    resets: Vec<ResetBudget>,
 }
 
 impl<'a> Decider<'a> {
     pub fn new(strategy: &'a Strategy, autolist: Option<&'a AutoList>) -> Self {
+        let window = strategy.has_window();
         Self {
             strategy,
             autolist,
@@ -115,6 +168,10 @@ impl<'a> Decider<'a> {
             holds: 0,
             clean: [0; quic::BUFFER_LEN],
             crypto: [0; quic::BUFFER_LEN],
+            window,
+            ipcache: window
+                .then(|| IpCache::new(strategy.ipcache_lifetime.unwrap_or(IPCACHE_LIFETIME))),
+            resets: Vec::with_capacity(RESET_DESTINATIONS),
         }
     }
 
@@ -141,23 +198,65 @@ impl<'a> Decider<'a> {
             }
             return step;
         }
+        // Новый поток: имя хоста мог назвать раньше другой поток к тому же адресу.
+        let fresh = flows.get(&key).is_none();
         let (flow, evicted) = flows.get_or_insert(key, now_ms);
         if let Some(hold) = evicted {
             self.holds = self.holds.saturating_sub(1);
             step.release.extend(release_all(*hold));
         }
+        if fresh {
+            let cached = self
+                .ipcache
+                .as_ref()
+                .and_then(|cache| cache.get(key.server, now_ms));
+            if let Some(name) = cached {
+                flow.set_host(Some(name));
+                flow.host_cached = true;
+            }
+        }
         match pkt.l4 {
             L4::Tcp(tcp) => {
-                // SYN отмечает начало нумерации и может уйти с данными (`syndata`).
+                // SYN отмечает начало нумерации и сам получает цепочку профиля:
+                // правки окна и SYN с данными (`syndata`) исполняются на нём.
                 if tcp.flags & TCP_SYN != 0 {
                     flow.seq0 = tcp.seq;
-                    flow.mss = crate::desync::tcp_mss(pkt);
+                    flow.mss = desync::tcp_mss(pkt);
                     flow.packets = flow.packets.wrapping_add(1);
-                    step.action = self.syndata(flow, pkt, tcp.seq);
+                    // SYN с данными или с опцией TCP Fast Open не трогается: их
+                    // изменение ломает соединение.
+                    if !pkt.payload().is_empty() || desync::has_fastopen(pkt) {
+                        return step;
+                    }
+                    step.action = self.decide(
+                        flow,
+                        pkt,
+                        Proto::Tcp,
+                        PayloadKind::Empty,
+                        None,
+                        flow.packets,
+                        0,
+                        tcp.seq,
+                    );
                     return step;
                 }
-                // Пустой ACK оригинал не перехватывает (по умолчанию) и не считает.
+                // Пустой пакет — только с правками окна: тогда оригинал перехватывает
+                // его (`--wf-tcp-empty=1`), считает пакетом потока и проводит через
+                // цепочку. Без правок окна пустые ACK не перехватываются.
                 if pkt.payload().is_empty() {
+                    if self.window {
+                        flow.packets = flow.packets.wrapping_add(1);
+                        step.action = self.decide(
+                            flow,
+                            pkt,
+                            Proto::Tcp,
+                            PayloadKind::Empty,
+                            None,
+                            flow.packets,
+                            0,
+                            tcp.seq,
+                        );
+                    }
                     return step;
                 }
                 count_data(flow, tcp.seq);
@@ -249,6 +348,7 @@ impl<'a> Decider<'a> {
         };
         step.action = self.decide(
             flow,
+            pkt,
             Proto::Tcp,
             kind,
             request,
@@ -322,20 +422,29 @@ impl<'a> Decider<'a> {
         } else {
             PayloadKind::from_l7(l7)
         };
-        let plain = |this: &mut Self, flow: &mut Flow| {
-            this.decide(flow, Proto::Udp, kind, None, flow.packets, flow.data, 0)
+        let plain = |this: &mut Self, flow: &mut Flow, pkt: &Packet<'_>| {
+            this.decide(
+                flow,
+                pkt,
+                Proto::Udp,
+                kind,
+                None,
+                flow.packets,
+                flow.data,
+                0,
+            )
         };
         if l7 != L7::Quic {
-            step.action = plain(self, flow);
+            step.action = plain(self, flow, pkt);
             return;
         }
         let Some(len) = quic::decrypt_initial(datagram, &mut self.clean) else {
             // Не расшифрован: клиент защитил пакет неподдержёным шифром.
-            step.action = plain(self, flow);
+            step.action = plain(self, flow, pkt);
             return;
         };
         let Some(pieces) = quic::crypto_pieces(&self.clean[..len], &mut self.crypto) else {
-            step.action = plain(self, flow);
+            step.action = plain(self, flow, pkt);
             return;
         };
         if flow.reasm.active {
@@ -360,7 +469,7 @@ impl<'a> Decider<'a> {
                 | usize::from(self.crypto[2]) << 8
                 | usize::from(self.crypto[3]));
         if !(self.crypto[0] == 0x01 && pieces.ranges[0].0 == 0 && need <= quic::BUFFER_LEN) {
-            step.action = plain(self, flow);
+            step.action = plain(self, flow, pkt);
             return;
         }
 
@@ -369,6 +478,7 @@ impl<'a> Decider<'a> {
             let host = tls::handshake_sni(&self.crypto[..need]).map(|host| host.to_vec());
             step.action = self.decide(
                 flow,
+                pkt,
                 Proto::Udp,
                 kind,
                 host.as_deref(),
@@ -379,7 +489,7 @@ impl<'a> Decider<'a> {
             return;
         }
         if flow.gave_up {
-            step.action = plain(self, flow);
+            step.action = plain(self, flow, pkt);
             return;
         }
         // Первая часть ClientHello: задерживаем до остальных.
@@ -450,6 +560,10 @@ impl<'a> Decider<'a> {
     }
 
     /// Запрос собран: читаем из него имя хоста и решаем для всего блока — один раз.
+    ///
+    /// Решение принимается по первому сегменту: в zapret2 задержанные сегменты
+    /// после сборки проигрываются по порядку, и цепочка срабатывает на первом,
+    /// остальные отбрасываются.
     fn complete(&mut self, flow: &mut Flow, step: &mut Step) {
         let Some(hold) = flow.hold.take() else {
             return;
@@ -476,18 +590,22 @@ impl<'a> Decider<'a> {
             &host[..name.len()]
         });
         let reasm = flow.reasm;
-        let decision = self.decide(
-            flow,
-            proto,
-            kind,
-            name,
-            reasm.packets_at_start,
-            reasm.data_at_start,
-            reasm.seq_at_start,
-        );
         let mut packets = hold.packets.into_iter();
         let Some(first) = packets.next() else {
             return;
+        };
+        let decision = match Packet::parse(&first.bytes) {
+            Some(first) => self.decide(
+                flow,
+                &first,
+                proto,
+                kind,
+                name,
+                reasm.packets_at_start,
+                reasm.data_at_start,
+                reasm.seq_at_start,
+            ),
+            None => Decision::Pass,
         };
         // Остальные сегменты отправляются не будут, если разрез по блоку удастся.
         let rest = packets.collect();
@@ -498,6 +616,7 @@ impl<'a> Decider<'a> {
                 udp,
                 mss,
                 active,
+                window,
             } => step.release.push((
                 first,
                 Decision::Assembled {
@@ -506,6 +625,7 @@ impl<'a> Decider<'a> {
                     udp,
                     mss,
                     active,
+                    window,
                     request,
                     rest,
                 },
@@ -524,14 +644,17 @@ impl<'a> Decider<'a> {
 
     /// Подбирает профиль, если нужно, и находит воздействия, которым этот пакет
     /// разрешён: по виду нагрузки, транспорту и пределу направления запроса.
+    /// Правкам окна состояние потока сужает круг ещё и отсечениями.
     ///
     /// `request` — имя хоста из этого пакета, если в нём начинается запрос
     /// (ClientHello, запрос HTTP, Initial с ClientHello); иначе `None`. Счётчики
-    /// `packets`, `data` и номер `seq` — на момент первого сегмента запроса.
+    /// `packets`, `data` и номер `seq` — на момент первого сегмента запроса;
+    /// `pkt` — пакет, к которому относится решение.
     #[allow(clippy::too_many_arguments)]
     fn decide(
         &mut self,
         flow: &mut Flow,
+        pkt: &Packet<'_>,
         proto: Proto,
         kind: PayloadKind,
         request: Option<&[u8]>,
@@ -539,9 +662,21 @@ impl<'a> Decider<'a> {
         data: u32,
         seq: u32,
     ) -> Decision {
-        // Имя хоста запоминается с первого запроса, где его стало искать.
-        if !flow.host_known {
-            flow.set_host(request);
+        // Имя хоста запоминается с первого запроса, где его стало искать. Имя
+        // из запроса заменяет взятое из кэша адресов; с другим именем профиль
+        // подбирается заново.
+        if let Some(request) = request {
+            if flow.host() != Some(request) {
+                flow.set_host(Some(request));
+                flow.profile = None;
+            }
+            flow.host_cached = false;
+            // Имя пригодится другим потокам к тому же адресу — на их SYN.
+            if let (Some(cache), Some(key)) = (self.ipcache.as_mut(), flow.key) {
+                cache.remember(key.server, request, self.now_ms);
+            }
+        } else if !flow.host_known {
+            flow.set_host(None);
         }
         // Имя копируется на стек: дальше поток меняется, а список профилей читается.
         let had_host = flow.host().is_some();
@@ -566,8 +701,12 @@ impl<'a> Decider<'a> {
         let Some(index) = flow.profile_index() else {
             return Decision::Pass;
         };
-        let profile = &self.strategy.profiles[index as usize];
+        let Some(profile) = self.strategy.profiles.get(usize::from(index)) else {
+            return Decision::Pass;
+        };
         let mut active = 0u64;
+        // Биты правок окна в `active`.
+        let mut window_bits = 0u64;
         for (at, action) in profile.actions.iter().enumerate() {
             if action_allows(action, kind, proto)
                 && action
@@ -576,51 +715,146 @@ impl<'a> Decider<'a> {
                     .within(packets, data, seq, flow.seq0)
             {
                 active |= 1 << at;
+                window_bits |= u64::from(action.kind.is_window()) << at;
             }
         }
-        if active == 0 {
+        // Правки окна: состояние потока решает, какие из них ещё действуют на
+        // этом пакете, каким будет его окно и сбрасывается ли ClientHello.
+        let window = if self.window && proto == Proto::Tcp {
+            self.window_edit(flow, pkt, kind, &profile.actions, &mut active)
+        } else {
+            WindowEdit::default()
+        };
+        // Правкам окна нечего править, а других воздействий нет: пакет проходит.
+        if active & !window_bits == 0
+            && window.window.is_none()
+            && window.scale.is_none()
+            && !window.reset
+        {
             return Decision::Pass;
         }
         Decision::Chain {
             profile: usize::from(index),
             kind,
             udp: proto == Proto::Udp,
-            mss: flow.mss,
+            mss: flow.segment_mss(),
             active,
+            window,
         }
     }
 
-    /// SYN с данными: первый подходящий потоку профиль с воздействием `syndata`
-    /// в пределах своего предела.
-    ///
-    /// SYN с данными или с опцией TCP Fast Open не трогается: их изменение
-    /// ломает соединение.
-    fn syndata(&self, flow: &Flow, pkt: &Packet<'_>, seq: u32) -> Decision {
-        if !pkt.payload().is_empty() || crate::desync::has_fastopen(pkt) {
-            return Decision::Pass;
+    /// Правки окна (`Youtube WS`) для исходящего пакета: по состоянию потока
+    /// выключает из `active` отсечённые воздействия и собирает правку окна.
+    /// Воздействия идут по порядку цепочки, как в zapret2: умножение окна
+    /// (`wssize-compensate`) читает окно до правки (`wssize`).
+    fn window_edit(
+        &mut self,
+        flow: &mut Flow,
+        pkt: &Packet<'_>,
+        kind: PayloadKind,
+        actions: &[Action],
+        active: &mut u64,
+    ) -> WindowEdit {
+        let mut edit = WindowEdit::default();
+        for (at, action) in actions.iter().enumerate() {
+            if *active >> at & 1 == 0 {
+                continue;
+            }
+            // `None` — воздействие ждёт своего пакета и остаётся в цепочке;
+            // `Some` — действует (`true`) или отсеклось (`false`).
+            let engaged = match action.kind {
+                ActionKind::WssizeFirstRetry => self
+                    .first_retry(flow, pkt, kind)
+                    .inspect(|&reset| edit.reset |= reset),
+                ActionKind::WssizeCompensate => compensate(&mut flow.window, pkt, &mut edit),
+                ActionKind::Wssize => wssize(&action.args, &mut flow.window, pkt, &mut edit),
+                _ => continue,
+            };
+            if engaged == Some(false) {
+                *active &= !(1 << at);
+            }
         }
-        let port = flow.key.map_or(0, |key| key.server_port);
-        self.strategy
-            .profiles
-            .iter()
-            .enumerate()
-            .find_map(|(index, profile)| {
-                if !self.matches(profile, flow, port, Proto::Tcp, PayloadKind::Empty, None) {
-                    return None;
+        edit
+    }
+
+    /// `wssize-first-retry`: SYN отсекает воздействие до конца потока. Первый
+    /// ClientHello — сегмент с его началом, только с ACK, с нагрузкой и без
+    /// подписи — сбрасывается подставными RST, если известна нумерация сервера
+    /// и бюджет сбросов адреса не исчерпан. Повторный ClientHello в течение двух
+    /// секунд отбрасывается тоже; позже — отсекает воздействие.
+    fn first_retry(
+        &mut self,
+        flow: &mut Flow,
+        pkt: &Packet<'_>,
+        kind: PayloadKind,
+    ) -> Option<bool> {
+        if flow.window.retry_cut {
+            return Some(false);
+        }
+        let Some(tcp) = pkt.tcp() else {
+            return Some(false);
+        };
+        if tcp.flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN {
+            flow.window.retry_cut = true;
+            return Some(false);
+        }
+        let hello = kind == PayloadKind::TlsClientHello
+            && tcp.flags & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST) == TCP_ACK
+            && !pkt.payload().is_empty()
+            && !desync::authenticated(pkt);
+        if !hello {
+            return None;
+        }
+        let now_s = (self.now_ms / 1000) as u32;
+        if let Some(at) = flow.window.reset_at {
+            if now_s.wrapping_sub(at) >= RETRY_GRACE_S {
+                flow.window.retry_cut = true;
+                return Some(false);
+            }
+            return Some(true);
+        }
+        // Без SYN-ACK нумерация сервера неизвестна — сброс строить не из чего.
+        if flow.peer.is_none() || !self.allow_reset(flow) {
+            return None;
+        }
+        flow.window.reset_at = Some(now_s);
+        Some(true)
+    }
+
+    /// Бюджет подставных сбросов адреса назначения и порта: не больше
+    /// [`RESET_LIMIT`] за [`RESET_PERIOD_S`] секунд, не больше
+    /// [`RESET_DESTINATIONS`] адресов сразу. Имя хоста должно быть известно.
+    fn allow_reset(&mut self, flow: &Flow) -> bool {
+        let Some(key) = flow.key.filter(|_| flow.host().is_some()) else {
+            return false;
+        };
+        let now_s = (self.now_ms / 1000) as u32;
+        self.resets
+            .retain(|budget| now_s.wrapping_sub(budget.start_s) < RESET_PERIOD_S);
+        match self
+            .resets
+            .iter_mut()
+            .find(|budget| budget.server == key.server && budget.port == key.server_port)
+        {
+            Some(budget) => {
+                if budget.count >= RESET_LIMIT {
+                    return false;
                 }
-                let action = profile.actions.iter().position(|action| {
-                    action.kind == ActionKind::Syndata
-                        && action
-                            .standard
-                            .out_range
-                            .within(flow.packets, 0, seq, flow.seq0)
-                })?;
-                Some(Decision::Syndata {
-                    profile: index,
-                    action,
-                })
-            })
-            .unwrap_or(Decision::Pass)
+                budget.count += 1;
+            }
+            None => {
+                if self.resets.len() >= RESET_DESTINATIONS {
+                    return false;
+                }
+                self.resets.push(ResetBudget {
+                    server: key.server,
+                    port: key.server_port,
+                    start_s: now_s,
+                    count: 1,
+                });
+            }
+        }
+        true
     }
 
     /// Первый подошедший профиль — в порядке стратегии.
@@ -734,14 +968,24 @@ impl<'a> Decider<'a> {
         }
     }
 
-    /// Входящий пакет: RST в начале соединения и подменённый ответ HTTP — неудачи.
+    /// Входящий пакет: SYN-ACK даёт правкам окна рукопожатие сервера; RST в
+    /// начале соединения и подменённый ответ HTTP — неудачи для детектора.
     fn inbound(&mut self, flow: &mut Flow, pkt: &Packet<'_>, step: &mut Step) {
-        if !flow.watch || flow.verdict != Verdict::Open {
-            return;
-        }
         let Some(tcp) = pkt.tcp() else {
             return;
         };
+        if self.window && tcp.flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) {
+            // Рукопожатие сервера: начало его нумерации — для подставных сбросов,
+            // MSS — для предела сегмента.
+            flow.peer = Some(Peer {
+                seq0: tcp.seq,
+                mss: desync::tcp_mss(pkt),
+            });
+            self.handshake(flow, pkt, tcp);
+        }
+        if !flow.watch || flow.verdict != Verdict::Open {
+            return;
+        }
         if tcp.flags & TCP_RST != 0
             || (flow.l7 == L7::Http
                 && flow
@@ -751,6 +995,118 @@ impl<'a> Decider<'a> {
             self.fail(flow, step);
         }
     }
+
+    /// Входящая часть `wssize-compensate`: SYN-ACK, подтверждающий SYN клиента,
+    /// говорит, масштабирует ли сервер окно.
+    fn handshake(&self, flow: &mut Flow, pkt: &Packet<'_>, tcp: Tcp) {
+        let Some(profile) = flow
+            .profile_index()
+            .and_then(|index| self.strategy.profiles.get(usize::from(index)))
+        else {
+            return;
+        };
+        for action in &profile.actions {
+            // Входящий предел считается от начала нумерации сервера; SYN-ACK —
+            // первый пакет ответного направления.
+            let in_range = flow
+                .peer
+                .is_some_and(|peer| action.standard.in_range.within(1, 0, tcp.seq, peer.seq0));
+            if action.kind != ActionKind::WssizeCompensate
+                || !action_allows(action, PayloadKind::Empty, Proto::Tcp)
+                || !in_range
+            {
+                continue;
+            }
+            let state = &mut flow.window;
+            if state.multiplier.is_none()
+                || tcp.ack != state.syn_seq.wrapping_add(1)
+                || desync::authenticated(pkt)
+            {
+                return;
+            }
+            state.scaling = desync::tcp_scale(pkt).is_some_and(|shift| shift <= 14);
+        }
+    }
+}
+
+/// `wssize-compensate`: SYN с множителем окна больше единицы запоминает множитель;
+/// первый пакет с данными открывает счёт; после него окно каждого пакета, где
+/// из флагов есть только ACK, умножается, если сервер тоже масштабирует окно.
+///
+/// `None` — воздействие не отсекается; правка окна — в `edit`.
+fn compensate(state: &mut Window, pkt: &Packet<'_>, edit: &mut WindowEdit) -> Option<bool> {
+    let Some(tcp) = pkt.tcp() else {
+        return Some(false);
+    };
+    let payload = pkt.payload();
+    let signed = desync::authenticated(pkt);
+    if tcp.flags & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST) == TCP_SYN {
+        // Рукопожатие: множитель из SYN; подписанный SYN не трогается.
+        if signed {
+            return None;
+        }
+        // Состояние заводится заново, только если SYN новый или его ещё не видели.
+        match desync::tcp_scale(pkt).filter(|&shift| shift <= 14) {
+            Some(shift) if payload.is_empty() && shift > 1 => {
+                if state.multiplier.is_none() || state.syn_seq != tcp.seq {
+                    state.syn_seq = tcp.seq;
+                    state.multiplier = Some(1 << (shift - 1));
+                    state.scaling = false;
+                    state.past_cutoff = false;
+                }
+            }
+            _ => state.multiplier = None,
+        }
+        return None;
+    }
+    let multiplier = state.multiplier?;
+    if !state.past_cutoff {
+        if !payload.is_empty() && !signed {
+            state.past_cutoff = true;
+        }
+        return None;
+    }
+    if !state.scaling || signed || tcp.flags & (TCP_ACK | TCP_SYN | TCP_RST) != TCP_ACK {
+        return None;
+    }
+    // Окно умножается уже после правок предыдущих воздействий цепочки.
+    let window = u32::from(edit.window.unwrap_or(tcp.window));
+    if window == 0 || window == 65535 {
+        return None;
+    }
+    let scaled = (window * u32::from(multiplier)).min(65535);
+    if scaled != window {
+        edit.window = Some(scaled as u16);
+    }
+    None
+}
+
+/// `wssize`: окно пакета — `wsize`, множитель в опции Window Scale уменьшается
+/// до `scale`; после первого пакета с данными воздействие отсекается.
+///
+/// `None` — воздействие не отсекается; правка окна — в `edit`.
+fn wssize(
+    args: &Args,
+    state: &mut Window,
+    pkt: &Packet<'_>,
+    edit: &mut WindowEdit,
+) -> Option<bool> {
+    if state.wssize_cut {
+        return Some(false);
+    }
+    if let Some(wsize) = args.wsize {
+        edit.window = Some(wsize);
+    }
+    // Множитель лежит только в SYN и SYN-ACK и только уменьшается.
+    if let (Some(scale), Some(old)) = (args.scale, desync::tcp_scale(pkt)) {
+        if scale < old {
+            edit.scale = Some(scale);
+        }
+    }
+    if !pkt.payload().is_empty() {
+        state.wssize_cut = true;
+    }
+    Some(true)
 }
 
 /// Сегмент TCP с данными: увеличить счётчики потока и, если SYN не виден,

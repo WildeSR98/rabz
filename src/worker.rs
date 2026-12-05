@@ -11,6 +11,10 @@
 //! оригинал дальше по цепочке; разрез отправляет части и отбрасывает оригинал;
 //! `udplen` отправляет вместо оригинала датаграмму другой длины.
 //! Так раскладывает запрос zapret2.
+//!
+//! Правки окна (`Youtube WS`) решающий выражает правкой окна: окно несут и сам
+//! пакет, и вся серия по нему, а сброс первого ClientHello отправляет вместо
+//! серии подставные RST.
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
@@ -20,9 +24,9 @@ use crate::config::{
     Action, ActionKind, BATCH_MAX, Config, IpIdMode, MAX_FAKE_LEN, MAX_FAKES, MAX_OVERLAP,
     PayloadKind, Standard,
 };
-use crate::decide::{Decider, Decision, Event, Step};
+use crate::decide::{Decider, Decision, Event, Step, WindowEdit};
 use crate::desync::{self, Fooling, IpIds, MAX_SPLIT_PARTS, Rewrite, Segment};
-use crate::flow::{FlowTable, Held, L7};
+use crate::flow::{FlowKey, FlowTable, Held, L7};
 use crate::lists::AutoList;
 use crate::packet::{self, Packet};
 use crate::rng::Rng;
@@ -412,6 +416,9 @@ impl<'a> Worker<'a> {
                 Stats::add(&stats.held, 1);
             }
             sender.emit(decision, bytes, &addr[i])?;
+            if std::mem::take(&mut sender.reset_failed) {
+                mark_reset_failed(&mut hot.flows, bytes, &addr[i]);
+            }
             if step.assembled {
                 Stats::add(&stats.assembled, 1);
             }
@@ -455,9 +462,12 @@ struct Series {
     packets: Vec<Built>,
     /// Разрез удался: оригинал запроса не отправляется.
     split: bool,
-    /// Датаграмма запроса с другой длиной (`udplen`): уходит вместо оригинала
-    /// с его же заголовками.
+    /// Изменённый оригинал: датаграмма другой длины (`udplen`), правка окна.
+    /// Уходит вместо оригинала с его же заголовками.
     replaced: Option<Vec<u8>>,
+    /// Оригинал не отправляется, хотя разреза не было: SYN с данными (`syndata`)
+    /// ушёл вместо SYN клиента.
+    dropped: bool,
     /// Фейк с дурением по таймштампу без самой опции не отправлен.
     skipped: bool,
     /// Буфера не хватило на какой-то пакет серии: запрос уходит целиком.
@@ -472,6 +482,8 @@ struct Chain<'a> {
     active: u64,
     /// Собранный из сегментов запрос; `None` — запрос в самом пакете.
     request: Option<&'a [u8]>,
+    /// Правка окна (`Youtube WS`) из решения решающего.
+    window: WindowEdit,
 }
 
 /// Протокол прикладного уровня для маркеров разреза.
@@ -501,6 +513,10 @@ struct Tools<'a> {
     /// Счётчик `ip_id` — общий для всей цепочки: первый сгенерированный пакет
     /// берёт номер оригинала, каждый следующий — на единицу больше.
     ids: IpIds,
+    /// Правка окна — общая для всей серии: её окно несёт каждый пакет.
+    window: Option<u16>,
+    /// Новый множитель опции Window Scale; у пакетов без опции игнорируется.
+    scale: Option<u8>,
     rng: &'a mut Rng,
     scratch: &'a mut [u8],
     /// Буфера не хватило на какой-то пакет.
@@ -511,7 +527,7 @@ impl<'a> Tools<'a> {
     /// Собирает пакеты элемента серии: дурение, нарезка по MSS, `ip_id`.
     /// `None` — буфера не хватило.
     fn packets(&mut self, segment: &Segment<'_>, standard: &Standard) -> Option<Vec<Built>> {
-        let Some(rewrite) = desync::fooling(
+        let Some(mut rewrite) = desync::fooling(
             segment.fooling,
             standard,
             self.pkt,
@@ -521,6 +537,8 @@ impl<'a> Tools<'a> {
             // Дурение по таймштампу без опции: элемент не отправляется.
             return Some(Vec::new());
         };
+        rewrite.window = self.window;
+        rewrite.scale = self.scale;
         let mut packets = Vec::new();
         for mut piece in desync::segment(&rewrite, self.origin, self.room) {
             piece.ip_id = self.ids.assign(standard.ip_id, self.pkt, self.rng);
@@ -732,33 +750,26 @@ fn hostfakesplit(
     series.split = true;
 }
 
-/// Пакет воздействия `syndata`: SYN с приклеенными данными вместо нагрузки —
-/// с дурением и `ip_id` воздействия. `None` — данных нет, буфера не хватило или
-/// дурение по таймштампу задано без самой опции.
-fn syn_with_data(
-    action: &Action,
-    pkt: &Packet<'_>,
-    rng: &mut Rng,
-    scratch: &mut [u8],
-) -> Option<Built> {
+/// Воздействие `syndata`: SYN с приклеенными данными вместо SYN клиента —
+/// столько раз, сколько повторов у воздействия, с дурением воздействия.
+/// Действует только на SYN без нагрузки. Данные не режутся по MSS: SYN с
+/// данными должен уйти одним пакетом.
+fn syndata(action: &Action, pkt: &Packet<'_>, tools: &mut Tools<'_>, series: &mut Series) {
     if action.standard.repeats == 0 || action.args.syndata.is_empty() {
-        return None;
+        return;
     }
-    let mut tools = Tools {
-        pkt,
-        origin: 0,
-        room: usize::MAX,
-        ids: IpIds::default(),
-        rng,
-        scratch,
-        broken: false,
-    };
+    let is_syn = pkt
+        .tcp()
+        .is_some_and(|tcp| tcp.flags & 0x03 == 0x02 && pkt.payload().is_empty());
+    if !is_syn {
+        return;
+    }
     let segment = Segment {
         rewrite: Rewrite {
             payload: Some(&action.args.syndata),
             ..Rewrite::default()
         },
-        repeats: 1,
+        repeats: action.standard.repeats,
         fake: true,
         fooling: Fooling::Full,
     };
@@ -768,8 +779,13 @@ fn syn_with_data(
         ip_id: IpIdMode::Keep,
         ..action.standard.clone()
     };
-    let mut packets = tools.packets(&segment, &standard)?;
-    (packets.len() == 1).then(|| packets.pop().unwrap())
+    let room = std::mem::replace(&mut tools.room, usize::MAX);
+    let packets = tools.packets(&segment, &standard);
+    tools.room = room;
+    if let Some(mut packets) = packets.filter(|packets| packets.len() == 1) {
+        series.packets.append(&mut packets);
+        series.dropped = true;
+    }
 }
 
 /// Копия запроса воздействия `send`: полное дурение воздействия, а без своего
@@ -866,6 +882,8 @@ fn build_series(
         origin,
         room,
         ids: IpIds::default(),
+        window: chain.window.window,
+        scale: chain.window.scale,
         rng,
         scratch,
         broken: false,
@@ -919,10 +937,10 @@ fn build_series(
                     datagram = Cow::Owned(longer);
                 }
             }
-            // Правки окна — этап 4.
+            // Правки окна решающий уже учёл в `chain.window`.
             ActionKind::Wssize | ActionKind::WssizeCompensate | ActionKind::WssizeFirstRetry => {}
             // SYN с данными исполняется на самом SYN.
-            ActionKind::Syndata => {}
+            ActionKind::Syndata => syndata(action, pkt, &mut tools, &mut series),
         }
         if tools.broken {
             // Серии не будет: запрос уходит целиком, ничего не отбрасывается.
@@ -930,18 +948,26 @@ fn build_series(
             break;
         }
     }
-    if let Cow::Owned(longer) = datagram {
-        // Датаграмма другой длины — с заголовками и `ip_id` оригинала.
-        let rewritten = desync::rewrite(
-            pkt,
-            tools.scratch,
-            Rewrite {
-                payload: Some(&longer),
-                ..Rewrite::default()
-            },
-        );
+    // Изменённый оригинал — с заголовками и `ip_id` оригинала: датаграмма другой
+    // длины (`udplen`), окно и множитель окна.
+    let edit = Rewrite {
+        payload: match &datagram {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(longer) => Some(longer.as_slice()),
+        },
+        window: chain.window.window,
+        scale: chain.window.scale,
+        ..Rewrite::default()
+    };
+    let sent = edit.payload.is_some() || edit.window.is_some() || edit.scale.is_some();
+    if sent && !series.split && !series.dropped {
+        let rewritten = desync::rewrite(pkt, tools.scratch, edit);
         match rewritten {
-            Some(result) => series.replaced = Some(tools.scratch[..result.len].to_vec()),
+            // Правка ничего не изменила — идёт исходный пакет.
+            Some(result) if tools.scratch[..result.len] != pkt.buf[..] => {
+                series.replaced = Some(tools.scratch[..result.len].to_vec())
+            }
+            Some(_) => {}
             None => {
                 tools.broken = true;
                 series.split = false;
@@ -963,6 +989,9 @@ struct Sender<'a> {
     pattern: &'a mut [u8],
     /// Случайные байты для сгенерированных пакетов.
     rng: &'a mut Rng,
+    /// Подставной сброс не удался: RST в свой стек не отправился. Отправка
+    /// докладывает об этом воркеру — тот отмечает сброс неудавшимся в состоянии потока.
+    reset_failed: bool,
     send_failures: u32,
     /// Последняя отправка провалилась (учтена в счётчиках).
     last_send_failed: bool,
@@ -993,6 +1022,7 @@ impl<'a> Sender<'a> {
             scratch,
             pattern,
             rng,
+            reset_failed: false,
             send_failures: 0,
             last_send_failed: false,
         }
@@ -1082,6 +1112,7 @@ impl<'a> Sender<'a> {
                 udp,
                 mss,
                 active,
+                window,
             } => self.chain(
                 profile,
                 Chain {
@@ -1090,6 +1121,7 @@ impl<'a> Sender<'a> {
                     mss,
                     active,
                     request: None,
+                    window,
                 },
                 bytes,
                 addr,
@@ -1103,6 +1135,7 @@ impl<'a> Sender<'a> {
                 active,
                 request,
                 rest,
+                window,
             } => self.chain(
                 profile,
                 Chain {
@@ -1111,12 +1144,12 @@ impl<'a> Sender<'a> {
                     mss,
                     active,
                     request: Some(&request),
+                    window,
                 },
                 bytes,
                 addr,
                 &rest,
             ),
-            Decision::Syndata { profile, action } => self.syndata(profile, action, bytes, addr),
         }
     }
 
@@ -1144,6 +1177,14 @@ impl<'a> Sender<'a> {
         let Some(pkt) = Packet::parse(pkt_bytes) else {
             return self.pass(pkt_bytes, addr, rest);
         };
+        if chain.window.reset {
+            // Первый ClientHello сбрасывается подставными RST: остальные
+            // воздействия на нём отменены, сам пакет не отправляется.
+            if self.forged_resets(&pkt, addr)? {
+                return self.flush();
+            }
+            // RST в свой стек не отправился — сброса не было: пакет идёт по цепочке.
+        }
         let series = build_series(actions, &chain, &pkt, self.rng, self.scratch, self.pattern);
         if series.broken {
             // Буфера не хватило на какой-то пакет серии: запрос уходит целиком.
@@ -1167,8 +1208,10 @@ impl<'a> Sender<'a> {
             // Части разреза ушли: запрос и остальные сегменты собранного блока
             // не отправляются.
             Stats::add(&self.stats.splits, 1);
+        } else if series.dropped {
+            // SYN с данными ушёл вместо SYN клиента.
         } else {
-            // Датаграмма, изменённая `udplen`, уходит вместо оригинала.
+            // Изменённый оригинал — датаграмма другой длины, правка окна — уходит вместо исходного.
             self.pass(series.replaced.as_deref().unwrap_or(pkt_bytes), addr, rest)?;
         }
         self.flush()?;
@@ -1179,48 +1222,42 @@ impl<'a> Sender<'a> {
         self.pass(pkt_bytes, addr, rest)
     }
 
-    /// SYN с данными вместо исходного SYN (воздействие `syndata`): сам SYN
-    /// клиенту нужен, поэтому при любой неудаче — исходный пакет.
-    fn syndata(
-        &mut self,
-        profile: usize,
-        action_at: usize,
-        pkt_bytes: &[u8],
-        addr: &Address,
-    ) -> Result<(), Error> {
-        self.flush()?;
-        let action = self
-            .strategy
-            .profiles
-            .get(profile)
-            .and_then(|profile| profile.actions.get(action_at))
-            .filter(|action| action.kind == ActionKind::Syndata);
-        let Some(action) = action else {
-            return self.queue(pkt_bytes, addr);
+    /// Подставные сбросы первого ClientHello (`wssize-first-retry`): RST сервера —
+    /// в свой стек, как входящий пакет, затем RST+ACK — в провод. Оба без опций,
+    /// с окном 0, TTL и `ip_id` оригинала.
+    ///
+    /// `false` — сброса не было: RST в свой стек отправить не удалось. Тогда
+    /// ставится [`Self::reset_failed`], а пакет идёт по цепочке дальше.
+    fn forged_resets(&mut self, pkt: &Packet<'_>, addr: &Address) -> Result<bool, Error> {
+        let Some(len) = desync::forged_reset(pkt, self.scratch, true) else {
+            self.reset_failed = true;
+            return Ok(false);
         };
-        Stats::add(&self.stats.profile_hits[profile], 1);
-        let repeats = action.standard.repeats;
-        let sent = 'sent: {
-            let Some(pkt) = Packet::parse(pkt_bytes) else {
-                break 'sent false;
-            };
-            let Some(syn) = syn_with_data(action, &pkt, self.rng, self.scratch) else {
-                break 'sent false;
-            };
-            // Все повторы — одни и те же байты.
-            for _ in 0..repeats {
-                self.queue(&syn.0, addr)?;
-            }
-            Stats::add(&self.stats.fakes, u64::from(repeats));
-            self.flush()?;
-            !self.last_send_failed
-        };
-        if sent {
-            return Ok(());
+        let inbound = self.scratch[..len].to_vec();
+        self.send(&inbound, std::slice::from_ref(&addr.to_inbound()))?;
+        if self.last_send_failed {
+            self.reset_failed = true;
+            return Ok(false);
         }
-        Stats::add(&self.stats.errors, 1);
-        // Ядро не приняло серию или собрать её не вышло — идёт исходный SYN.
-        self.send(pkt_bytes, std::slice::from_ref(addr))
+        let Some(len) = desync::forged_reset(pkt, self.scratch, false) else {
+            return Ok(true);
+        };
+        let outbound = self.scratch[..len].to_vec();
+        self.send(&outbound, std::slice::from_ref(addr))?;
+        Stats::add(&self.stats.resets, 1);
+        Ok(true)
+    }
+}
+
+/// Отмечает в состоянии потока неудавшийся подставной сброс: `wssize-first-retry`
+/// больше не сработает в этом потоке.
+fn mark_reset_failed(flows: &mut FlowTable, bytes: &[u8], addr: &Address) {
+    let Some(pkt) = Packet::parse(bytes) else {
+        return;
+    };
+    if let Some(flow) = flows.get_mut(&FlowKey::new(&pkt, addr.is_outbound())) {
+        flow.window.retry_cut = true;
+        flow.window.reset_at = None;
     }
 }
 

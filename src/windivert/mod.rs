@@ -160,6 +160,16 @@ impl Address {
         self.flags & OUTBOUND != 0
     }
 
+    /// Адрес для подставного пакета, который отправляется в свой стек как
+    /// входящий: тот же интерфейс, направление — входящее. Так подставной RST
+    /// сервера доходит до клиента, не выходя в провод.
+    pub fn to_inbound(&self) -> Self {
+        Self {
+            flags: self.flags & !OUTBOUND,
+            ..*self
+        }
+    }
+
     /// Петлевой пакет: отправитель и получатель — эта машина.
     pub fn is_loopback(&self) -> bool {
         self.flags & LOOPBACK != 0
@@ -749,6 +759,21 @@ mod tests {
         addr.flags = IMPOSTOR | IPV6;
         assert!(addr.is_impostor() && addr.is_ipv6());
         assert!(!addr.is_loopback());
+    }
+
+    #[test]
+    fn inbound_address_keeps_the_interface_and_flips_the_direction() {
+        // Адрес подставного RST сервера: в свой стек, через тот же интерфейс.
+        let addr = Address {
+            timestamp: 0,
+            flags: OUTBOUND | IP_CHECKSUM | 1 << 8,
+            reserved2: 0,
+            data: [5, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let inbound = addr.to_inbound();
+        assert!(!inbound.is_outbound());
+        assert_eq!(inbound.flags, addr.flags & !OUTBOUND);
+        assert_eq!(inbound.data, addr.data);
     }
 
     #[test]

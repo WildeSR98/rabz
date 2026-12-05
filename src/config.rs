@@ -611,6 +611,15 @@ impl ActionKind {
         }
     }
 
+    /// Правка окна (`Youtube WS`): воздействие следит за рукопожатием и окном
+    /// потока, поэтому для него перехватываются пустые пакеты и входящие SYN-ACK.
+    pub fn is_window(self) -> bool {
+        matches!(
+            self,
+            Self::Wssize | Self::WssizeCompensate | Self::WssizeFirstRetry
+        )
+    }
+
     /// Работает только с TCP.
     pub fn tcp_only(self) -> bool {
         matches!(
@@ -718,9 +727,10 @@ pub struct Args {
     pub max: usize,
     /// …добивая узором `pattern`; пусто — нули.
     pub pattern: Vec<u8>,
-    /// `wsize` и `scale` воздействия `wssize`.
-    pub wsize: u16,
-    pub scale: u8,
+    /// `wsize` и `scale` воздействия `wssize`; `None` — аргумент не задан, и
+    /// окно (множитель) не правится.
+    pub wsize: Option<u16>,
+    pub scale: Option<u8>,
     /// MTU пути: от него зависит, влезет ли перекрытие в первый сегмент, когда
     /// MSS соединения неизвестен.
     pub mtu: usize,
@@ -744,8 +754,8 @@ impl Default for Args {
             min: 0,
             max: 0,
             pattern: Vec::new(),
-            wsize: 1,
-            scale: 0,
+            wsize: None,
+            scale: None,
             mtu: 1500,
         }
     }
@@ -858,7 +868,9 @@ impl Action {
                 args.increment
             )));
         }
-        if self.kind == ActionKind::Wssize && (args.wsize == 0 || args.scale > 14) {
+        if self.kind == ActionKind::Wssize
+            && (args.wsize == Some(0) || args.scale.is_some_and(|scale| scale > 14))
+        {
             return Err(at(
                 "окно должно быть от 1, множитель окна — от 0 до 14".to_owned()
             ));
@@ -887,6 +899,14 @@ pub struct Capture {
     pub syn: bool,
     /// Перехватывать входящие RST и ответы HTTP с редиректом — для детектора.
     pub inbound: bool,
+    /// Перехватывать все исходящие пакеты TCP на портах стратегии, включая
+    /// пустые ACK, FIN и RST (признак `--wf-tcp-empty=1` zapret2): правки окна
+    /// действуют на пустых пакетах, а предел по пакетам считает их.
+    pub empty: bool,
+    /// Перехватывать входящие SYN-ACK и RST на портах стратегии TCP: правкам
+    /// окна нужно рукопожатие сервера — начало его нумерации, MSS и множитель
+    /// окна.
+    pub synack: bool,
 }
 
 impl Capture {
@@ -1161,8 +1181,8 @@ mod tests {
             tuned(ActionKind::Hostfakesplit, |a| {
                 a.args.host = Some("имя".to_owned())
             }),
-            tuned(ActionKind::Wssize, |a| a.args.wsize = 0),
-            tuned(ActionKind::Wssize, |a| a.args.scale = 15),
+            tuned(ActionKind::Wssize, |a| a.args.wsize = Some(0)),
+            tuned(ActionKind::Wssize, |a| a.args.scale = Some(15)),
             tuned(ActionKind::Udplen, |a| a.args.increment = 1501),
         ];
         for a in &cases {

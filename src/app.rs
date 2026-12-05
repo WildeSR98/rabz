@@ -251,8 +251,14 @@ pub fn report(
         ));
     }
     output.line(format!(
-        "Всего: исходящих {} пакетов, входящих {}, пачек {}, отправлено {}, фейков {}, разрезов {}",
-        totals.recv, totals.inbound, totals.batches, totals.sent, totals.fakes, totals.splits
+        "Всего: исходящих {} пакетов, входящих {}, пачек {}, отправлено {}, фейков {}, разрезов {}, подставных сбросов {}",
+        totals.recv,
+        totals.inbound,
+        totals.batches,
+        totals.sent,
+        totals.fakes,
+        totals.splits,
+        totals.resets
     ));
     output.line(format!(
         "Сборка из частей: задержано {}, собрано {}, отпущено без сборки {}",

@@ -934,7 +934,7 @@ scale = 1
     let tcp = &profiles[1].actions;
     assert_eq!(tcp[0].kind, ActionKind::WssizeCompensate);
     assert_eq!(tcp[1].standard.repeats, 1);
-    assert_eq!((tcp[1].args.wsize, tcp[1].args.scale), (1, 1));
+    assert_eq!((tcp[1].args.wsize, tcp[1].args.scale), (Some(1), Some(1)));
     // `known` — всё, кроме «неизвестно» и пустых пакетов.
     let known = Strategy::parse(
                     "[[profile]]\nproto = \"udp\"\n[[profile.desync]]\naction = \"fake\"\nblob = \"0x00\"\npayload = \"known\"\n",

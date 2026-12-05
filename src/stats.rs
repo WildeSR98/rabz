@@ -12,7 +12,7 @@ pub struct Stats {
     pub batches: AtomicU64,
     /// Принятые исходящие пакеты.
     pub recv: AtomicU64,
-    /// Принятые входящие пакеты (для детектора).
+    /// Принятые входящие пакеты: для детектора и правок окна.
     pub inbound: AtomicU64,
     /// Отправленные пакеты, включая фейки и части разреза.
     pub sent: AtomicU64,
@@ -20,6 +20,8 @@ pub struct Stats {
     pub fakes: AtomicU64,
     /// Разрезанные TCP-сегменты.
     pub splits: AtomicU64,
+    /// Подставные сбросы первого ClientHello (`wssize-first-retry`).
+    pub resets: AtomicU64,
     /// Потерянные пакеты: не отправлены обратно в ядро.
     pub dropped: AtomicU64,
     /// Ошибки вызовов WinDivert.
@@ -52,6 +54,7 @@ impl Stats {
             sent: AtomicU64::new(0),
             fakes: AtomicU64::new(0),
             splits: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             fakes_skipped: AtomicU64::new(0),
@@ -79,6 +82,7 @@ impl Stats {
             sent: load(&self.sent),
             fakes: load(&self.fakes),
             splits: load(&self.splits),
+            resets: load(&self.resets),
             dropped: load(&self.dropped),
             errors: load(&self.errors),
             fakes_skipped: load(&self.fakes_skipped),
@@ -101,6 +105,7 @@ pub struct StatsSnapshot {
     pub sent: u64,
     pub fakes: u64,
     pub splits: u64,
+    pub resets: u64,
     pub dropped: u64,
     pub errors: u64,
     pub fakes_skipped: u64,
@@ -123,6 +128,7 @@ impl StatsSnapshot {
             sent: self.sent + other.sent,
             fakes: self.fakes + other.fakes,
             splits: self.splits + other.splits,
+            resets: self.resets + other.resets,
             dropped: self.dropped + other.dropped,
             errors: self.errors + other.errors,
             fakes_skipped: self.fakes_skipped + other.fakes_skipped,
@@ -153,6 +159,7 @@ impl StatsSnapshot {
             sent: self.sent.saturating_sub(before.sent),
             fakes: self.fakes.saturating_sub(before.fakes),
             splits: self.splits.saturating_sub(before.splits),
+            resets: self.resets.saturating_sub(before.resets),
             dropped: self.dropped.saturating_sub(before.dropped),
             errors: self.errors.saturating_sub(before.errors),
             fakes_skipped: self.fakes_skipped.saturating_sub(before.fakes_skipped),

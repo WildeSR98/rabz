@@ -1,0 +1,550 @@
+# Youtube WS, режим «ws-fake»: подставной сброс первого соединения, 5 фейков и разрез на 3 части
+# Снимок оригинала: сборка zapret-discord-youtube 2.0.0, winws2.exe v1.0.7, гость стенда.
+# Источник: ws-ws-fake/01-gvcurl.pcapng (порт 49843) и 02-gvcurl.pcapng (порт 49844)
+# [[flow]] — соединение; [[flow.stream]] — обмен: [flow.stream.in] — пакет, который приходит
+# в движок, [[flow.stream.out]] — что движок должно отправить: to = "wire" — в провод,
+# "stack" — в свой стек. seq и ack относительно ISN клиента + 1 и ISN сервера + 1, время —
+# от первого пакета. Out-пакет с same = true несёт нагрузку входного пакета, с same = N —
+# нагрузку N-го out-пакета того же обмена; без ip_id — пакет серии (ip_id=zero).
+# Окно клиента до правок в проводе не видно: взято 255 (SYN — 65535, множитель 8) — как в первом
+# соединении, где правки ещё не действовали; умноженное окно делится на 128.
+# ClientHello первого соединения в провод не попал (сброшен): взят из второго, собранного из частей разреза.
+# RST в свой стек в проводе не виден: построен по dis_reverse (адреса, порты и seq/ack меняются местами).
+# Сделано stand/wire/youtube_ws.py; править руками не нужно — снять захват и прогнать заново.
+name = "ws-fake"
+[[profile]]
+name = "GooglevideoWS"
+proto = "tcp"
+ports = [443]
+hostlist-domains = ["googlevideo.com"]
+[[profile.desync]]
+action = "wssize-first-retry"
+in-range = "-s1"
+[[profile.desync]]
+action = "wssize-compensate"
+in-range = "-s1"
+[[profile.desync]]
+action = "wssize"
+wsize = 1
+scale = 1
+[[profile.desync]]
+action = "fake"
+blob = "0x00000000"
+repeats = 5
+tcp-seq = -10000
+tcp-ack = -66000
+ip-id = "zero"
+payload = "tls_client_hello"
+[[profile.desync]]
+action = "multidisorder"
+split-pos = ["1", "midsld"]
+ip-id = "zero"
+payload = "tls_client_hello"
+
+[wire]
+client = "192.168.0.173"
+server = "212.188.37.15"
+
+[[flow]]
+sport = 49843
+client_isn = 3438198334
+server_isn = 3417026775
+
+[[flow.stream]]
+at = 0
+
+[flow.stream.in]
+dir = "out"
+flags = "S"
+seq = -1
+win = 65535
+options = "MSS NOP WS SACKP TS"
+mss = 1460
+ws = 8
+ts = [7278019, 0]
+ttl = 128
+ip_id = 64090
+
+[[flow.stream.out]]
+to = "wire"
+flags = "S"
+seq = -1
+win = 65535
+options = "MSS NOP WS SACKP TS"
+mss = 1460
+ws = 8
+ts = [7278019, 0]
+ttl = 128
+ip_id = 64090
+
+[[flow.stream]]
+at = 0
+
+[flow.stream.in]
+dir = "in"
+flags = "SA"
+seq = -1
+ack = 0
+win = 65535
+options = "MSS SACKP TS NOP WS"
+mss = 1412
+ws = 8
+ts = [566531874, 7278019]
+ttl = 121
+ip_id = 0
+
+[[flow.stream]]
+at = 0
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 0
+ack = 0
+win = 255
+options = "NOP NOP TS"
+ts = [7278028, 566531874]
+ttl = 128
+ip_id = 64091
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 0
+ack = 0
+win = 255
+options = "NOP NOP TS"
+ts = [7278028, 566531874]
+ttl = 128
+ip_id = 64091
+
+[[flow.stream]]
+at = 1
+
+[flow.stream.in]
+dir = "out"
+flags = "AP"
+seq = 0
+ack = 0
+win = 255
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+ip_id = 64092
+payload = "16030101dd010001d90303c842f4b183216b260c4f55e3424792d35bc90d4ceea582b8a50b4053f75951672080195173ef086a40b3e6200a447432af0f3ff29a9eb202f77f90ba5ad85978cb002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f010001680000002a00280000257272342d2d2d736e2d6a76686e7535672d633335642e676f6f676c65766964656f2e636f6d000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d00200ffd6d62bcbf57cda682109dd542d4b6f5f1a2c27ff1828781cb12e6e5234b6c00170041048d08ec8c0ea7853f961f5d3508af923b91e9ef7a41eaf0b78beda7c17eab38b594a3355be906e6fd2d876fb5efcbb8cb10dc15f3c477850c22d07a18a9cab9a10018006104e079f5dc3aa5ff5cff8407c8ab42029878a71c45657f25bc20a1f54870eb66f0a587a135c211a158eac13eb7444e70dac650009764e144dbd7f95f25a549b9da97bfb15fb4db8b1f7e395c33366757c8e20e50b4ad255dca875784a01f4be89d0031000000170000ff01000100002d00020101"
+
+[[flow.stream.out]]
+to = "stack"
+flags = "R"
+seq = 0
+win = 0
+ttl = 128
+ip_id = 64092
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AR"
+seq = 0
+ack = 0
+win = 0
+ttl = 128
+ip_id = 64092
+
+[[flow]]
+sport = 49844
+client_isn = 2932540388
+server_isn = 3453812275
+
+[[flow.stream]]
+at = 211
+
+[flow.stream.in]
+dir = "out"
+flags = "S"
+seq = -1
+win = 65535
+options = "MSS NOP WS SACKP TS"
+mss = 1460
+ws = 8
+ts = [7280132, 0]
+ttl = 128
+ip_id = 64093
+
+[[flow.stream.out]]
+to = "wire"
+flags = "S"
+seq = -1
+win = 1
+options = "MSS NOP WS SACKP TS"
+mss = 1460
+ws = 1
+ts = [7280132, 0]
+ttl = 128
+ip_id = 64093
+
+[[flow.stream]]
+at = 212
+
+[flow.stream.in]
+dir = "in"
+flags = "SA"
+seq = -1
+ack = 0
+win = 65535
+options = "MSS SACKP TS NOP WS"
+mss = 1412
+ws = 8
+ts = [4187064875, 7280132]
+ttl = 121
+ip_id = 0
+
+[[flow.stream]]
+at = 213
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 0
+ack = 0
+win = 255
+options = "NOP NOP TS"
+ts = [7280148, 4187064875]
+ttl = 128
+ip_id = 64094
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 0
+ack = 0
+win = 1
+options = "NOP NOP TS"
+ts = [7280148, 4187064875]
+ttl = 128
+ip_id = 64094
+
+[[flow.stream]]
+at = 214
+
+[flow.stream.in]
+dir = "out"
+flags = "AP"
+seq = 0
+ack = 0
+win = 255
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+ip_id = 64103
+payload = "16030101dd010001d90303c842f4b183216b260c4f55e3424792d35bc90d4ceea582b8a50b4053f75951672080195173ef086a40b3e6200a447432af0f3ff29a9eb202f77f90ba5ad85978cb002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f010001680000002a00280000257272342d2d2d736e2d6a76686e7535672d633335642e676f6f676c65766964656f2e636f6d000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d00200ffd6d62bcbf57cda682109dd542d4b6f5f1a2c27ff1828781cb12e6e5234b6c00170041048d08ec8c0ea7853f961f5d3508af923b91e9ef7a41eaf0b78beda7c17eab38b594a3355be906e6fd2d876fb5efcbb8cb10dc15f3c477850c22d07a18a9cab9a10018006104e079f5dc3aa5ff5cff8407c8ab42029878a71c45657f25bc20a1f54870eb66f0a587a135c211a158eac13eb7444e70dac650009764e144dbd7f95f25a549b9da97bfb15fb4db8b1f7e395c33366757c8e20e50b4ad255dca875784a01f4be89d0031000000170000ff01000100002d00020101"
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = -10000
+ack = -66000
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+payload = "00000000"
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = -10000
+ack = -66000
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+same = 0
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = -10000
+ack = -66000
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+same = 0
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = -10000
+ack = -66000
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+same = 0
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = -10000
+ack = -66000
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+same = 0
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = 158
+ack = 0
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+payload = "65766964656f2e636f6d000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d00200ffd6d62bcbf57cda682109dd542d4b6f5f1a2c27ff1828781cb12e6e5234b6c00170041048d08ec8c0ea7853f961f5d3508af923b91e9ef7a41eaf0b78beda7c17eab38b594a3355be906e6fd2d876fb5efcbb8cb10dc15f3c477850c22d07a18a9cab9a10018006104e079f5dc3aa5ff5cff8407c8ab42029878a71c45657f25bc20a1f54870eb66f0a587a135c211a158eac13eb7444e70dac650009764e144dbd7f95f25a549b9da97bfb15fb4db8b1f7e395c33366757c8e20e50b4ad255dca875784a01f4be89d0031000000170000ff01000100002d00020101"
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = 1
+ack = 0
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+payload = "030101dd010001d90303c842f4b183216b260c4f55e3424792d35bc90d4ceea582b8a50b4053f75951672080195173ef086a40b3e6200a447432af0f3ff29a9eb202f77f90ba5ad85978cb002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f010001680000002a00280000257272342d2d2d736e2d6a76686e7535672d633335642e676f6f676c"
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = 0
+ack = 0
+win = 1
+options = "NOP NOP TS"
+ts = [7280152, 4187064875]
+ttl = 128
+payload = "16"
+
+[[flow.stream]]
+at = 241
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 2
+win = 255
+options = "NOP NOP TS"
+ts = [7280435, 4187065117]
+ttl = 128
+ip_id = 64104
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 2
+win = 32640
+options = "NOP NOP TS"
+ts = [7280435, 4187065117]
+ttl = 128
+ip_id = 64104
+
+[[flow.stream]]
+at = 242
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 900
+win = 252
+options = "NOP NOP TS"
+ts = [7280443, 4187065174]
+ttl = 128
+ip_id = 64105
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 900
+win = 32256
+options = "NOP NOP TS"
+ts = [7280443, 4187065174]
+ttl = 128
+ip_id = 64105
+
+[[flow.stream]]
+at = 242
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 972
+win = 252
+options = "NOP NOP TS"
+ts = [7280445, 4187065176]
+ttl = 128
+ip_id = 64106
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 972
+win = 32256
+options = "NOP NOP TS"
+ts = [7280445, 4187065176]
+ttl = 128
+ip_id = 64106
+
+[[flow.stream]]
+at = 243
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 2736
+win = 255
+options = "NOP NOP TS"
+ts = [7280450, 4187065177]
+ttl = 128
+ip_id = 64107
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 2736
+win = 32640
+options = "NOP NOP TS"
+ts = [7280450, 4187065177]
+ttl = 128
+ip_id = 64107
+
+[[flow.stream]]
+at = 243
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 2880
+win = 255
+options = "NOP NOP TS"
+ts = [7280455, 4187065186]
+ttl = 128
+ip_id = 64108
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 2880
+win = 32640
+options = "NOP NOP TS"
+ts = [7280455, 4187065186]
+ttl = 128
+ip_id = 64108
+
+[[flow.stream]]
+at = 244
+
+[flow.stream.in]
+dir = "out"
+flags = "A"
+seq = 482
+ack = 4502
+win = 255
+options = "NOP NOP TS"
+ts = [7280461, 4187065191]
+ttl = 128
+ip_id = 64109
+
+[[flow.stream.out]]
+to = "wire"
+flags = "A"
+seq = 482
+ack = 4502
+win = 32640
+options = "NOP NOP TS"
+ts = [7280461, 4187065191]
+ttl = 128
+ip_id = 64109
+
+[[flow.stream]]
+at = 3245
+
+[flow.stream.in]
+dir = "out"
+flags = "AP"
+seq = 482
+ack = 4502
+win = 255
+options = "NOP NOP TS"
+ts = [7310472, 4187065191]
+ttl = 128
+ip_id = 64110
+payload = "1703030013d38a353598a7d41c4b7a7c271ee6c3e054bb24"
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AP"
+seq = 482
+ack = 4502
+win = 32640
+options = "NOP NOP TS"
+ts = [7310472, 4187065191]
+ttl = 128
+ip_id = 64110
+same = true
+
+[[flow.stream]]
+at = 3245
+
+[flow.stream.in]
+dir = "out"
+flags = "AF"
+seq = 506
+ack = 4502
+win = 255
+options = "NOP NOP TS"
+ts = [7310472, 4187065191]
+ttl = 128
+ip_id = 64111
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AF"
+seq = 506
+ack = 4502
+win = 32640
+options = "NOP NOP TS"
+ts = [7310472, 4187065191]
+ttl = 128
+ip_id = 64111
+
+[[flow.stream]]
+at = 3246
+
+[flow.stream.in]
+dir = "out"
+flags = "AR"
+seq = 507
+ack = 4526
+win = 0
+ttl = 128
+ip_id = 64112
+
+[[flow.stream.out]]
+to = "wire"
+flags = "AR"
+seq = 507
+ack = 4526
+win = 0
+ttl = 128
+ip_id = 64112

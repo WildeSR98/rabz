@@ -25,6 +25,30 @@ fn run(
     series_of(actions, kind, udp, bytes, request, None, u64::MAX)
 }
 
+/// Серия по исходящему пакету TCP с правкой окна из решения: вид нагрузки,
+/// маска воздействий и сама правка.
+fn series_window(
+    actions: &[Action],
+    kind: PayloadKind,
+    bytes: &[u8],
+    active: u64,
+    window: WindowEdit,
+) -> Series {
+    let pkt = Packet::parse(bytes).unwrap();
+    let chain = Chain {
+        kind,
+        udp: false,
+        mss: None,
+        active,
+        request: None,
+        window,
+    };
+    let mut rng = Rng::new(5);
+    let mut scratch = [0u8; 4096];
+    let mut pattern = [0u8; crate::decide::ASSEMBLY_MAX];
+    build_series(actions, &chain, &pkt, &mut rng, &mut scratch, &mut pattern)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn series_of(
     actions: &[Action],
@@ -42,6 +66,7 @@ fn series_of(
         mss,
         active,
         request,
+        window: WindowEdit::default(),
     };
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 4096];
@@ -724,6 +749,7 @@ fn a_small_buffer_breaks_the_series_instead_of_truncating_it() {
         mss: None,
         active: u64::MAX,
         request: None,
+        window: WindowEdit::default(),
     };
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 16];
@@ -894,4 +920,265 @@ fn actions_after_udplen_see_the_lengthened_datagram() {
         series.replaced.as_deref().map(|bytes| bytes.len()),
         Some(1232 + 28)
     );
+}
+
+// --- Правки окна (`Youtube WS`) ----------------------------------------------
+
+const FLAG_RST: u8 = 0x04;
+const FLAG_ACK: u8 = 0x10;
+
+/// SYN клиента: окно 65535, MSS 1460, NOP, множитель 8, SACK permitted, Timestamps.
+fn syn_bytes() -> Vec<u8> {
+    testutil::tcp_ipv4_options(
+        CLIENT,
+        SERVER,
+        51_000,
+        443,
+        1000,
+        0,
+        0x02,
+        65535,
+        &testutil::syn_options(1460, 8, 7_200_887, 0),
+        &[],
+    )
+}
+
+fn windows(series: &Series) -> Vec<u16> {
+    series
+        .packets
+        .iter()
+        .map(|built| Packet::parse(&built.0).unwrap().tcp().unwrap().window)
+        .collect()
+}
+
+#[test]
+fn window_edit_goes_to_the_original_and_the_whole_series() {
+    // Правка окна из решения: окно несут и фейки, и сам пакет; нагрузка на месте.
+    let blob = testutil::client_hello("www.google.com", 0);
+    let fake = action(ActionKind::Fake, |a| {
+        a.args.blobs = vec![blob];
+        a.standard.repeats = 2;
+    });
+    let hello = testutil::client_hello("www.youtube.com", 0);
+    let bytes = testutil::tcp_ipv4_with_timestamp(
+        CLIENT, SERVER, 51_000, 443, 7, 70_160_968, 0, true, &hello,
+    );
+    let edit = WindowEdit {
+        window: Some(32_640),
+        scale: None,
+        reset: false,
+    };
+    let series = series_window(
+        std::slice::from_ref(&fake),
+        PayloadKind::TlsClientHello,
+        &bytes,
+        u64::MAX,
+        edit,
+    );
+    assert!(!series.split && !series.broken && !series.dropped);
+    assert_eq!(windows(&series), [32_640]);
+    assert_eq!(counts(&series), [(2, true)]);
+    let replaced = series.replaced.as_deref().unwrap();
+    let pkt = Packet::parse(replaced).unwrap();
+    assert_eq!(pkt.tcp().unwrap().window, 32_640);
+    assert_eq!(pkt.payload(), &hello[..]);
+    assert!(testutil::checksums_valid(replaced));
+    // Без правки окна оригинал не переписывается.
+    let series = series_window(
+        std::slice::from_ref(&fake),
+        PayloadKind::TlsClientHello,
+        &bytes,
+        u64::MAX,
+        WindowEdit::default(),
+    );
+    assert!(series.replaced.is_none());
+}
+
+#[test]
+fn syn_gets_the_window_and_a_smaller_scale_factor() {
+    // SYN с правкой окна: окно 65535 → 1, множитель 8 → 1; остальные опции на местах.
+    let syn = syn_bytes();
+    let series = series_window(
+        &[],
+        PayloadKind::Empty,
+        &syn,
+        0,
+        WindowEdit {
+            window: Some(1),
+            scale: Some(1),
+            reset: false,
+        },
+    );
+    assert!(series.packets.is_empty() && !series.dropped);
+    let replaced = series.replaced.as_deref().unwrap();
+    let pkt = Packet::parse(replaced).unwrap();
+    assert_eq!(replaced.len(), syn.len());
+    assert_eq!(pkt.tcp().unwrap().window, 1);
+    assert_eq!(desync::tcp_scale(&pkt), Some(1));
+    assert_eq!(desync::tcp_mss(&pkt), Some(1460));
+    assert_eq!(desync::tcp_tsval(&pkt), Some(7_200_887));
+    // Отличие от оригинала — окно (байты 34–35), сумма TCP (36–37) и значение
+    // множителя (47: MSS, NOP, затем опция Window Scale).
+    let differ: Vec<usize> = (0..syn.len())
+        .filter(|&at| syn[at] != replaced[at])
+        .collect();
+    assert!(
+        differ.iter().all(|&at| matches!(at, 34..=37 | 47)),
+        "{differ:?}"
+    );
+    assert!(differ.contains(&47), "множитель переписан");
+    assert!(testutil::checksums_valid(replaced));
+    // Множитель только уменьшается; без опции Window Scale его правка ничего не меняет.
+    let series = series_window(
+        &[],
+        PayloadKind::Empty,
+        &syn,
+        0,
+        WindowEdit {
+            window: None,
+            scale: Some(14),
+            reset: false,
+        },
+    );
+    assert!(series.replaced.is_none());
+    let data = tls_packet(&testutil::client_hello("www.youtube.com", 0), 7);
+    let series = series_window(
+        &[],
+        PayloadKind::TlsClientHello,
+        &data,
+        0,
+        WindowEdit {
+            window: None,
+            scale: Some(1),
+            reset: false,
+        },
+    );
+    assert!(series.replaced.is_none());
+}
+
+#[test]
+fn split_parts_carry_the_edited_window() {
+    // Как в захвате ws-disorder: части разреза идут с окном 1, оригинал отброшен.
+    let split = action(ActionKind::Multidisorder, |a| {
+        a.args.positions = vec![SplitPos::after(2), SplitPos::after(5)];
+    });
+    let bytes = tls_packet(&testutil::client_hello("www.youtube.com", 0), 7);
+    let series = series_window(
+        &[split],
+        PayloadKind::TlsClientHello,
+        &bytes,
+        u64::MAX,
+        WindowEdit {
+            window: Some(1),
+            scale: None,
+            reset: false,
+        },
+    );
+    assert!(series.split);
+    assert_eq!(seqs(&series), [12, 9, 7]);
+    assert_eq!(windows(&series), [1, 1, 1]);
+    assert!(series.replaced.is_none());
+}
+
+#[test]
+fn syndata_in_the_chain_replaces_the_syn() {
+    // SYN с данными: уходит вместо SYN клиента столько раз, сколько повторов у
+    // воздействия, с `ip_id` оригинала; сам SYN не отправляется.
+    let syndata = action(ActionKind::Syndata, |a| a.standard.repeats = 3);
+    let syn = syn_bytes();
+    let series = series_window(
+        std::slice::from_ref(&syndata),
+        PayloadKind::Empty,
+        &syn,
+        u64::MAX,
+        WindowEdit::default(),
+    );
+    assert!(series.dropped && !series.split);
+    assert!(series.replaced.is_none());
+    assert_eq!(counts(&series), [(3, true)]);
+    let pkt = Packet::parse(&series.packets[0].0).unwrap();
+    assert_eq!(pkt.tcp().unwrap().flags, 0x02);
+    assert_eq!(pkt.payload(), &[0u8; 16]);
+    assert_eq!(ip_ids(&series), [0x1234]);
+    // Не SYN — воздействия нет; правка окна достаётся и SYN с данными.
+    let ack = testutil::tcp_ipv4_flags(CLIENT, SERVER, 51_000, 443, 1001, 5, 0x10, &[]);
+    let series = series_window(
+        std::slice::from_ref(&syndata),
+        PayloadKind::Empty,
+        &ack,
+        u64::MAX,
+        WindowEdit::default(),
+    );
+    assert!(!series.dropped && series.packets.is_empty());
+    let series = series_window(
+        std::slice::from_ref(&syndata),
+        PayloadKind::Empty,
+        &syn,
+        u64::MAX,
+        WindowEdit {
+            window: Some(1),
+            scale: Some(1),
+            reset: false,
+        },
+    );
+    let pkt = Packet::parse(&series.packets[0].0).unwrap();
+    assert_eq!(pkt.tcp().unwrap().window, 1);
+    assert_eq!(desync::tcp_scale(&pkt), Some(1));
+}
+
+#[test]
+fn forged_resets_reverse_the_hello_and_keep_its_ttl_and_id() {
+    // Подставные сбросы: заголовки без опций и нагрузки, окно 0, TTL и `ip_id` оригинала.
+    let hello = testutil::client_hello("www.youtube.com", 0);
+    let bytes = testutil::tcp_ipv4_with_timestamp(
+        CLIENT,
+        SERVER,
+        51_000,
+        443,
+        7,
+        70_160_968,
+        284_648_066,
+        true,
+        &hello,
+    );
+    let pkt = Packet::parse(&bytes).unwrap();
+    let tcp = pkt.tcp().unwrap();
+    let mut out = [0u8; 64];
+
+    // RST сервера — в свой стек: адреса, порты и номера меняются местами.
+    let len = desync::forged_reset(&pkt, &mut out, true).unwrap();
+    assert_eq!(len, 40);
+    let reset = Packet::parse(&out[..len]).unwrap();
+    assert_eq!((reset.src, reset.dst), (pkt.dst, pkt.src));
+    let reversed = reset.tcp().unwrap();
+    let ports = |bytes: &[u8]| {
+        (
+            u16::from_be_bytes([bytes[20], bytes[21]]),
+            u16::from_be_bytes([bytes[22], bytes[23]]),
+        )
+    };
+    assert_eq!(ports(&out), (443, 51_000));
+    assert_eq!((reversed.seq, reversed.ack), (tcp.ack, tcp.seq));
+    assert_eq!(reversed.flags, FLAG_RST);
+    assert_eq!(reversed.window, 0);
+    assert_eq!(reversed.header_len, 20);
+    assert!(reset.payload().is_empty());
+    assert_eq!(out[8], bytes[8], "TTL");
+    assert_eq!(out[4..6], bytes[4..6], "ip_id");
+    assert!(testutil::checksums_valid(&out[..len]));
+
+    // RST+ACK — в провод: адреса, порты и номера как у оригинала.
+    let len = desync::forged_reset(&pkt, &mut out, false).unwrap();
+    let reset = Packet::parse(&out[..len]).unwrap();
+    assert_eq!((reset.src, reset.dst), (pkt.src, pkt.dst));
+    let straight = reset.tcp().unwrap();
+    assert_eq!(ports(&out), (51_000, 443));
+    assert_eq!((straight.seq, straight.ack), (tcp.seq, tcp.ack));
+    assert_eq!(straight.flags, FLAG_RST | FLAG_ACK);
+    assert_eq!(straight.window, 0);
+    assert!(reset.payload().is_empty());
+    assert!(testutil::checksums_valid(&out[..len]));
+
+    // Буфера не хватило — сброса нет.
+    assert_eq!(desync::forged_reset(&pkt, &mut [], false), None);
 }

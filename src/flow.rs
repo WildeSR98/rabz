@@ -143,6 +143,38 @@ pub struct Reassembly {
     pub seq_at_start: u32,
 }
 
+/// Рукопожатие сервера — из входящего SYN-ACK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    /// Начальный номер последовательности сервера.
+    pub seq0: u32,
+    /// MSS, названный сервером; `None` — SYN-ACK не виден.
+    pub mss: Option<u16>,
+}
+
+/// Состояние правок окна (`Youtube WS`) — по воздействиям `wssize*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Window {
+    /// `wssize-first-retry`: SYN потока этим воздействием уже виден, сброс не
+    /// удался или повторный ClientHello пришёл позже двух секунд — воздействие
+    /// отсечено в обе стороны.
+    pub retry_cut: bool,
+    /// Когда отправлены подставные RST (секунды внутренних часов). Повторный
+    /// ClientHello в течение двух секунд отбрасывается; позже — отсекает
+    /// воздействие.
+    pub reset_at: Option<u32>,
+    /// `wssize-compensate`: SYN клиента с множителем окна больше единицы. С ним
+    /// запоминаются начальный номер последовательности клиента и множитель.
+    pub syn_seq: u32,
+    pub multiplier: Option<u16>,
+    /// Сервер тоже масштабирует окно (SYN-ACK с опцией Window Scale).
+    pub scaling: bool,
+    /// Первый пакет с данными прошёл — окно следующих пакетов умножается.
+    pub past_cutoff: bool,
+    /// `wssize`: отсечён после первого пакета с данными.
+    pub wssize_cut: bool,
+}
+
 /// Состояние одного потока.
 #[derive(Debug)]
 pub struct Flow {
@@ -153,6 +185,8 @@ pub struct Flow {
     /// Опознан ли протокол (первый сегмент TCP уже классифицирован).
     pub classified: bool,
     pub host_known: bool,
+    /// Имя хоста взято из кэша адресов; имя из запроса потока заменяет его.
+    pub host_cached: bool,
     pub host_len: u8,
     pub host: [u8; HOST_MAX],
     /// Привязанный профиль или «профиль не найден»; `None` — поиск ещё не шёл.
@@ -162,8 +196,11 @@ pub struct Flow {
     pub data: u32,
     /// Начальный номер последовательности: относительный номер первого байта данных — 1.
     pub seq0: u32,
-    /// MSS из SYN потока — предел нагрузки сегмента; `None`, если SYN не виделся.
+    /// MSS из SYN клиента — предел нагрузки сегмента; `None`, если SYN не виделся.
     pub mss: Option<u16>,
+    /// Рукопожатие сервера — SYN-ACK; `None`, если он не перехватывался.
+    pub peer: Option<Peer>,
+    pub window: Window,
     /// Первый запрос потока: диапазон номеров последовательности.
     pub req_seq: u32,
     pub req_end: u32,
@@ -193,6 +230,7 @@ impl Default for Flow {
             l7: L7::Unknown,
             classified: false,
             host_known: false,
+            host_cached: false,
             host_len: 0,
             host: [0; HOST_MAX],
             profile: None,
@@ -200,6 +238,8 @@ impl Default for Flow {
             data: 0,
             seq0: 0,
             mss: None,
+            peer: None,
+            window: Window::default(),
             req_seq: 0,
             req_end: 0,
             req_seen: 0,
@@ -235,6 +275,16 @@ impl Flow {
     /// Привязанный профиль, если он есть.
     pub fn profile_index(&self) -> Option<u16> {
         self.profile.flatten()
+    }
+
+    /// Предел нагрузки сегмента: меньший из MSS клиента и сервера — что примет
+    /// принимающая сторону. `None` — MSS не известен.
+    pub fn segment_mss(&self) -> Option<u16> {
+        let server = self.peer.and_then(|peer| peer.mss);
+        match (self.mss, server) {
+            (Some(client), Some(server)) => Some(client.min(server)),
+            (client, server) => client.or(server),
+        }
     }
 }
 

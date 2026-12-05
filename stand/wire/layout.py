@@ -146,6 +146,8 @@ def strategy_text(name, strategy, profile, bin_dir, proto, port):
         raise SystemExit("в %s нет профиля «%s»" % (strategy, profile))
     lines = ['name = "%s"' % name, "[[profile]]", 'name = "%s"' % profile,
              'proto = "%s"' % proto, "ports = [%d]" % port]
+    if "hostlist-domains" in wanted:
+        lines.append("hostlist-domains = %s" % toml_value(wanted["hostlist-domains"]))
     for action in wanted.get("desync", []):
         lines.append("[[profile.desync]]")
         for key, value in action.items():
@@ -220,8 +222,8 @@ def rounds(args, packets, client):
         layout.out += [
             "",
             "[[round]]",
-            # Микросекунды захвата — в миллисекунды от первой датаграммы потока.
-            "at = %d" % ((new["ts"] - first_ts) // 1_000_000),
+            # Время захвата pktmon идёт по 100 нс — в миллисекунды от первой датаграммы потока.
+            "at = %d" % ((new["ts"] - first_ts) // 10_000),
             "",
             "[round.request]",
             'src = "%s"' % dotted(new["src"]),

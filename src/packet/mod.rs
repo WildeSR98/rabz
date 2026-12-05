@@ -67,6 +67,8 @@ pub struct Tcp {
     pub ack: u32,
     /// Байт флагов целиком.
     pub flags: u8,
+    /// Окно отправителя — как в пакете, без учёта множителя.
+    pub window: u16,
     /// Длина TCP-заголовка с опциями.
     pub header_len: u8,
 }
@@ -171,6 +173,7 @@ fn tcp_header(buf: &[u8], at: usize) -> Option<(Tcp, usize)> {
             seq: u32_at(buf, at + 4)?,
             ack: u32_at(buf, at + 8)?,
             flags: buf[at + 13],
+            window: u16_at(buf, at + 14)?,
             header_len: header_len as u8,
         },
         end,

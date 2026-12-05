@@ -11,7 +11,7 @@ const ELSEWHERE: [u8; 4] = [5, 6, 7, 8];
 const ADDR: [u8; ADDR_LEN] = [0; ADDR_LEN];
 
 use PayloadKind::{
-    Dht as DHT, Discord, HttpRequest as HTTP, QuicInitial as QUIC, Stun as STUN,
+    Dht as DHT, Discord, Empty, HttpRequest as HTTP, QuicInitial as QUIC, Stun as STUN,
     TlsClientHello as TLS, Unknown, Wireguard as WIREGUARD,
 };
 
@@ -796,6 +796,7 @@ fn large_clienthello_is_assembled_from_two_segments() {
             udp: false,
             mss: None,
             active: 1,
+            window: WindowEdit::default(),
             request: hello.clone(),
             rest: vec![Held {
                 bytes: tcp(1000, 443, 1300, &hello[1200..]),
@@ -950,6 +951,7 @@ fn quic_clienthello_across_two_packets_is_assembled() {
             udp: true,
             mss: None,
             active: 1,
+            window: WindowEdit::default(),
             request: handshake.to_vec(),
             rest: vec![Held {
                 bytes: packet(&second, 1, 5000),
@@ -1484,11 +1486,16 @@ fn syndata_replaces_the_client_syn() {
         true,
         1_000,
     );
+    // SYN получает цепочку профиля по адресу: активно только `syndata`.
     assert_eq!(
         step.action,
-        Decision::Syndata {
+        Decision::Chain {
             profile: 1,
-            action: 1
+            kind: Empty,
+            udp: false,
+            mss: None,
+            active: 0b10,
+            window: WindowEdit::default(),
         }
     );
     // Адрес вне ипсета — SYN как есть.
@@ -1533,7 +1540,8 @@ fn syndata_replaces_the_client_syn() {
         1_000,
     );
     assert_eq!(step.action, Decision::Pass);
-    // Данные после SYN обрабатываются как обычно: SYN не закрепил за потоком профиль.
+    // Данные после SYN обрабатываются как обычно: ClientHello называет хост из
+    // хостлиста, и профиль подбирается заново — уже по имени.
     let hello = tcp(51_000, 443, 8, &client_hello("www.youtube.com"));
     let step = send(&mut decider, &mut flows, &hello, true, 1_010);
     assert_eq!(hit(&step), Some((0, TLS)));
@@ -1593,9 +1601,13 @@ fn l3_filter_keeps_the_other_ip_version_out() {
     let syn = testutil::tcp_ipv4_flags(CLIENT, GOOGLE, 51_000, 443, 7, 0, 0x02, &[]);
     assert_eq!(
         send(&mut decider, &mut flows, &syn, true, 1_000).action,
-        Decision::Syndata {
+        Decision::Chain {
             profile: 0,
-            action: 0
+            kind: Empty,
+            udp: false,
+            mss: None,
+            active: 1,
+            window: WindowEdit::default(),
         }
     );
     assert_eq!(
@@ -1611,4 +1623,705 @@ fn tcp_v6_syn() -> Vec<u8> {
     pkt[48 + 13] = 0x02;
     testutil::fix_checksums(&mut pkt);
     pkt
+}
+
+// --- Правки окна (`Youtube WS`) ----------------------------------------------
+
+const TCP_FIN: u8 = 0x01;
+const TCP_PSH: u8 = 0x08;
+const WS_HOST: &str = "rr4---sn-jvhnu5g-c35d.googlevideo.com";
+
+/// Профиль `GooglevideoWS` из general: подставной сброс, умножение окна, правка
+/// окна и замыкающий разрез.
+fn ws_profile(last: Action) -> Profile {
+    profile(
+        "GooglevideoWS",
+        Proto::Tcp,
+        &[443],
+        Some("googlevideo.com\n"),
+        None,
+        vec![
+            Action::new(ActionKind::WssizeFirstRetry),
+            tuned(ActionKind::WssizeCompensate, |action| {
+                action.standard.in_range = range("-s1");
+            }),
+            tuned(ActionKind::Wssize, |action| {
+                action.args.wsize = Some(1);
+                action.args.scale = Some(1);
+            }),
+            last,
+        ],
+    )
+}
+
+/// SYN клиента: окно 65535, MSS 1460, множитель 8 — как в захвате оригинала.
+fn syn(sport: u16, seq: u32) -> Vec<u8> {
+    syn_scaled(sport, seq, 8)
+}
+
+fn syn_scaled(sport: u16, seq: u32, scale: u8) -> Vec<u8> {
+    testutil::tcp_ipv4_options(
+        CLIENT,
+        GOOGLE,
+        sport,
+        443,
+        seq,
+        0,
+        TCP_SYN,
+        65535,
+        &testutil::syn_options(1460, scale, 7_200_887, 0),
+        &[],
+    )
+}
+
+/// SYN-ACK сервера: окно 65535, MSS 1412, множитель 8.
+fn synack(dport: u16, seq: u32, ack: u32) -> Vec<u8> {
+    synack_scaled(dport, seq, ack, Some(8))
+}
+
+fn synack_scaled(dport: u16, seq: u32, ack: u32, scale: Option<u8>) -> Vec<u8> {
+    testutil::tcp_ipv4_options(
+        GOOGLE,
+        CLIENT,
+        443,
+        dport,
+        seq,
+        ack,
+        TCP_SYN | TCP_ACK,
+        65535,
+        &testutil::synack_options(1412, 1_680_959_323, 7_200_887, scale),
+        &[],
+    )
+}
+
+fn bare_ack(sport: u16, seq: u32, ack: u32) -> Vec<u8> {
+    data_packet(sport, seq, ack, TCP_ACK, 255, &[])
+}
+
+fn hello(sport: u16, seq: u32, ack: u32, sni: &str) -> Vec<u8> {
+    data_packet(sport, seq, ack, TCP_ACK | TCP_PSH, 255, &client_hello(sni))
+}
+
+fn data_packet(sport: u16, seq: u32, ack: u32, flags: u8, window: u16, payload: &[u8]) -> Vec<u8> {
+    testutil::tcp_ipv4_options(
+        CLIENT,
+        GOOGLE,
+        sport,
+        443,
+        seq,
+        ack,
+        flags,
+        window,
+        &testutil::data_options(7_200_904, 1_680_959_323),
+        payload,
+    )
+}
+
+/// Профиль, вид нагрузки, маска воздействий, MSS и правка окна — если пакету
+/// назначена цепочка.
+type Assigned = (usize, PayloadKind, u64, Option<u16>, WindowEdit);
+
+fn chain_of(step: &Step) -> Option<Assigned> {
+    match step.action {
+        Decision::Chain {
+            profile,
+            kind,
+            mss,
+            active,
+            window,
+            ..
+        } => Some((profile, kind, active, mss, window)),
+        _ => None,
+    }
+}
+
+/// Правка окна из решения — если пакету назначена цепочка.
+fn window_of(step: &Step) -> Option<WindowEdit> {
+    chain_of(step).map(|(_, _, _, _, window)| window)
+}
+
+fn edit(window: Option<u16>, scale: Option<u8>, reset: bool) -> WindowEdit {
+    WindowEdit {
+        window,
+        scale,
+        reset,
+    }
+}
+
+/// Окно 1 без множителя и сброса — правка `wssize` после рукопожатия.
+const SMALL: WindowEdit = WindowEdit {
+    window: Some(1),
+    scale: None,
+    reset: false,
+};
+
+#[test]
+fn first_connection_is_reset_and_the_next_one_gets_a_small_window() {
+    // Как в захвате оригинала (ws-disorder): первое соединение к адресу сброшено,
+    // повторное идёт с окном и множителем клиента, переписанными до 1.
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+
+    // Первое соединение: имя хоста неизвестно — SYN без профиля, окно и множитель целы.
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn(49_832, 1000), true, 0).action,
+        Decision::Pass
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &synack(49_832, 5000, 1001),
+            false,
+            5
+        )
+        .action,
+        Decision::Pass
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(49_832, 1001, 5001),
+            true,
+            10
+        )
+        .action,
+        Decision::Pass
+    );
+    // ClientHello называет googlevideo: подставной сброс; меньше MSS сервера.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &hello(49_832, 1001, 5001, WS_HOST),
+        true,
+        20,
+    );
+    assert_eq!(
+        chain_of(&step),
+        Some((0, TLS, 0b1111, Some(1412), edit(Some(1), None, true)))
+    );
+
+    // Повторное соединение: SYN уже с именем из кэша — окно 1 и множитель 1.
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &syn(49_834, 2000),
+            true,
+            1000
+        )),
+        Some((0, Empty, 0b0110, Some(1460), edit(Some(1), Some(1), false)))
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &synack(49_834, 6000, 2001),
+            false,
+            1005
+        )
+        .action,
+        Decision::Pass
+    );
+    // Пустой ACK до данных — окно 1.
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(49_834, 2001, 6001),
+            true,
+            1010
+        )),
+        Some((0, Empty, 0b0110, Some(1412), SMALL))
+    );
+    // ClientHello: окно 1; правка окна после первого пакета с данными отсекается.
+    let len = client_hello(WS_HOST).len() as u32;
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &hello(49_834, 2001, 6001, WS_HOST),
+            true,
+            1020
+        )),
+        Some((0, TLS, 0b1110, Some(1412), SMALL))
+    );
+    // Чистый ACK после первых данных: окно умножается на 2^(8-1) = 128.
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(49_834, 2001 + len, 6003),
+            true,
+            1300
+        )),
+        Some((
+            0,
+            Empty,
+            0b0010,
+            Some(1412),
+            edit(Some(32_640), None, false)
+        ))
+    );
+    // Окно умножается и у пакетов с данными, и у FIN: у умножения проверяются
+    // только ACK, SYN и RST.
+    for (flags, window, scaled) in [
+        (TCP_ACK | TCP_PSH, 255, 32_640),
+        (TCP_ACK | TCP_FIN, 255, 32_640),
+        (TCP_ACK, 252, 32_256),
+    ] {
+        let bytes = data_packet(49_834, 2500, 7000, flags, window, &[0x17; 24]);
+        let step = send(&mut decider, &mut flows, &bytes, true, 1400);
+        assert_eq!(
+            window_of(&step),
+            Some(edit(Some(scaled), None, false)),
+            "флаги {flags:#04x}"
+        );
+    }
+}
+
+#[test]
+fn repeated_hello_is_dropped_for_two_seconds_then_gives_up() {
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    send(&mut decider, &mut flows, &syn(40_000, 1000), true, 0);
+    send(
+        &mut decider,
+        &mut flows,
+        &synack(40_000, 5000, 1001),
+        false,
+        5,
+    );
+    let hello = hello(40_000, 1001, 5001, WS_HOST);
+    assert!(
+        window_of(&send(&mut decider, &mut flows, &hello, true, 20))
+            .is_some_and(|window| window.reset)
+    );
+    // Повтор в течение двух секунд отбрасывается без новых сбросов.
+    let step = send(&mut decider, &mut flows, &hello, true, 1020);
+    assert!(window_of(&step).is_some_and(|window| window.reset));
+    assert_eq!(decider.resets[0].count, 1, "новых сбросов не было");
+    // Позже воздействие отсекается: ClientHello идёт по остальной цепочке. Окно
+    // не умножается: у первого соединения умножение не видело ни SYN, ни SYN-ACK.
+    let step = send(&mut decider, &mut flows, &hello, true, 2020);
+    assert_eq!(
+        chain_of(&step),
+        Some((0, TLS, 0b1010, Some(1412), WindowEdit::default()))
+    );
+}
+
+#[test]
+fn reset_budget_is_eight_per_address_and_port_in_ten_seconds() {
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let mut resets = 0;
+    for n in 0..9u16 {
+        let sport = 41_000 + n;
+        // SYN не виделось: имя приходит с первым ClientHello, сброс не отсечён.
+        send(&mut decider, &mut flows, &bare_ack(sport, 100, 7), true, 0);
+        send(&mut decider, &mut flows, &synack(sport, 6, 101), false, 1);
+        let step = send(
+            &mut decider,
+            &mut flows,
+            &hello(sport, 100, 7, WS_HOST),
+            true,
+            2,
+        );
+        if window_of(&step).is_some_and(|window| window.reset) {
+            resets += 1;
+        } else {
+            // Девятый сброс за то же окно бюджета не проходит: воздействие ждёт.
+            assert_eq!(n, 8);
+            assert_eq!(chain_of(&step), Some((0, TLS, 0b1111, Some(1412), SMALL)));
+        }
+    }
+    assert_eq!(resets, 8);
+    // Через десять секунд бюджет новый.
+    send(
+        &mut decider,
+        &mut flows,
+        &bare_ack(41_100, 100, 7),
+        true,
+        10_200,
+    );
+    send(
+        &mut decider,
+        &mut flows,
+        &synack(41_100, 6, 101),
+        false,
+        10_201,
+    );
+    assert!(
+        window_of(&send(
+            &mut decider,
+            &mut flows,
+            &hello(41_100, 100, 7, WS_HOST),
+            true,
+            10_202
+        ))
+        .is_some_and(|window| window.reset)
+    );
+}
+
+#[test]
+fn reset_needs_the_servers_handshake_and_an_unsigned_hello() {
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    // Без SYN-ACK нумерация сервера неизвестна: сброс ждёт, воздействие остаётся.
+    send(&mut decider, &mut flows, &bare_ack(42_000, 100, 7), true, 0);
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &hello(42_000, 100, 7, WS_HOST),
+        true,
+        1,
+    );
+    assert_eq!(chain_of(&step), Some((0, TLS, 0b1111, None, SMALL)));
+    send(&mut decider, &mut flows, &synack(42_000, 6, 101), false, 2);
+    // Подписанный ClientHello (MD5 signature) подставной сброс не получает.
+    let mut signed = testutil::option(19, &[0xAB; 16]);
+    signed.extend_from_slice(&[1, 1]);
+    let mut options = testutil::data_options(7_200_904, 1_680_959_323);
+    options.extend_from_slice(&signed);
+    let bytes = testutil::tcp_ipv4_options(
+        CLIENT,
+        GOOGLE,
+        42_000,
+        443,
+        100,
+        7,
+        TCP_ACK | TCP_PSH,
+        255,
+        &options,
+        &client_hello(WS_HOST),
+    );
+    let step = send(&mut decider, &mut flows, &bytes, true, 3);
+    assert!(window_of(&step).is_some_and(|window| !window.reset));
+
+    // SYN с подписью не отдаёт множитель: после данных окно не умножается.
+    let mut options = testutil::syn_options(1460, 8, 7_200_887, 0);
+    options.extend_from_slice(&signed);
+    let bytes = testutil::tcp_ipv4_options(
+        CLIENT,
+        GOOGLE,
+        42_100,
+        443,
+        300,
+        0,
+        TCP_SYN,
+        65535,
+        &options,
+        &[],
+    );
+    let step = send(&mut decider, &mut flows, &bytes, true, 4);
+    assert_eq!(
+        chain_of(&step),
+        Some((0, Empty, 0b0110, Some(1460), edit(Some(1), Some(1), false)))
+    );
+    send(&mut decider, &mut flows, &synack(42_100, 6, 301), false, 5);
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(42_100, 301, 7, WS_HOST),
+        true,
+        6,
+    );
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &bare_ack(42_100, 301 + client_hello(WS_HOST).len() as u32, 9),
+        true,
+        7,
+    );
+    assert_eq!(
+        step.action,
+        Decision::Pass,
+        "множителя нет — окно не трогается"
+    );
+}
+
+#[test]
+fn cached_hostname_selects_the_profile_for_a_new_flow() {
+    let mut main = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    main.ipcache_lifetime = Some(60);
+    let (mut decider, mut flows) = harness(&main, None);
+    // Первый поток к адресу назвал хост в ClientHello — без SYN и сброса (SYN-ACK не виделся).
+    send(&mut decider, &mut flows, &bare_ack(43_000, 100, 7), true, 0);
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &hello(43_000, 100, 7, WS_HOST),
+        true,
+        1,
+    );
+    assert_eq!(chain_of(&step), Some((0, TLS, 0b1111, None, SMALL)));
+    // Новый поток к тому же адресу узнаёт имя на SYN — пока запись жива.
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &syn(43_001, 2000),
+            true,
+            59_999
+        )),
+        Some((0, Empty, 0b0110, Some(1460), edit(Some(1), Some(1), false)))
+    );
+    // Срок жизни вышел — SYN снова без имени.
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn(43_002, 3000), true, 60_001).action,
+        Decision::Pass
+    );
+}
+
+#[test]
+fn a_named_request_replaces_the_cached_hostname() {
+    // Одному адресу — несколько имён: остаётся последнее найденное, и профиль
+    // подбирается заново, как в zapret2.
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    send(&mut decider, &mut flows, &bare_ack(44_000, 100, 7), true, 0);
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(44_000, 100, 7, WS_HOST),
+        true,
+        1,
+    );
+    // SYN нового потока подобрал профиль по кэшу…
+    assert!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &syn(44_001, 2000),
+            true,
+            10
+        ))
+        .is_some_and(|(_, _, active, _, _)| active == 0b0110)
+    );
+    // …а ClientHello назвал другой хост: профиля нет, и кэш теперь хранит новое имя.
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &hello(44_001, 2001, 7, "www.example.com"),
+            true,
+            11
+        )
+        .action,
+        Decision::Pass
+    );
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn(44_002, 3000), true, 12).action,
+        Decision::Pass
+    );
+}
+
+#[test]
+fn syndata_gets_the_syn_of_a_later_connection_by_cached_name() {
+    // ALT5: с кэшем адресов профиль по хостлисту известен на SYN — `syndata` срабатывает.
+    let strategy = strategy(vec![
+        ws_profile(Action::new(ActionKind::Multidisorder)),
+        profile(
+            "Domain TLS",
+            Proto::Tcp,
+            &[443],
+            Some("discord.com\n"),
+            None,
+            kinds(&[ActionKind::Syndata]),
+        ),
+    ]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn(45_000, 1000), true, 0).action,
+        Decision::Pass
+    );
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &hello(45_000, 1001, 7, "discord.com"),
+            true,
+            1
+        )),
+        Some((1, TLS, 0b1, Some(1460), WindowEdit::default()))
+    );
+    let probe = send(&mut decider, &mut flows, &syn(45_001, 2000), true, 1000);
+    eprintln!("cache: {:?}", decider.ipcache.as_ref().map(|c| c.len()));
+    assert_eq!(
+        chain_of(&probe),
+        Some((1, Empty, 0b1, Some(1460), WindowEdit::default()))
+    );
+}
+
+#[test]
+fn compensation_follows_the_servers_scaling_and_skips_full_windows() {
+    let strategy = strategy(vec![ws_profile(Action::new(ActionKind::Multidisorder))]);
+    let (mut decider, mut flows) = harness(&strategy, None);
+    let len = client_hello(WS_HOST).len() as u32;
+    // Сервер без Window Scale: окно клиента не умножается.
+    send(&mut decider, &mut flows, &syn(46_000, 1000), true, 0);
+    send(
+        &mut decider,
+        &mut flows,
+        &synack_scaled(46_000, 5000, 1001, None),
+        false,
+        1,
+    );
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(46_000, 1001, 5001, WS_HOST),
+        true,
+        2,
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(46_000, 1001 + len, 5003),
+            true,
+            3
+        )
+        .action,
+        Decision::Pass
+    );
+    // SYN с множителем 1: состояния умножения нет, а множитель в опции не растёт.
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &syn_scaled(46_001, 2000, 1),
+            true,
+            10
+        )),
+        Some((0, Empty, 0b0110, Some(1460), edit(Some(1), None, false)))
+    );
+    send(
+        &mut decider,
+        &mut flows,
+        &synack(46_001, 6000, 2001),
+        false,
+        11,
+    );
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(46_001, 2001, 6001, WS_HOST),
+        true,
+        12,
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(46_001, 2001 + len, 6003),
+            true,
+            13
+        )
+        .action,
+        Decision::Pass
+    );
+    // Окно 0 и 65535 не трогается; RST и SYN в умножении не участвуют.
+    send(&mut decider, &mut flows, &syn(46_002, 3000), true, 20);
+    send(
+        &mut decider,
+        &mut flows,
+        &synack(46_002, 7000, 3001),
+        false,
+        21,
+    );
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(46_002, 3001, 7001, WS_HOST),
+        true,
+        22,
+    );
+    for (flags, window) in [(TCP_ACK, 0), (TCP_ACK, 65535), (TCP_ACK | TCP_RST, 255)] {
+        let bytes = data_packet(46_002, 3001 + len, 7003, flags, window, &[]);
+        assert_eq!(
+            send(&mut decider, &mut flows, &bytes, true, 23).action,
+            Decision::Pass,
+            "флаги {flags:#04x}, окно {window}"
+        );
+    }
+}
+
+#[test]
+fn without_window_edits_empty_packets_stay_out_of_the_count() {
+    // Предел `-n2` без правок окна: SYN — первый пакет, пустые ACK не перехватываются
+    // и не считаются, ClientHello — второй.
+    let limited = || {
+        tuned(ActionKind::Multidisorder, |action| {
+            action.standard.out_range = range("-n2")
+        })
+    };
+    let plain = strategy(vec![profile(
+        "ютуб",
+        Proto::Tcp,
+        &[443],
+        Some("googlevideo.com\n"),
+        None,
+        vec![limited()],
+    )]);
+    let (mut decider, mut flows) = harness(&plain, None);
+    assert_eq!(
+        send(&mut decider, &mut flows, &syn(47_000, 1000), true, 0).action,
+        Decision::Pass
+    );
+    assert_eq!(
+        send(
+            &mut decider,
+            &mut flows,
+            &bare_ack(47_000, 1001, 7),
+            true,
+            1
+        )
+        .action,
+        Decision::Pass
+    );
+    // SYN-ACK без правок окна двигку не нужен: MSS остаётся клиентским.
+    send(&mut decider, &mut flows, &synack(47_000, 6, 1001), false, 2);
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &hello(47_000, 1001, 7, WS_HOST),
+            true,
+            3
+        )),
+        Some((0, TLS, 0b1, Some(1460), WindowEdit::default()))
+    );
+    // С правками окна пустые ACK считаются: ClientHello — третий пакет, за пределом.
+    // Имя в кэше назвал раньше другой поток — SYN сразу с профилем.
+    let window = strategy(vec![ws_profile(limited())]);
+    let (mut decider, mut flows) = harness(&window, None);
+    send(&mut decider, &mut flows, &bare_ack(47_050, 100, 7), true, 0);
+    send(
+        &mut decider,
+        &mut flows,
+        &hello(47_050, 100, 7, WS_HOST),
+        true,
+        1,
+    );
+    send(&mut decider, &mut flows, &syn(47_100, 1000), true, 2);
+    send(&mut decider, &mut flows, &synack(47_100, 6, 1001), false, 3);
+    send(
+        &mut decider,
+        &mut flows,
+        &bare_ack(47_100, 1001, 7),
+        true,
+        4,
+    );
+    assert_eq!(
+        chain_of(&send(
+            &mut decider,
+            &mut flows,
+            &hello(47_100, 1001, 7, WS_HOST),
+            true,
+            5
+        )),
+        Some((0, TLS, 0b0110, Some(1412), SMALL))
+    );
 }

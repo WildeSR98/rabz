@@ -216,6 +216,92 @@ pub fn tcp_ipv4_with_timestamp(
     pkt
 }
 
+/// Опция TCP: вид, длина, значение.
+pub fn option(kind: u8, data: &[u8]) -> Vec<u8> {
+    let mut option = vec![kind, (data.len() + 2) as u8];
+    option.extend_from_slice(data);
+    option
+}
+
+/// Опции SYN клиента — как их выставляет Windows: MSS, NOP, Window Scale,
+/// SACK permitted, Timestamps.
+pub fn syn_options(mss: u16, scale: u8, tsval: u32, tsecr: u32) -> Vec<u8> {
+    let mut options = option(2, &mss.to_be_bytes());
+    options.push(1);
+    options.extend(option(3, &[scale]));
+    options.extend(option(4, &[]));
+    options.extend(option(
+        8,
+        &[tsval.to_be_bytes(), tsecr.to_be_bytes()].concat(),
+    ));
+    options
+}
+
+/// Опции SYN-ACK сервера: MSS, SACK permitted, Timestamps, NOP, Window Scale.
+/// `scale = None` — сервер не масштабирует окно; хвост заполняется NOP.
+pub fn synack_options(mss: u16, tsval: u32, tsecr: u32, scale: Option<u8>) -> Vec<u8> {
+    let mut options = option(2, &mss.to_be_bytes());
+    options.extend(option(4, &[]));
+    options.extend(option(
+        8,
+        &[tsval.to_be_bytes(), tsecr.to_be_bytes()].concat(),
+    ));
+    match scale {
+        Some(scale) => {
+            options.push(1);
+            options.extend(option(3, &[scale]));
+        }
+        None => options.extend_from_slice(&[1, 1, 1, 1]),
+    }
+    options
+}
+
+/// Опции сегмента с данными: NOP, NOP, Timestamps.
+pub fn data_options(tsval: u32, tsecr: u32) -> Vec<u8> {
+    let mut options = vec![1, 1];
+    options.extend(option(
+        8,
+        &[tsval.to_be_bytes(), tsecr.to_be_bytes()].concat(),
+    ));
+    options
+}
+
+/// Пакет IPv4 + TCP с произвольными флагами, подтверждением, окном и опциями
+/// (`ip_id` 0x1234, TTL 64).
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_ipv4_options(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(40 + options.len() + payload.len());
+    push_ipv4(
+        &mut pkt,
+        src,
+        dst,
+        packet::PROTO_TCP,
+        20 + options.len() + payload.len(),
+    );
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ack.to_be_bytes());
+    pkt.extend_from_slice(&[(((20 + options.len()) / 4) as u8) << 4, flags]);
+    pkt.extend_from_slice(&window.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0, 0]);
+    pkt.extend_from_slice(options);
+    pkt.extend_from_slice(payload);
+    fix_checksums(&mut pkt);
+    pkt
+}
+
 /// Пакет IPv6 + Hop-by-Hop + TCP с верными длинами и суммами.
 pub fn tcp_ipv6(payload: &[u8]) -> Vec<u8> {
     let src = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2);

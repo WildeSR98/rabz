@@ -29,7 +29,8 @@ pub struct ShardPlan {
     count: usize,
     /// Условия для исходящих пакетов: локальные адреса, протоколы и порты.
     outbound: String,
-    /// Условия для входящих пакетов детектора; `None` — входящие не нужны.
+    /// Условия для входящих пакетов — детектора и правок окна; `None` —
+    /// входящие не нужны.
     inbound: Option<String>,
 }
 
@@ -43,9 +44,7 @@ impl ShardPlan {
         Self {
             count: wanted.clamp(1, MAX_SHARDS),
             outbound: outbound_clause(&cfg.capture, cfg.lan),
-            inbound: cfg
-                .capture
-                .inbound
+            inbound: (cfg.capture.inbound || cfg.capture.synack)
                 .then(|| inbound_clause(&cfg.capture, cfg.lan)),
         }
     }
@@ -133,12 +132,17 @@ use crate::config::MAX_SHARDS;
 fn outbound_clause(capture: &Capture, lan: bool) -> String {
     let mut kinds = Vec::with_capacity(2);
     if !capture.tcp.is_empty() {
-        // SYN нужен, чтобы счётчик пакетов потока начинался с единицы; пустые ACK не нужны.
-        let mut tcp = String::from("tcp and (");
-        if capture.syn {
-            tcp.push_str("tcp.Syn or ");
+        let mut tcp = String::from("tcp and ");
+        // Правкам окна нужны пустые ACK и FIN — тогда перехватывается всё. Иначе
+        // SYN нужен, чтобы счётчик пакетов потока начинался с единицы, а пустые
+        // ACK не нужны.
+        if !capture.empty {
+            tcp.push('(');
+            if capture.syn {
+                tcp.push_str("tcp.Syn or ");
+            }
+            tcp.push_str("tcp.PayloadLength > 0) and ");
         }
-        tcp.push_str("tcp.PayloadLength > 0) and ");
         tcp.push_str(&ports_clause("tcp.DstPort", &capture.tcp));
         kinds.push(format!("({tcp})"));
     }
@@ -159,23 +163,35 @@ fn outbound_clause(capture: &Capture, lan: bool) -> String {
     }
 }
 
-/// Условия входящих пакетов, нужных детектору: RST и ответы HTTP с редиректом.
+/// Условия входящих пакетов: SYN-ACK для правок окна, RST и ответы HTTP с
+/// редиректом для детектора.
 fn inbound_clause(capture: &Capture, lan: bool) -> String {
     // Признак ответа «HTTP/1.x 30x» в начале нагрузки — как в zapret: отбирает
     // 302 и 307 ещё в ядре, чтобы не тащить в программу все ответы.
     const REDIRECT: &str = "tcp.PayloadLength>=12 and tcp.Payload32[0]==0x48545450 and tcp.Payload16[2]==0x2F31 and tcp.Payload[6]==0x2E and tcp.Payload16[4]==0x2033 and tcp.Payload[10]==0x30 and (tcp.Payload[11]==0x32 or tcp.Payload[11]==0x37)";
     let ports = if capture.tcp.is_empty() {
-        // Детектор без TCP-профилей ничего не ждёт входящего.
+        // Входящего TCP-трафика без TCP-профилей не ждёт никто.
         return "false".to_owned();
     } else {
         format!(" and {}", ports_clause("tcp.SrcPort", &capture.tcp))
     };
+    let mut tests: Vec<String> = Vec::new();
+    if capture.synack {
+        // Рукопожатие сервера и его сбросы соединения.
+        tests.push("tcp.Syn".to_owned());
+    }
+    if capture.synack || capture.inbound {
+        tests.push("tcp.Rst".to_owned());
+    }
+    if capture.inbound {
+        tests.push(format!("({REDIRECT})"));
+    }
     let lan = if lan {
         String::new()
     } else {
         format!(" and {}", not_lan("ip.SrcAddr", "ipv6.SrcAddr"))
     };
-    format!("tcp{lan} and (tcp.Rst or ({REDIRECT})){ports}")
+    format!("tcp{lan} and ({}){ports}", tests.join(" or "))
 }
 
 /// Адрес не локальный: не петлевой, не приватный, не link-local.
@@ -235,8 +251,7 @@ mod tests {
             capture: Capture {
                 tcp: vec![PortRange::single(443)],
                 udp: vec![PortRange::single(443)],
-                syn: false,
-                inbound: false,
+                ..Capture::default()
             },
             ..Config::default()
         })
@@ -337,6 +352,7 @@ mod tests {
                 udp: Vec::new(),
                 syn: true,
                 inbound: true,
+                ..Capture::default()
             },
             ..Config::default()
         });
@@ -349,6 +365,44 @@ mod tests {
         assert!(filter.contains("tcp.Syn or tcp.PayloadLength > 0"));
         assert!(!filter.contains("udp"));
         assert!(filter.contains("ip.SrcAddr < 10.0.0.0"));
+    }
+
+    #[test]
+    fn window_edits_capture_empty_packets_and_the_handshake() {
+        // Правки окна: все исходящие пакеты TCP, включая пустые, — и SYN-ACK сервера.
+        let capture = Capture {
+            tcp: vec![PortRange::single(443)],
+            udp: vec![PortRange::single(443)],
+            empty: true,
+            synack: true,
+            ..Capture::default()
+        };
+        let plan = ShardPlan::for_config(&Config {
+            capture: capture.clone(),
+            ..Config::default()
+        });
+        // Все исходящие пакеты TCP на 443 — без условия на нагрузку и SYN.
+        assert!(
+            plan.outbound
+                .starts_with("((tcp and tcp.DstPort == 443) or (udp and udp.DstPort == 443))")
+        );
+        assert!(!plan.outbound.contains("PayloadLength"));
+        let inbound = inbound_clause(&capture, false);
+        assert!(inbound.starts_with("tcp and "), "{inbound}");
+        assert!(
+            inbound.contains(" and (tcp.Syn or tcp.Rst) and "),
+            "{inbound}"
+        );
+        assert!(inbound.ends_with(" and tcp.SrcPort == 443"), "{inbound}");
+        assert!(inbound.contains("ip.SrcAddr < 10.0.0.0"));
+        assert!(
+            !inbound.contains("0x48545450"),
+            "без автолиста ответы HTTP не нужны"
+        );
+        // Фильтр шарда собирает оба направления.
+        let filter = plan.filter(0);
+        assert!(filter.contains("(outbound and ") && filter.contains(" or (inbound and "));
+        assert!(!filter.contains("PayloadLength"));
     }
 
     #[test]
