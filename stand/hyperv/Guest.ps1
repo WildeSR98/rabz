@@ -121,6 +121,95 @@ function Speed {
     }
 }
 
+# One probe scenario in the guest under capture (pktmon): the capture lands in
+# C:\Share\<label>.pcapng, the guest's lines about the probe come back. Kinds:
+#   curl|<url>[|host:port:ip]   curl GET; the third part goes to --resolve
+#   gvcurl                      GET https://<host>/videoplayback, the host is the
+#                               hashtable @{ host = ... } found on the host (gvfind)
+#   probe|<name>|<host-or-ip>   a probe of the copy of Send-Probe.ps1 in C:\rabz
+#   pause|<seconds>             nothing, just that long under capture
+# The ports of the capture are those of the strategies and the probes.
+function Invoke-Scenario {
+    param([string]$Kind, [string[]]$Parts = @(), [string]$Label, [hashtable]$Gv = @{}, [int]$Component = 17)
+    In-Guest {
+        param($a)
+        pktmon stop 2>&1 | Out-Null
+        pktmon filter remove 2>&1 | Out-Null
+        foreach ($port in 443, 80, 8080, 50001, 12345) { pktmon filter add "p$port" -p $port 2>&1 | Out-Null }
+        Remove-Item -LiteralPath C:\cap.etl -Force -ErrorAction SilentlyContinue
+        pktmon start --capture --comp $a.comp --pkt-size 0 -f C:\cap.etl 2>&1 | Out-Null
+        $out = @()
+        switch ($a.kind) {
+            'curl' {
+                $extra = @()
+                if ($a.parts.Count -ge 3 -and $a.parts[2]) { $extra = @('--resolve', $a.parts[2]) }
+                $url = $a.parts[1]
+                & curl.exe -s -o NUL -m 12 @extra $url 2>&1 | Out-Null
+                $out += "curl exit $LASTEXITCODE"
+            }
+            'gvcurl' {
+                if (-not $a.gv.host) { throw 'no googlevideo host: run gvfind before gvcurl' }
+                $gvHost = $a.gv.host
+                $gvIp = (Resolve-DnsName $gvHost -Type A | Where-Object Type -eq 'A' | Select-Object -First 1).IPAddress
+                & curl.exe -s -o NUL -m 12 --resolve "$($gvHost):443:$gvIp" "https://$gvHost/videoplayback" 2>&1 | Out-Null
+                $out += "gvcurl $gvHost $gvIp exit $LASTEXITCODE"
+            }
+            'probe' {
+                $ip = $a.parts[2]
+                if ($ip -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+                    $ip = (Resolve-DnsName $ip -Type A | Where-Object Type -eq 'A' | Select-Object -First 1).IPAddress
+                }
+                $out += & powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\rabz\send-probe.ps1 `
+                    -Probe $a.parts[1] -Ip $ip -Dir C:\rabz\fixtures 2>&1
+                $out += "target $ip"
+            }
+            'pause' { Start-Sleep -Seconds ([int]$a.parts[1]) }
+            default { throw "unknown scenario '$($a.kind)'" }
+        }
+        Start-Sleep -Milliseconds 800
+        pktmon stop 2>&1 | Out-Null
+        pktmon etl2pcap C:\cap.etl -o "C:\Share\$($a.label).pcapng" 2>&1 | Out-Null
+        Remove-Item -LiteralPath C:\cap.etl -Force -ErrorAction SilentlyContinue
+        $out
+    } @{ kind = $Kind; parts = $Parts; comp = $Component; label = $Label; gv = $Gv }
+}
+
+# The name of a scenario's files: the number and the scenario with only file-safe signs.
+function Get-ScenarioLabel([int]$Index, [string[]]$Parts) {
+    '{0:d2}-{1}' -f $Index, (($Parts -join '_') -replace '[^A-Za-z0-9._-]', '_')
+}
+
+# A real *.googlevideo.com host from a watch page, taken on the host - the
+# strategy under test can block YouTube in the guest; for the gvcurl scenario.
+# $null when the page has none.
+function Find-GooglevideoHost {
+    $page = & curl.exe -s -m 25 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' 2>&1 | Out-String
+    $found = [regex]::Match($page, 'https://([a-z0-9\-]+\.googlevideo\.com)/videoplayback')
+    if ($found.Success) { @{ host = $found.Groups[1].Value; ip = '' } }
+}
+
+# The shared folder of the guest over the network: call the script block with its
+# UNC path, then the connection is closed.
+function Use-Share([scriptblock]$Body) {
+    $ip = @(Get-VMNetworkAdapter -VMName $VmName).IPAddresses |
+        Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' } | Select-Object -First 1
+    if (-not $ip) { throw "The guest of '$VmName' has no IPv4 address yet" }
+    $remote = "\\$ip\Share"
+    net use $remote '' /user:Admin | Out-Null
+    try { & $Body $remote } finally { net use $remote /delete | Out-Null }
+}
+
+# Everything of one type (by extension) from the shared folder of the guest to the host.
+function Get-ShareFiles([string]$Destination, [string[]]$Extensions = @('.pcapng', '.log', '.txt')) {
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Use-Share {
+        param($remote)
+        $files = @(Get-ChildItem -LiteralPath $remote -File | Where-Object { $Extensions -contains $_.Extension })
+        $files | Copy-Item -Destination $Destination -Force
+        $files | Remove-Item -Force
+    }
+}
+
 # run.cmd: the engine with its output in files and its exit code recorded.
 function Write-RunCmd {
     In-Guest {

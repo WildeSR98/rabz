@@ -1,0 +1,153 @@
+# ALT9 · Domain TLS: разрез по имени с фейками ×4, дурение по таймштампу и подписью MD5
+# Снимок оригинала: сборка zapret-discord-youtube 2.0.0, winws2.exe v1.0.7, гость стенда.
+# Источник: compare/general-alt9/original/02-curl_https___discord.com.pcapng, 05.12.2026
+# [request] — запрос клиента; [[packet]] — что оригинал положил в провод на него,
+# в порядке провода: seq, ack и ts относительно запроса.
+# Сделано stand/wire/layout.py; править руками не нужно — снять захват и прогнать заново.
+name = "alt9-domain-tls-md5"
+[[profile]]
+name = "Domain TLS"
+proto = "tcp"
+ports = [443]
+[[profile.desync]]
+action = "hostfakesplit"
+hostfakesplit-host = "ozon.ru"
+repeats = 4
+tcp-ts = -600000
+tcp-md5 = true
+payload = "tls_client_hello,http_req"
+
+[request]
+payload = "16030101c3010001bf0303ee5bc710a01a40be541bd7ee96f2918ada11f6652396706047e8c284aff6ef1e20dd3a46ef8c0d8aef226036cedbb30f399dac35c33f40ac6f64b81160a41ea64a002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f0100014e00000010000e00000b646973636f72642e636f6d000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d00200357b0f0b4a7f0477a6973a5949da6b4b4982ea8d0dd280088d68d44ff02341d001700410498d9163de21f1c6e82f1c3ea2545d390a9e5e60ffdc0cba402085a2b91a433922ddca1913bb079af3f909c80f6601d8d183c8f6de63af4caa92846b70c6175c40018006104f1b4c53ef3c7b2eba030509621f4c4e29fa4edbd47cc07c97e47c6ae31750e1bd974be6e7953bb6b612664acebdc5dd3cb18ccb9e897ad8011e17302d2f9c39e763806e4352c94f79605b4916858752e3aa3d325be0deb7fb6c53689b6d2891d0031000000170000ff01000100002d00020101"
+kind = "tls_client_hello"
+ttl = 128
+flags = "AP"
+win = 255
+options = "NOP NOP TS"
+ts = 70608075
+ack = 3517233655
+ip_id = 14380
+drop = true
+mss = 1400
+segments = []
+
+[[packet]]
+seq = 0
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14380
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "16030101c3010001bf0303ee5bc710a01a40be541bd7ee96f2918ada11f6652396706047e8c284aff6ef1e20dd3a46ef8c0d8aef226036cedbb30f399dac35c33f40ac6f64b81160a41ea64a002813021301c02cc02bc030c02fc024c023c028c027c00ac009c014c013009d009c003d003c0035002f0100014e00000010000e00000b"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14381
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+payload = "6b36322e6f7a6f6e2e7275"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14381
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14381
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14381
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14382
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "646973636f72642e636f6d"
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14383
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14383
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14383
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 131
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14383
+options = "NOP NOP TS MD5"
+ts = -600000
+ack = 0
+same = 1
+
+[[packet]]
+seq = 142
+flags = "AP"
+win = 255
+ttl = 128
+ip_id = 14384
+options = "NOP NOP TS"
+ts = 0
+ack = 0
+payload = "000500050100000000002b0009080304030303020301000d001a001808040805080604010501020104030503020302020601060300230000000a00080006001d001700180010000b000908687474702f312e31003300d000ce001d00200357b0f0b4a7f0477a6973a5949da6b4b4982ea8d0dd280088d68d44ff02341d001700410498d9163de21f1c6e82f1c3ea2545d390a9e5e60ffdc0cba402085a2b91a433922ddca1913bb079af3f909c80f6601d8d183c8f6de63af4caa92846b70c6175c40018006104f1b4c53ef3c7b2eba030509621f4c4e29fa4edbd47cc07c97e47c6ae31750e1bd974be6e7953bb6b612664acebdc5dd3cb18ccb9e897ad8011e17302d2f9c39e763806e4352c94f79605b4916858752e3aa3d325be0deb7fb6c53689b6d2891d0031000000170000ff01000100002d00020101"

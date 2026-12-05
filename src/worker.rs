@@ -475,6 +475,7 @@ struct Series {
 }
 
 /// Что исполнить по пакету — из решения решающего.
+#[derive(Clone, Copy)]
 struct Chain<'a> {
     kind: PayloadKind,
     udp: bool,
@@ -484,6 +485,10 @@ struct Chain<'a> {
     request: Option<&'a [u8]>,
     /// Правка окна (`Youtube WS`) из решения решающего.
     window: WindowEdit,
+    /// Кусок собранного запроса после первого: на нём действуют только `send`
+    /// и `udplen` — в zapret2 остальные воздействия отказываются на таких
+    /// кусках (`replay_first`).
+    replay: bool,
 }
 
 /// Протокол прикладного уровня для маркеров разреза.
@@ -896,6 +901,10 @@ fn build_series(
         if chain.active >> index & 1 == 0 {
             continue;
         }
+        // Кусок собранного запроса после первого: только `send` и `udplen`.
+        if chain.replay && !matches!(action.kind, ActionKind::Send | ActionKind::Udplen) {
+            continue;
+        }
         match action.kind {
             ActionKind::Fake => fakes(
                 action,
@@ -976,6 +985,28 @@ fn build_series(
     }
     series.broken = tools.broken;
     series
+}
+
+/// Дальний кусок собранного запроса — пакет после первого. В zapret2 после сборки
+/// задержанные пакеты проигрываются по порядку: цепочка срабатывает на первом,
+/// а на остальных отказываются все воздействия, кроме `send` и `udplen`
+/// (`replay_first` в `zapret-antidpi.lua`): `send` шлёт копию куска, `udplen`
+/// меняет сам кусок, правка окна — тоже. Копии и изменённый кусок — в серии;
+/// разреза здесь не бывает.
+fn replay_series(
+    actions: &[Action],
+    chain: &Chain<'_>,
+    pkt: &Packet<'_>,
+    rng: &mut Rng,
+    scratch: &mut [u8],
+    pattern: &mut [u8],
+) -> Series {
+    let replay = Chain {
+        request: None,
+        replay: true,
+        ..*chain
+    };
+    build_series(actions, &replay, pkt, rng, scratch, pattern)
 }
 
 /// Отправка для одной пачки приёма: следит, что и чем возвращать в ядро.
@@ -1122,6 +1153,7 @@ impl<'a> Sender<'a> {
                     active,
                     request: None,
                     window,
+                    replay: false,
                 },
                 bytes,
                 addr,
@@ -1145,6 +1177,7 @@ impl<'a> Sender<'a> {
                     active,
                     request: Some(&request),
                     window,
+                    replay: false,
                 },
                 bytes,
                 addr,
@@ -1195,15 +1228,7 @@ impl<'a> Sender<'a> {
         if series.skipped {
             Stats::add(&self.stats.fakes_skipped, 1);
         }
-        for (bytes, repeats, fake) in &series.packets {
-            // Все повторы — одни и те же байты, включая ip_id: так делает оригинал.
-            for _ in 0..*repeats {
-                self.queue(bytes, addr)?;
-            }
-            if *fake {
-                Stats::add(&self.stats.fakes, u64::from(*repeats));
-            }
-        }
+        self.queue_copies(&series, addr)?;
         if series.split {
             // Части разреза ушли: запрос и остальные сегменты собранного блока
             // не отправляются.
@@ -1212,7 +1237,26 @@ impl<'a> Sender<'a> {
             // SYN с данными ушёл вместо SYN клиента.
         } else {
             // Изменённый оригинал — датаграмма другой длины, правка окна — уходит вместо исходного.
-            self.pass(series.replaced.as_deref().unwrap_or(pkt_bytes), addr, rest)?;
+            self.queue(series.replaced.as_deref().unwrap_or(pkt_bytes), addr)?;
+            // Дальние куски собранного запроса: `send` и `udplen` действуют и на них.
+            for held in rest {
+                let held_addr = Address::from_bytes(held.addr);
+                let replay = Packet::parse(&held.bytes)
+                    .map(|pkt| {
+                        replay_series(actions, &chain, &pkt, self.rng, self.scratch, self.pattern)
+                    })
+                    .unwrap_or_default();
+                if replay.broken {
+                    // Буфера не хватило: кусок уходит как есть.
+                    self.queue(&held.bytes, &held_addr)?;
+                    continue;
+                }
+                self.queue_copies(&replay, &held_addr)?;
+                self.queue(
+                    replay.replaced.as_deref().unwrap_or(&held.bytes),
+                    &held_addr,
+                )?;
+            }
         }
         self.flush()?;
         if !self.last_send_failed {
@@ -1220,6 +1264,20 @@ impl<'a> Sender<'a> {
         }
         // Ядро не приняло серию — запрос уходит без воздействия.
         self.pass(pkt_bytes, addr, rest)
+    }
+
+    /// Ставит в пачку сгенерированные пакеты серии — все повторы одними и теми
+    /// же байтами, включая `ip_id`: так делает оригинал.
+    fn queue_copies(&mut self, series: &Series, addr: &Address) -> Result<(), Error> {
+        for (bytes, repeats, fake) in &series.packets {
+            for _ in 0..*repeats {
+                self.queue(bytes, addr)?;
+            }
+            if *fake {
+                Stats::add(&self.stats.fakes, u64::from(*repeats));
+            }
+        }
+        Ok(())
     }
 
     /// Подставные сбросы первого ClientHello (`wssize-first-retry`): RST сервера —

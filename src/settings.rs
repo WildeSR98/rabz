@@ -6,7 +6,7 @@
 //! и другие) — тоже ключи: с ними стратегия из файла не берётся.
 //!
 //! ```toml
-//! strategy = "strategies/zapret-discord-youtube-1.10.4.toml"
+//! strategy = "strategies/zapret-discord-youtube-2.0.0.toml"
 //! lists = "lists"
 //! log = "info"
 //! ```

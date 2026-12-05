@@ -42,6 +42,7 @@ fn series_window(
         active,
         request: None,
         window,
+        replay: false,
     };
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 4096];
@@ -67,6 +68,7 @@ fn series_of(
         active,
         request,
         window: WindowEdit::default(),
+        replay: false,
     };
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 4096];
@@ -750,6 +752,7 @@ fn a_small_buffer_breaks_the_series_instead_of_truncating_it() {
         active: u64::MAX,
         request: None,
         window: WindowEdit::default(),
+        replay: false,
     };
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 16];

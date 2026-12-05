@@ -3,16 +3,19 @@
 # * rabz.exe comes from the host build (target\release) over the shared folder.
 # * WebProbe.ps1 (the request measurer of every check) and send-probe.ps1 go
 #   next to it in C:\rabz.
-# * Lists, fake blobs and the WinDivert files come from the zapret bundle that is
-#   installed on the host - the running winws.exe tells where it is - so the
-#   engine works with exactly what the original uses. The driver is verified
-#   against the SHA-256 recorded in docs/plan.md; on a mismatch the script says
-#   so and exits with code 1. The library is taken from the same folder and is
-#   only reported against the plan: bundle versions ship different builds of it
-#   (1.10.4 differs from the hash in the plan).
-# * The strategy of the repo (strategies\*.toml) is copied with its base pointed
-#   to C:\rabz; a second copy additionally switches the autolist on in the
-#   profile "domain" - for the detector check.
+# * Lists, fake blobs and the WinDivert files come from the zapret bundle 2.0.0 -
+#   the running winws2.exe tells where it is, or -Bundle names the folder - so
+#   the engine works with exactly what the original uses. Without the path of the
+#   running process (no rights to read it) the search on E: may take the 1.10.4
+#   folder first: its blobs do not suit the strategies 2.0.0, so pass -Bundle.
+#   The driver is verified against the SHA-256 recorded in docs/plan.md; on a
+#   mismatch the script says so and exits with code 1. The library is taken from
+#   the same folder and is only reported against the plan: bundle versions ship
+#   different builds of it (1.10.4 differs from the hash in the plan).
+# * The strategy of the repo (strategies\*.toml), by default the service one, is
+#   copied as nine.toml with its base pointed to C:\rabz - the name the other
+#   stand scripts start. The blobs and lists are only those its profiles name.
+#   A second copy under the name autolist.toml is what Test-Autolist.ps1 starts.
 # * TCP timestamps are switched on in the guest: the original's installer does
 #   the same on the host, and fooling by timestamp does not work without them.
 #
@@ -41,7 +44,7 @@ if (-not $EngineExe) {
     $EngineExe = Join-Path $repo 'target\release\rabz.exe'
 }
 if (-not (Test-Path -LiteralPath $EngineExe)) { throw "Engine not found: $EngineExe (run 'cargo build --release')" }
-if (-not $Strategy) { $Strategy = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'strategies\zapret-discord-youtube-1.10.4.toml' }
+if (-not $Strategy) { $Strategy = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'strategies\zapret-discord-youtube-2.0.0.toml' }
 if (-not (Test-Path -LiteralPath $Strategy)) { throw "Strategy not found: $Strategy" }
 
 # Where the original is installed: by the running process, or anywhere on E:.
@@ -56,14 +59,15 @@ if (-not $Bundle -or -not (Test-Path -LiteralPath (Join-Path $Bundle 'bin\WinDiv
 }
 "bundle: $Bundle"
 
-$blobs = @(
-    'quic_initial_www_google_com.bin', 'tls_clienthello_www_google_com.bin', 'tls_clienthello_www_sferum_ru.bin',
-    'stun2.bin', 'ACTIVE_DISCORD_UDP.bin', 'ACTIVE_GAME_UDP.bin'
-)
-$lists = @(
-    'list-general.txt', 'list-general-user.txt', 'list-google.txt',
-    'list-exclude.txt', 'list-exclude-user.txt', 'ipset-all.txt', 'ipset-exclude.txt', 'ipset-exclude-user.txt'
-)
+# The blobs and the lists the strategy's profiles name; [update] names remote paths too,
+# and the autolist file is the engine's own - those are left out.
+$profileText = ([IO.File]::ReadAllText($Strategy) -split '(?m)^\[update\]')[0]
+$blobs = @([regex]::Matches($profileText, 'bin/([A-Za-z0-9_.-]+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$lists = @([regex]::Matches($profileText, '\b((?:list|ipset)-[a-z-]+\.txt)') | ForEach-Object { $_.Groups[1].Value } |
+    Sort-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $Bundle "lists\$_") })
+$missing = @([regex]::Matches($profileText, '\b((?:list|ipset)-[a-z-]+\.txt)') | ForEach-Object { $_.Groups[1].Value } |
+    Sort-Object -Unique | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Bundle "lists\$_")) })
+if ($missing) { "not in the bundle (left out): $($missing -join ', ')" }
 $fixtureCount = 0
 
 # The guest copy of the strategy: blobs are looked up from C:\rabz, lists come from the

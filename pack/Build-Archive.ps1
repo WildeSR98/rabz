@@ -8,6 +8,7 @@
 # The engine and its data come from the repository; the driver files, the lists
 # and the blobs are taken from the zapret bundle installed on this machine (the
 # same files the stand copies into the guest), or from the folder named by -Bundle.
+# The bundle must be 2.0.0: the strategies are written in its language.
 #
 #   powershell -ExecutionPolicy Bypass -File pack\Build-Archive.ps1 -Bundle E:\path\to\bundle
 #
@@ -17,7 +18,7 @@ param(
     [string]$Bundle = '',
     [string]$Out = '',
     # The strategy that rabz.toml names as active.
-    [string]$Strategy = 'zapret-discord-youtube-1.10.4.toml',
+    [string]$Strategy = 'zapret-discord-youtube-2.0.0.toml',
     # Lists that the bundle ships but the archive does not need.
     [string[]]$SkipLists = @('*.backup')
 )
@@ -28,11 +29,16 @@ $exe = Join-Path $repo 'target\release\rabz.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "Build first: cargo build --release ($exe is missing)" }
 
 if (-not $Bundle) {
-    # By the running winws.exe; without the rights to read its path - nowhere on E:.
-    $running = Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" | Select-Object -First 1
+    # By the running winws2.exe - the bundle 2.0.0; without the rights to read its
+    # path - nowhere. The 1.10.4 bundle (winws.exe) does not suit the strategies.
+    $running = Get-CimInstance Win32_Process -Filter "Name='winws2.exe'" | Select-Object -First 1
     if ($running -and $running.ExecutablePath) { $Bundle = Split-Path -Parent (Split-Path -Parent $running.ExecutablePath) }
+    if (-not $Bundle) {
+        $old = Get-CimInstance Win32_Process -Filter "Name='winws.exe'" | Select-Object -First 1
+        if ($old) { throw 'The running bundle is 1.10.4 (winws.exe); the strategies are for 2.0.0. Pass -Bundle <folder with bin and lists of zapret-discord-youtube 2.0.0>.' }
+    }
 }
-if (-not $Bundle) { throw 'Pass -Bundle <folder with bin and lists of the zapret bundle>.' }
+if (-not $Bundle) { throw 'Pass -Bundle <folder with bin and lists of the zapret bundle 2.0.0>.' }
 foreach ($part in 'bin\WinDivert.dll', 'bin\WinDivert64.sys', 'lists', 'bin', 'utils\targets.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $Bundle $part))) { throw "The bundle has no $part" }
 }

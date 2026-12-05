@@ -44,7 +44,7 @@ const OPTION_AO: u8 = 29;
 pub const MAX_SPLIT_PARTS: usize = 9;
 
 /// На сколько растёт TCP-заголовок с опцией MD5 signature: 18 байтов опции и
-/// два NOP до границы слова.
+/// два байта выравнивания до границы слова.
 pub const MD5SIG_ROOM: usize = 20;
 
 /// Счётчик `ip_id` серии: в режиме `seq` общий для всей цепочки профиля и
@@ -240,13 +240,15 @@ pub fn rewrite(pkt: &Packet<'_>, out: &mut [u8], rw: Rewrite<'_>) -> Option<Rewr
         ts_to_top(pkt, out);
     }
     if let Some(digest) = md5sig {
-        // Опция ставится после имеющихся опций, до границы 32-битных слов — NOP.
+        // Опция ставится после имеющихся опций; до границы 32-битных слов — два
+        // нулевых байта, как у оригинала (в захвате ALT9: `13 12 … 00 00`), а не NOP.
         let at = pkt.payload;
         out[at] = 19;
         out[at + 1] = 18;
         out[at + 2..at + 18].copy_from_slice(&digest);
-        out[at + 18..header_len].fill(1);
-        // Опции всегда кратны четырём, поэтому с опцией в 18 байтов и двумя NOP заголовок растёт на 20.
+        out[at + 18..header_len].fill(0);
+        // Опции всегда кратны четырём, поэтому с опцией в 18 байтов и двумя байтами
+        // выравнивания заголовок растёт на 20.
         out[pkt.transport + 12] = (((header_len - pkt.transport) / 4) as u8) << 4;
     }
     out[header_len..header_len + rw.prefix.len()].copy_from_slice(rw.prefix);
@@ -1432,10 +1434,11 @@ mod tests {
         let copy = Packet::parse(&out[..result.len]).unwrap();
         assert_eq!(copy.payload(), &payload);
         assert_eq!(copy.tcp().unwrap().header_len, 52);
-        // Опция 19/18 с подписью идёт после исходных опций, затем два NOP до границы слова.
+        // Опция 19/18 с подписью идёт после исходных опций, затем два нулевых байта
+        // до границы слова — так выравнивает оригинал.
         assert_eq!(&out[52..54], &[19, 18]);
         assert_eq!(&out[54..70], &[0xAB; 16]);
-        assert_eq!(&out[70..72], &[1, 1]);
+        assert_eq!(&out[70..72], &[0, 0]);
         // Смещение данных в TCP — в байте 32: 13 слов по 4 байта.
         assert_eq!(out[32] >> 4, 13);
         assert_eq!(u16::from_be_bytes([out[2], out[3]]) as usize, result.len);

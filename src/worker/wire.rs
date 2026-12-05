@@ -391,19 +391,13 @@ fn random_ranges(strategy: &Strategy, request: &[u8]) -> Vec<(usize, Vec<(usize,
     out
 }
 
-/// Что поставит в очередь воркер по серии: пакеты с повторами, затем — если
-/// разреза не было — сам запрос (или датаграмму другой длины) и остальные
-/// задержанные сегменты. `(байты, это фейк)`.
-fn queued(series: &Series, original: &[u8], rest: &[Held]) -> Vec<(Vec<u8>, bool)> {
+/// Сгенерированные пакеты серии с повторами. `(байты, это фейк)`.
+fn copies(series: &Series) -> Vec<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     for (bytes, repeats, fake) in &series.packets {
         for _ in 0..*repeats {
             out.push((bytes.clone(), *fake));
         }
-    }
-    if !series.split {
-        out.push((original.to_vec(), false));
-        out.extend(rest.iter().map(|held| (held.bytes.clone(), false)));
     }
     out
 }
@@ -419,7 +413,8 @@ fn emitted(
     pattern: &mut [u8],
 ) -> Vec<(Vec<u8>, bool)> {
     let pkt = Packet::parse(bytes).unwrap();
-    // Серия по цепочке профиля; у собранного блока остальные сегменты уходят как есть.
+    // Серия по цепочке профиля; у собранного блока остальные сегменты уходят
+    // через ту же цепочку, где действуют только `send` и `udplen`.
     let (profile, chain, rest): (usize, Chain<'_>, &[Held]) = match decision {
         Decision::Pass => return vec![(bytes.to_vec(), false)],
         Decision::Hold => return Vec::new(),
@@ -439,6 +434,7 @@ fn emitted(
                 active: *active,
                 request: None,
                 window: *window,
+                replay: false,
             },
             &[],
         ),
@@ -460,20 +456,36 @@ fn emitted(
                 active: *active,
                 request: Some(request),
                 window: *window,
+                replay: false,
             },
             rest,
         ),
     };
-    let series = build_series(
-        &strategy.profiles[profile].actions,
-        &chain,
-        &pkt,
-        rng,
-        scratch,
-        pattern,
-    );
+    let actions = &strategy.profiles[profile].actions;
+    let series = build_series(actions, &chain, &pkt, rng, scratch, pattern);
     assert!(!series.broken && !series.skipped, "{label}: серия собрана");
-    queued(&series, bytes, rest)
+    let mut out = copies(&series);
+    if !series.split {
+        // Изменённый оригинал уходит вместо исходного.
+        out.push((
+            series.replaced.clone().unwrap_or_else(|| bytes.to_vec()),
+            false,
+        ));
+        for held in rest {
+            let pkt = Packet::parse(&held.bytes).unwrap();
+            let replay = replay_series(actions, &chain, &pkt, rng, scratch, pattern);
+            assert!(!replay.broken, "{label}: серия дальнего куска собрана");
+            out.extend(copies(&replay));
+            out.push((
+                replay
+                    .replaced
+                    .clone()
+                    .unwrap_or_else(|| held.bytes.clone()),
+                false,
+            ));
+        }
+    }
+    out
 }
 
 /// Сверяет пакеты движка со снимком провода.
@@ -576,6 +588,7 @@ fn check_single(path: &Path) {
             Some(&wire.request[..])
         },
         window: WindowEdit::default(),
+        replay: false,
     };
     let pkt = Packet::parse(&bytes).unwrap();
     let mut rng = Rng::new(5);
@@ -601,7 +614,10 @@ fn check_single(path: &Path) {
         .replaced
         .clone()
         .unwrap_or_else(|| request_packet(&wire, &wire.request[..first], ORIGIN));
-    let out = queued(&series, &original, &[]);
+    let mut out = copies(&series);
+    if !series.split {
+        out.push((original, false));
+    }
     assert_wire(
         &name,
         wire.udp,
@@ -901,6 +917,7 @@ fn stream_sent(
                 active: *active,
                 request: None,
                 window: *window,
+                replay: false,
             },
         ),
     };
@@ -1091,7 +1108,7 @@ fn series_match_the_originals_wire_layout() {
         })
         .collect();
     files.sort();
-    assert_eq!(files.len(), 19, "снимки оригинала 2.0.0");
+    assert_eq!(files.len(), 21, "снимки оригинала 2.0.0");
     for path in &files {
         if load(path).1.table("request").is_some() {
             check_single(path);

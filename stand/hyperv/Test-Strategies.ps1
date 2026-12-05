@@ -3,6 +3,8 @@
 # unpacked in the guest already (Test-Archive.ps1); nothing may be running
 # there - the script stops the engine and the service first.
 #
+# Without -Strategies every strategy of the archive goes, in name order.
+#
 # A short target list keeps a run to seconds per strategy: a blocked target
 # waits the whole timeout. The provider is not constant, so the table shows
 # what worked at this minute, not what always works.
@@ -10,12 +12,7 @@
 param(
     [string]$VmName = 'WinDivert-Test',
     [string]$Folder = 'C:\rabz-archive\rabz',
-    [string[]]$Strategies = @(
-        'zapret-discord-youtube-1.10.4.toml', 'general.toml', 'general-simple-fake.toml',
-        'general-alt.toml', 'general-alt3.toml', 'general-alt4.toml', 'general-alt5.toml',
-        'general-alt7.toml', 'general-alt8.toml', 'general-alt9.toml',
-        'general-fake-tls-auto.toml', 'general-fake-tls-auto-alt.toml', 'general-exp.toml'
-    ),
+    [string[]]$Strategies = @(),
     [string]$Targets = 'short-targets.txt',
     [int]$Attempts = 1,
     [int]$TimeoutSec = 6
@@ -31,6 +28,13 @@ In-Guest {
 
 if (-not (In-Guest { param($a) Test-Path -LiteralPath $a.folder } @{ folder = $Folder })) {
     throw "The archive is not unpacked in the guest: $Folder (run Test-Archive.ps1)"
+}
+if (-not $Strategies) {
+    $Strategies = @(In-Guest {
+        param($a)
+        Get-ChildItem -LiteralPath (Join-Path $a.folder 'strategies') -Filter *.toml | Sort-Object Name |
+            ForEach-Object { $_.Name }
+    } @{ folder = $Folder })
 }
 
 # The short target list goes next to the strategies.

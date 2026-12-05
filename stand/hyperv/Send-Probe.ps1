@@ -33,6 +33,16 @@ $ports = @{
 if (-not $Port) { $Port = $ports[$Probe] }
 $local = New-Object Net.IPEndPoint([Net.IPAddress]::Any, $Port)
 
+function New-ProbeTcpClient($endpoint) {
+    # The same probe runs again a minute later (the original, then the engine): the
+    # fixed port must be free even if the previous connection is still in TIME_WAIT
+    # (05.12.2026: "Only one usage of each socket address" on the second run).
+    $client = New-Object Net.Sockets.TcpClient
+    $client.Client.ReuseAddress = $true
+    $client.Client.Bind($endpoint)
+    $client
+}
+
 function Send-UdpFile($path, $ip, $port) {
     $client = New-Object Net.Sockets.UdpClient($local)
     $bytes = [IO.File]::ReadAllBytes($path)
@@ -61,7 +71,7 @@ switch ($Probe) {
         $client.Close()
     }
     'tcp-any'         {
-        $client = New-Object Net.Sockets.TcpClient($local)
+        $client = New-ProbeTcpClient $local
         try {
             $async = $client.BeginConnect($Ip, 8080, $null, $null)
             if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }
@@ -81,7 +91,7 @@ switch ($Probe) {
         }
     }
     'tcp-many' {
-        $client = New-Object Net.Sockets.TcpClient($local)
+        $client = New-ProbeTcpClient $local
         try {
             $async = $client.BeginConnect($Ip, 8080, $null, $null)
             if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }
@@ -115,7 +125,7 @@ switch ($Probe) {
     'tls-two'         {
         # The hello is not completed: any answer from the server (ServerHello or
         # an alert) means the request has passed; a blocked one gets no answer.
-        $client = New-Object Net.Sockets.TcpClient($local)
+        $client = New-ProbeTcpClient $local
         try {
             $async = $client.BeginConnect($Ip, 443, $null, $null)
             if (-not $async.AsyncWaitHandle.WaitOne(4000)) { throw 'connection timed out' }

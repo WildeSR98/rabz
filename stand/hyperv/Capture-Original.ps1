@@ -149,61 +149,16 @@ try {
     $gv = $null
     foreach ($scenario in $Scenarios) {
         $parts = $scenario -split '\|'
-        if ($parts[0] -eq 'gvfind') {
-            # Taken on the host: the strategy under test can block YouTube in the guest.
-            $page = & curl.exe -s -m 25 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' 2>&1 | Out-String
-            $found = [regex]::Match($page, 'https://([a-z0-9\-]+\.googlevideo\.com)/videoplayback')
-            if ($found.Success) {
-                $gv = @{ host = $found.Groups[1].Value; ip = '' }
-                "--- gvfind : $($gv.host)"
-            } else {
-                "--- gvfind : googlevideo host not found in the page ($($page.Length) chars)"
+            if ($parts[0] -eq 'gvfind') {
+                # Taken on the host: the strategy under test can block YouTube in the guest.
+                $gv = Find-GooglevideoHost
+                "--- gvfind : $(if ($gv) { $gv.host } else { 'googlevideo host not found in the page' })"
+                continue
             }
-            continue
-        }
         $index++
-        $label = '{0:d2}-{1}' -f $index, (($parts -join '_') -replace '[^A-Za-z0-9._-]', '_')
+        $label = Get-ScenarioLabel $index $parts
         "--- $scenario"
-        $lines = In-Guest {
-            param($a)
-            pktmon stop 2>&1 | Out-Null
-            pktmon filter remove 2>&1 | Out-Null
-            foreach ($port in 443, 80, 8080, 50001, 12345) { pktmon filter add "p$port" -p $port 2>&1 | Out-Null }
-            Remove-Item -LiteralPath C:\cap.etl -Force -ErrorAction SilentlyContinue
-            pktmon start --capture --comp $a.comp --pkt-size 0 -f C:\cap.etl 2>&1 | Out-Null
-            $out = @()
-            switch ($a.kind) {
-                'curl' {
-                    $extra = @()
-                    if ($a.parts.Count -ge 3 -and $a.parts[2]) { $extra = @('--resolve', $a.parts[2]) }
-                    $url = $a.parts[1]
-                    & curl.exe -s -o NUL -m 12 @extra $url 2>&1 | Out-Null
-                    $out += "curl exit $LASTEXITCODE"
-                }
-                'gvcurl' {
-                    $gvHost = $a.gv.host
-                    $gvIp = (Resolve-DnsName $gvHost -Type A | Where-Object Type -eq 'A' | Select-Object -First 1).IPAddress
-                    & curl.exe -s -o NUL -m 12 --resolve "$($gvHost):443:$gvIp" "https://$gvHost/videoplayback" 2>&1 | Out-Null
-                    $out += "gvcurl $gvHost $gvIp exit $LASTEXITCODE"
-                }
-                'probe' {
-                    $ip = $a.parts[2]
-                    if ($ip -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-                        $ip = (Resolve-DnsName $ip -Type A | Where-Object Type -eq 'A' | Select-Object -First 1).IPAddress
-                    }
-                    $out += & powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\rabz\send-probe.ps1 `
-                        -Probe $a.parts[1] -Ip $ip -Dir C:\rabz\fixtures 2>&1
-                    $out += "target $ip"
-                }
-                'pause' { Start-Sleep -Seconds ([int]$a.parts[1]) }
-                default { throw "unknown scenario '$($a.kind)'" }
-            }
-            Start-Sleep -Milliseconds 800
-            pktmon stop 2>&1 | Out-Null
-            pktmon etl2pcap C:\cap.etl -o "C:\Share\$($a.label).pcapng" 2>&1 | Out-Null
-            Remove-Item -LiteralPath C:\cap.etl -Force -ErrorAction SilentlyContinue
-            $out
-        } @{ kind = $parts[0]; parts = $parts; comp = $Component; label = $label; gv = $gv }
+        $lines = Invoke-Scenario -Kind $parts[0] -Parts $parts -Label $label -Gv $gv -Component $Component
         $lines | ForEach-Object { "  $_" }
     }
 } finally {
