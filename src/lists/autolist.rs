@@ -36,26 +36,34 @@ impl AutoList {
     /// Читает автолист из файла в формате хостлиста; отсутствующий файл —
     /// пустой автолист, который будет создан при первой записи.
     pub fn load(path: &Path) -> std::io::Result<Self> {
-        let mut state = State::default();
-        let text = match std::fs::read(path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with(['#', ';', '/']) {
-                continue;
-            }
-            state
-                .names
-                .push(line.to_ascii_lowercase().into_bytes().into_boxed_slice());
-        }
-        state.rebuild();
         Ok(Self {
-            state: Mutex::new(state),
+            state: Mutex::new(State::from_file(path)?),
             path: Some(path.to_path_buf()),
         })
+    }
+
+    /// Файл автолиста; `None` — автолист без файла.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Перечитывает файл автолиста: файл главнее памяти, так что правка руками
+    /// подхватывается работающим движком. `Ok(Some((было, стало)))` — записи
+    /// изменились; `Ok(None)` — в памяти то же, что в файле. Ошибка чтения
+    /// оставляет всё как было.
+    pub fn reload(&self) -> std::io::Result<Option<(usize, usize)>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        // Чтение под замком: добавленная в этот момент запись не потеряется.
+        let mut state = lock(&self.state);
+        let fresh = State::from_file(path)?;
+        if state.names == fresh.names {
+            return Ok(None);
+        }
+        let counts = (state.names.len(), fresh.names.len());
+        *state = fresh;
+        Ok(Some(counts))
     }
 
     /// Хост есть в автолисте — с поддоменами, как в хостлисте.
@@ -105,6 +113,27 @@ impl AutoList {
 }
 
 impl State {
+    /// Записи файла автолиста; отсутствующий файл — пустой автолист.
+    fn from_file(path: &Path) -> std::io::Result<Self> {
+        let text = match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        let mut state = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(['#', ';', '/']) {
+                continue;
+            }
+            state
+                .names
+                .push(line.to_ascii_lowercase().into_bytes().into_boxed_slice());
+        }
+        state.rebuild();
+        Ok(state)
+    }
+
     fn rebuild(&mut self) {
         let text: String = self
             .names
@@ -175,5 +204,40 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list.contains(b"example.com"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_wins_over_memory() {
+        let path = temp_file("hand-edit.txt");
+        std::fs::write(&path, "example.com\n").unwrap();
+        let list = AutoList::load(&path).unwrap();
+        assert_eq!(list.path(), Some(path.as_path()));
+        assert_eq!(list.reload().unwrap(), None);
+        // Правка руками при работающем движке: одна запись ушла, другая пришла.
+        std::fs::write(&path, "other.net\n").unwrap();
+        assert_eq!(list.reload().unwrap(), Some((1, 1)));
+        assert!(list.contains(b"other.net"));
+        assert!(!list.contains(b"example.com"));
+        assert_eq!(list.names(), ["other.net"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn own_add_is_not_a_change_for_reload() {
+        let path = temp_file("own-add.txt");
+        let _ = std::fs::remove_file(&path);
+        let list = AutoList::load(&path).unwrap();
+        assert!(list.add(b"example.com").unwrap());
+        // Файл изменился — но это запись самого движка, в памяти то же самое.
+        assert_eq!(list.reload().unwrap(), None);
+        assert_eq!(list.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn list_without_file_reloads_to_nothing() {
+        let list = AutoList::empty();
+        assert_eq!(list.path(), None);
+        assert_eq!(list.reload().unwrap(), None);
     }
 }

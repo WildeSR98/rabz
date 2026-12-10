@@ -632,7 +632,7 @@ fn check_single(path: &Path) {
 /// Поток из нескольких датаграмм: каждая через решающий, как в воркере.
 fn check_rounds(path: &Path) {
     let (name, strategy, rounds) = load_rounds(path);
-    let mut decider = Decider::new(&strategy, None);
+    let mut decider = Decider::new(Arc::new(strategy.clone()), None);
     let mut flows = FlowTable::new(8);
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 4096];
@@ -1034,7 +1034,7 @@ fn check_streams(path: &Path) -> usize {
         strategy.has_window(),
         "{name}: в стратегии есть правки окна"
     );
-    let mut decider = Decider::new(&strategy, None);
+    let mut decider = Decider::new(Arc::new(strategy.clone()), None);
     let mut table = FlowTable::new(8);
     let mut rng = Rng::new(5);
     let mut scratch = [0u8; 4096];

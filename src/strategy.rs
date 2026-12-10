@@ -6,7 +6,8 @@
 //! порядку и так же ложатся в провод. Заготовки фейков и шаблоны считаются от
 //! папки самого файла, если в `[files]` не задан другой `base`. Листы и автолист —
 //! от папки листов, которую задают настройки движка; без неё — это `lists` от
-//! `base` стратегии.
+//! `base` стратегии. Файлы листов работающий движок перечитывает сам, когда они
+//! меняются ([`Strategy::reload_lists`]).
 //!
 //! ```toml
 //! name = "пример"
@@ -117,6 +118,24 @@ impl L3 {
     }
 }
 
+/// Откуда профиль берёт один из своих списков.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListSource {
+    /// Файлы в папке листов; их движок перечитывает при изменении.
+    pub files: Vec<PathBuf>,
+    /// Домены, записанные прямо в стратегии (ключи `*-domains`).
+    pub inline: Vec<String>,
+}
+
+/// Откуда профиль берёт свои четыре списка.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileSources {
+    pub hostlist: ListSource,
+    pub hostlist_exclude: ListSource,
+    pub ipset: ListSource,
+    pub ipset_exclude: ListSource,
+}
+
 /// Один профиль: отбор потоков и цепочка воздействий на них.
 #[derive(Clone, Debug)]
 pub struct Profile {
@@ -137,6 +156,8 @@ pub struct Profile {
     /// Профиль ведёт автолист: хосты из его файла считаются записанными в
     /// хостлист профиля.
     pub autolist: bool,
+    /// Откуда прочитаны четыре списка профиля — чтобы перечитать их при изменении.
+    pub sources: ProfileSources,
 }
 
 impl Profile {
@@ -358,6 +379,7 @@ impl Strategy {
                     ipset_exclude: None,
                     actions: actions.clone(),
                     autolist: false,
+                    sources: ProfileSources::default(),
                 });
             }
             if tcp_by_address {
@@ -373,6 +395,7 @@ impl Strategy {
                     ipset_exclude: None,
                     actions: actions.clone(),
                     autolist: false,
+                    sources: ProfileSources::default(),
                 });
             }
         }
@@ -389,6 +412,7 @@ impl Strategy {
                 ipset_exclude: None,
                 actions: udp_actions,
                 autolist: false,
+                sources: ProfileSources::default(),
             });
         }
         Self {
@@ -400,6 +424,122 @@ impl Strategy {
             detector: DetectorConfig::default(),
             ipcache_lifetime: None,
         }
+    }
+
+    /// Запоминает, из каких файлов прочитаны хостлист и ипсет стратегии,
+    /// собранной из ключей запуска, — тогда движок перечитывает и их.
+    pub fn with_list_files(mut self, hostlists: Vec<PathBuf>, ipsets: Vec<PathBuf>) -> Self {
+        for profile in &mut self.profiles {
+            if profile.hostlist.is_some() {
+                profile.sources.hostlist.files = hostlists.clone();
+            }
+            if profile.ipset.is_some() {
+                profile.sources.ipset.files = ipsets.clone();
+            }
+        }
+        self
+    }
+
+    /// Та же стратегия с заново прочитанными файлами листов — для перечитывания
+    /// без остановки движка.
+    ///
+    /// Профили, воздействия и их порядок остаются; меняются только списки
+    /// профилей, у которых есть файлы. Список из доменов стратегии остаётся
+    /// прежним. Если хоть один файл не читается — ошибка, и ничего не меняется:
+    /// работают прежние листы.
+    pub fn reload_lists(&self) -> Result<Self, String> {
+        let mut cache = FileCache::default();
+        let mut fresh = self.clone();
+        for profile in &mut fresh.profiles {
+            let name = profile.name.clone();
+            let at = |message: String| format!("профиль «{name}»: {message}");
+            let sources = std::mem::take(&mut profile.sources);
+            if !sources.hostlist.files.is_empty() {
+                profile.hostlist = cache
+                    .hostlist(&sources.hostlist.files, &sources.hostlist.inline)
+                    .map_err(&at)?;
+            }
+            if !sources.hostlist_exclude.files.is_empty() {
+                profile.hostlist_exclude = cache
+                    .hostlist(
+                        &sources.hostlist_exclude.files,
+                        &sources.hostlist_exclude.inline,
+                    )
+                    .map_err(&at)?;
+            }
+            if !sources.ipset.files.is_empty() {
+                profile.ipset = cache.ipset(&sources.ipset.files).map_err(&at)?;
+            }
+            if !sources.ipset_exclude.files.is_empty() {
+                profile.ipset_exclude = cache.ipset(&sources.ipset_exclude.files).map_err(&at)?;
+            }
+            profile.sources = sources;
+        }
+        Ok(fresh)
+    }
+
+    /// Файлы, из которых прочитаны листы стратегии, — каждый по одному разу.
+    pub fn list_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for profile in &self.profiles {
+            let sources = [
+                &profile.sources.hostlist,
+                &profile.sources.hostlist_exclude,
+                &profile.sources.ipset,
+                &profile.sources.ipset_exclude,
+            ];
+            for source in sources {
+                for file in &source.files {
+                    if !files.contains(file) {
+                        files.push(file.clone());
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    /// Чем перечитанная стратегия отличается от этой: строка для журнала по
+    /// каждому списку профиля, в который входит изменившийся файл.
+    pub fn list_changes(&self, fresh: &Strategy, changed: &[PathBuf]) -> Vec<String> {
+        let touched = |source: &ListSource| source.files.iter().any(|file| changed.contains(file));
+        let mut lines = Vec::new();
+        for (before, after) in self.profiles.iter().zip(&fresh.profiles) {
+            let name = &before.name;
+            let was = &before.sources;
+            if touched(&was.hostlist) {
+                lines.push(format!(
+                    "профиль «{name}», хостлист: {} -> {} записей",
+                    before.hostlist.as_ref().map_or(0, |list| list.len()),
+                    after.hostlist.as_ref().map_or(0, |list| list.len())
+                ));
+            }
+            if touched(&was.hostlist_exclude) {
+                lines.push(format!(
+                    "профиль «{name}», исключения хостлиста: {} -> {} записей",
+                    before
+                        .hostlist_exclude
+                        .as_ref()
+                        .map_or(0, |list| list.len()),
+                    after.hostlist_exclude.as_ref().map_or(0, |list| list.len())
+                ));
+            }
+            if touched(&was.ipset) {
+                lines.push(format!(
+                    "профиль «{name}», ипсет: {} -> {} записей",
+                    before.ipset.as_ref().map_or(0, |set| set.len()),
+                    after.ipset.as_ref().map_or(0, |set| set.len())
+                ));
+            }
+            if touched(&was.ipset_exclude) {
+                lines.push(format!(
+                    "профиль «{name}», исключения ипсета: {} -> {} записей",
+                    before.ipset_exclude.as_ref().map_or(0, |set| set.len()),
+                    after.ipset_exclude.as_ref().map_or(0, |set| set.len())
+                ));
+            }
+        }
+        lines
     }
 
     /// Есть ли в стратегии правки окна (`Youtube WS`): с ними потокам нужны
@@ -806,10 +946,10 @@ fn profile(
     let exclude = paths(table, "hostlist-exclude", lists)?;
     let inline_exclude = string_list(table, "hostlist-exclude-domains", "")?;
     let hostlist_exclude = cache.hostlist(&exclude, &inline_exclude).map_err(&at)?;
-    let ipset = cache.ipset(&paths(table, "ipset", lists)?).map_err(&at)?;
-    let ipset_exclude = cache
-        .ipset(&paths(table, "ipset-exclude", lists)?)
-        .map_err(&at)?;
+    let ipset_files = paths(table, "ipset", lists)?;
+    let ipset = cache.ipset(&ipset_files).map_err(&at)?;
+    let ipset_exclude_files = paths(table, "ipset-exclude", lists)?;
+    let ipset_exclude = cache.ipset(&ipset_exclude_files).map_err(&at)?;
     let mut actions = Vec::new();
     for (number, table) in table.tables("desync").iter().enumerate() {
         let numbered = |message: String| at(format!("воздействие {}: {message}", number + 1));
@@ -853,6 +993,24 @@ fn profile(
         ipset_exclude,
         actions,
         autolist,
+        sources: ProfileSources {
+            hostlist: ListSource {
+                files: hostlist_files,
+                inline,
+            },
+            hostlist_exclude: ListSource {
+                files: exclude,
+                inline: inline_exclude,
+            },
+            ipset: ListSource {
+                files: ipset_files,
+                inline: Vec::new(),
+            },
+            ipset_exclude: ListSource {
+                files: ipset_exclude_files,
+                inline: Vec::new(),
+            },
+        },
     })
 }
 

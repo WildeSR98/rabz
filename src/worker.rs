@@ -26,6 +26,7 @@ use crate::config::{
 };
 use crate::decide::{Decider, Decision, Event, Step, WindowEdit};
 use crate::desync::{self, Fooling, IpIds, MAX_SPLIT_PARTS, Rewrite, Segment};
+use crate::engine::StrategySlot;
 use crate::flow::{FlowKey, FlowTable, Held, L7};
 use crate::lists::AutoList;
 use crate::packet::{self, Packet};
@@ -132,7 +133,12 @@ fn worst_output_bytes(strategy: &Strategy) -> usize {
 pub(crate) struct Worker<'a> {
     handle: &'a Handle,
     cfg: &'a Config,
-    strategy: &'a Strategy,
+    /// Снимок стратегии, по которой воркер решает сейчас.
+    strategy: Arc<Strategy>,
+    /// Откуда приходит новая версия стратегии.
+    slot: &'a StrategySlot,
+    /// Номер поколения снимка.
+    generation: u64,
     stats: &'a Stats,
     /// Сообщения для журнала.
     on_event: &'a Arc<dyn Fn(String) + Send + Sync>,
@@ -165,28 +171,36 @@ struct Hot<'a> {
 
 impl<'a> Worker<'a> {
     /// Готовит воркера: буферы выделяются здесь и живут до остановки.
+    ///
+    /// Стратегию воркер берёт из [`StrategySlot`] и сам замечает её смену —
+    /// листы перечитываются без остановки.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         handle: &'a Handle,
-        strategy: &'a Strategy,
+        slot: &'a StrategySlot,
         autolist: Option<&'a AutoList>,
         cfg: &'a Config,
         stats: &'a Stats,
         on_event: &'a Arc<dyn Fn(String) + Send + Sync>,
     ) -> std::io::Result<Self> {
+        let strategy = slot.get();
         // Меньше MTU_MAX буфер делать нельзя: пакет, не влезший в буфер, теряется.
         let recv_len = MTU_MAX.max(cfg.batch * PACKET_CELL);
         // Пачка отправки вмещает весь вывод любого одного запроса, поэтому
         // отправка никогда не разрывается посреди запроса.
-        let send_len = worst_output_bytes(strategy)
+        let send_len = worst_output_bytes(&strategy)
             .max(cfg.batch * PACKET_CELL)
             .max(MTU_MAX);
         // С запасом на приставку перекрытия и заголовки.
         let scratch_len = MTU_MAX + HEADER_CELL + MAX_OVERLAP;
+        // Решающий держит свою ссылку на тот же снимок стратегии, что и воркер.
+        let decider = Decider::new(Arc::clone(&strategy), autolist);
         Ok(Self {
             handle,
             cfg,
             strategy,
+            slot,
+            generation: slot.generation(),
             stats,
             on_event,
             started: Instant::now(),
@@ -195,7 +209,7 @@ impl<'a> Worker<'a> {
             recv_op: RecvOp::new()?,
             hot: Hot {
                 flows: FlowTable::new(cfg.flow_bits),
-                decider: Decider::new(strategy, autolist),
+                decider,
                 steps: Vec::with_capacity(cfg.batch),
                 send_buf: vec![0; send_len].into_boxed_slice(),
                 send_addr: vec![Address::default(); BATCH_MAX].into_boxed_slice(),
@@ -206,6 +220,17 @@ impl<'a> Worker<'a> {
             },
             recv_errors: 0,
         })
+    }
+
+    /// Берёт новую версию стратегии, если она сменилась, — перед обработкой пачки.
+    fn refresh(&mut self) {
+        let generation = self.slot.generation();
+        if generation != self.generation {
+            let fresh = self.slot.get();
+            self.hot.decider.swap(Arc::clone(&fresh));
+            self.strategy = fresh;
+            self.generation = generation;
+        }
     }
 
     /// Работает до закрытия приёма; `Err` — ошибка, с которой воркер останавливается.
@@ -248,6 +273,10 @@ impl<'a> Worker<'a> {
                 continue;
             }
             self.recv_errors = 0;
+            // Стратегия могла смениться, пока воркер ждал пакеты. Берём её после
+            // ожидания: иначе SYN первого соединения после перечитывания листов
+            // решался бы по прежнему листу, а с ним и весь поток.
+            self.refresh();
             let received = self
                 .handle
                 .recv_take(&self.recv_op, &self.recv_buf, &self.recv_addr);
@@ -257,7 +286,7 @@ impl<'a> Worker<'a> {
             // Буферы приёма заняты чтением до конца обработки: воркер передаётся по частям.
             Self::process(
                 self.handle,
-                self.strategy,
+                &self.strategy,
                 self.stats,
                 self.on_event.as_ref(),
                 &mut self.hot,
@@ -300,7 +329,7 @@ impl<'a> Worker<'a> {
         let hot = &mut self.hot;
         let mut sender = Sender::new(
             self.handle,
-            self.strategy,
+            &self.strategy,
             self.stats,
             &mut hot.send_buf,
             &mut hot.send_addr,

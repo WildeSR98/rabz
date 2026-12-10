@@ -22,6 +22,7 @@
 //! `wssize-compensate`.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use crate::config::{Action, ActionKind, Args, PayloadKind};
 use crate::desync;
@@ -137,7 +138,7 @@ struct ResetBudget {
 
 /// Решает по пакетам одного воркера; таблица потоков передаётся снаружи.
 pub struct Decider<'a> {
-    strategy: &'a Strategy,
+    strategy: Arc<Strategy>,
     autolist: Option<&'a AutoList>,
     detector: DetectorConfig,
     series: FailSeries,
@@ -157,22 +158,29 @@ pub struct Decider<'a> {
 }
 
 impl<'a> Decider<'a> {
-    pub fn new(strategy: &'a Strategy, autolist: Option<&'a AutoList>) -> Self {
+    pub fn new(strategy: Arc<Strategy>, autolist: Option<&'a AutoList>) -> Self {
         let window = strategy.has_window();
+        let detector = strategy.detector;
+        let ipcache_lifetime = strategy.ipcache_lifetime;
         Self {
             strategy,
             autolist,
-            detector: strategy.detector,
-            series: FailSeries::new(10, strategy.detector),
+            detector,
+            series: FailSeries::new(10, detector),
             now_ms: 0,
             holds: 0,
             clean: [0; quic::BUFFER_LEN],
             crypto: [0; quic::BUFFER_LEN],
             window,
-            ipcache: window
-                .then(|| IpCache::new(strategy.ipcache_lifetime.unwrap_or(IPCACHE_LIFETIME))),
+            ipcache: window.then(|| IpCache::new(ipcache_lifetime.unwrap_or(IPCACHE_LIFETIME))),
             resets: Vec::with_capacity(RESET_DESTINATIONS),
         }
+    }
+
+    /// Берёт новую версию стратегии — ту же с перечитанными листами. Номера
+    /// профилей не меняются, поэтому поток, уже выбравший профиль, доживает с ним.
+    pub fn swap(&mut self, strategy: Arc<Strategy>) {
+        self.strategy = strategy;
     }
 
     /// Обрабатывает исходящий или входящий пакет потока.
@@ -721,7 +729,16 @@ impl<'a> Decider<'a> {
         // Правки окна: состояние потока решает, какие из них ещё действуют на
         // этом пакете, каким будет его окно и сбрасывается ли ClientHello.
         let window = if self.window && proto == Proto::Tcp {
-            self.window_edit(flow, pkt, kind, &profile.actions, &mut active)
+            // Профиль занят: правки окна получают только то, что меняют.
+            Self::window_edit(
+                self.now_ms,
+                &mut self.resets,
+                flow,
+                pkt,
+                kind,
+                &profile.actions,
+                &mut active,
+            )
         } else {
             WindowEdit::default()
         };
@@ -746,9 +763,12 @@ impl<'a> Decider<'a> {
     /// Правки окна (`Youtube WS`) для исходящего пакета: по состоянию потока
     /// выключает из `active` отсечённые воздействия и собирает правку окна.
     /// Воздействия идут по порядку цепочки, как в zapret2: умножение окна
-    /// (`wssize-compensate`) читает окно до правки (`wssize`).
+    /// (`wssize-compensate`) читает окно до правки (`wssize`). Меняют только
+    /// бюджет сбросов `resets`; `now_ms` — внутренние часы решающего.
+    #[allow(clippy::too_many_arguments)]
     fn window_edit(
-        &mut self,
+        now_ms: u64,
+        resets: &mut Vec<ResetBudget>,
         flow: &mut Flow,
         pkt: &Packet<'_>,
         kind: PayloadKind,
@@ -763,8 +783,7 @@ impl<'a> Decider<'a> {
             // `None` — воздействие ждёт своего пакета и остаётся в цепочке;
             // `Some` — действует (`true`) или отсеклось (`false`).
             let engaged = match action.kind {
-                ActionKind::WssizeFirstRetry => self
-                    .first_retry(flow, pkt, kind)
+                ActionKind::WssizeFirstRetry => Self::first_retry(now_ms, resets, flow, pkt, kind)
                     .inspect(|&reset| edit.reset |= reset),
                 ActionKind::WssizeCompensate => compensate(&mut flow.window, pkt, &mut edit),
                 ActionKind::Wssize => wssize(&action.args, &mut flow.window, pkt, &mut edit),
@@ -783,7 +802,8 @@ impl<'a> Decider<'a> {
     /// и бюджет сбросов адреса не исчерпан. Повторный ClientHello в течение двух
     /// секунд отбрасывается тоже; позже — отсекает воздействие.
     fn first_retry(
-        &mut self,
+        now_ms: u64,
+        resets: &mut Vec<ResetBudget>,
         flow: &mut Flow,
         pkt: &Packet<'_>,
         kind: PayloadKind,
@@ -805,7 +825,7 @@ impl<'a> Decider<'a> {
         if !hello {
             return None;
         }
-        let now_s = (self.now_ms / 1000) as u32;
+        let now_s = (now_ms / 1000) as u32;
         if let Some(at) = flow.window.reset_at {
             if now_s.wrapping_sub(at) >= RETRY_GRACE_S {
                 flow.window.retry_cut = true;
@@ -814,7 +834,7 @@ impl<'a> Decider<'a> {
             return Some(true);
         }
         // Без SYN-ACK нумерация сервера неизвестна — сброс строить не из чего.
-        if flow.peer.is_none() || !self.allow_reset(flow) {
+        if flow.peer.is_none() || !Self::allow_reset(now_ms, resets, flow) {
             return None;
         }
         flow.window.reset_at = Some(now_s);
@@ -824,15 +844,13 @@ impl<'a> Decider<'a> {
     /// Бюджет подставных сбросов адреса назначения и порта: не больше
     /// [`RESET_LIMIT`] за [`RESET_PERIOD_S`] секунд, не больше
     /// [`RESET_DESTINATIONS`] адресов сразу. Имя хоста должно быть известно.
-    fn allow_reset(&mut self, flow: &Flow) -> bool {
+    fn allow_reset(now_ms: u64, resets: &mut Vec<ResetBudget>, flow: &Flow) -> bool {
         let Some(key) = flow.key.filter(|_| flow.host().is_some()) else {
             return false;
         };
-        let now_s = (self.now_ms / 1000) as u32;
-        self.resets
-            .retain(|budget| now_s.wrapping_sub(budget.start_s) < RESET_PERIOD_S);
-        match self
-            .resets
+        let now_s = (now_ms / 1000) as u32;
+        resets.retain(|budget| now_s.wrapping_sub(budget.start_s) < RESET_PERIOD_S);
+        match resets
             .iter_mut()
             .find(|budget| budget.server == key.server && budget.port == key.server_port)
         {
@@ -843,10 +861,10 @@ impl<'a> Decider<'a> {
                 budget.count += 1;
             }
             None => {
-                if self.resets.len() >= RESET_DESTINATIONS {
+                if resets.len() >= RESET_DESTINATIONS {
                     return false;
                 }
-                self.resets.push(ResetBudget {
+                resets.push(ResetBudget {
                     server: key.server,
                     port: key.server_port,
                     start_s: now_s,

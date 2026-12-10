@@ -35,6 +35,7 @@ fn profile(
         ipset_exclude: None,
         actions,
         autolist: false,
+        sources: Default::default(),
     }
 }
 
@@ -66,8 +67,11 @@ fn strategy(profiles: Vec<Profile>) -> Strategy {
     }
 }
 
-fn harness<'a>(strategy: &'a Strategy, autolist: Option<&'a AutoList>) -> (Decider<'a>, FlowTable) {
-    (Decider::new(strategy, autolist), FlowTable::new(8))
+fn harness<'a>(strategy: &Strategy, autolist: Option<&'a AutoList>) -> (Decider<'a>, FlowTable) {
+    (
+        Decider::new(Arc::new(strategy.clone()), autolist),
+        FlowTable::new(8),
+    )
 }
 
 fn send(
@@ -2324,4 +2328,72 @@ fn without_window_edits_empty_packets_stay_out_of_the_count() {
         )),
         Some((0, TLS, 0b0110, Some(1412), SMALL))
     );
+}
+
+// --- Смена стратегии -------------------------------------------------------------
+
+#[test]
+fn swapped_strategy_keeps_old_flows_and_serves_new_flows_by_new_lists() {
+    let listed = |hosts: &str| {
+        strategy(vec![profile(
+            "по хостлисту",
+            Proto::Tcp,
+            &[443],
+            Some(hosts),
+            None,
+            kinds(&[ActionKind::Fake]),
+        )])
+    };
+    let (mut decider, mut flows) = harness(&listed("example.com"), None);
+    // Хоста нет в листе: поток остаётся без профиля.
+    let hello = client_hello("added.org");
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_000, 443, 7, &hello),
+        true,
+        1_000,
+    );
+    assert_eq!(hit(&step), None);
+
+    // Лист перечитали: хост появился.
+    decider.swap(Arc::new(listed("example.com\nadded.org")));
+    // Новый поток обрабатывается по новому листу…
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_001, 443, 7, &hello),
+        true,
+        1_001,
+    );
+    assert_eq!(hit(&step), Some((0, TLS)));
+    // …а поток, решённый по прежнему листу, доживает с этим решением.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_000, 443, 7 + hello.len() as u32, &hello),
+        true,
+        1_002,
+    );
+    assert_eq!(hit(&step), None);
+
+    // Хост убрали из листа: новый поток остаётся без профиля.
+    decider.swap(Arc::new(listed("example.com")));
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_002, 443, 7, &hello),
+        true,
+        1_003,
+    );
+    assert_eq!(hit(&step), None);
+    // Поток с профилем доживает с ним: номер профиля в новой версии тот же.
+    let step = send(
+        &mut decider,
+        &mut flows,
+        &tcp(51_001, 443, 7 + hello.len() as u32, &hello),
+        true,
+        1_004,
+    );
+    assert_eq!(hit(&step), Some((0, TLS)));
 }

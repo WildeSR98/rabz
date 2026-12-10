@@ -956,3 +956,147 @@ scale = 1
     .capture();
     assert!(capture.syn);
 }
+
+// --- Перечитывание листов ------------------------------------------------------
+
+/// Имена файлов листов в том порядке, как их перечисляет стратегия.
+fn watched(strategy: &Strategy) -> Vec<String> {
+    strategy
+        .list_files()
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn lists_are_reread_from_changed_files() {
+    let base = temp_dir("reload");
+    let strategy = sample(&base);
+    // Читаются все файлы листов стратегии, каждый по одному разу.
+    assert_eq!(
+        watched(&strategy),
+        ["hosts.txt", "hosts-user.txt", "exclude.txt", "ips.txt"]
+    );
+    assert_eq!(
+        strategy.profiles[0].sources.hostlist.inline,
+        ["discord.media"]
+    );
+
+    // Правка пользовательского листа при работающем движке.
+    let edited = base.join("lists/hosts-user.txt");
+    std::fs::write(&edited, "user.net\nadded.org\n").unwrap();
+    let fresh = strategy.reload_lists().unwrap();
+    let hosts = fresh.profiles[0].hostlist.as_ref().unwrap();
+    assert!(hosts.contains(b"added.org"));
+    assert!(
+        hosts.contains(b"discord.media"),
+        "домены из стратегии на месте"
+    );
+    // Прежняя версия не задета: потоки, уже выбравшие профиль, доживают с ней.
+    assert!(
+        !strategy.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"added.org")
+    );
+    // Всё, кроме списков, — то же.
+    assert_eq!(fresh.name, strategy.name);
+    assert_eq!(fresh.profiles.len(), strategy.profiles.len());
+    assert_eq!(
+        fresh.profiles[0].actions.len(),
+        strategy.profiles[0].actions.len()
+    );
+    assert_eq!(fresh.profiles[0].sources, strategy.profiles[0].sources);
+    assert_eq!(fresh.detector, strategy.detector);
+    assert_eq!(fresh.autolist_file, strategy.autolist_file);
+    assert_eq!(fresh.update, strategy.update);
+
+    // Журнал называет каждый список, в который входит изменившийся файл.
+    assert_eq!(
+        strategy.list_changes(&fresh, std::slice::from_ref(&edited)),
+        ["профиль «youtube», хостлист: 3 -> 4 записей"]
+    );
+    // Файл, которого нет ни в одном списке, ничего не описывает.
+    assert!(
+        strategy
+            .list_changes(&fresh, &[base.join("lists/other.txt")])
+            .is_empty()
+    );
+
+    // Файл, который не читается, не ставится: ошибка называет профиль и файл.
+    std::fs::remove_file(&edited).unwrap();
+    let error = strategy.reload_lists().unwrap_err();
+    assert!(
+        error.starts_with("профиль «youtube»: не удалось прочитать хостлист"),
+        "{error}"
+    );
+    assert!(error.contains("hosts-user.txt"), "{error}");
+}
+
+#[test]
+fn lists_without_files_stay_as_they_are() {
+    let base = temp_dir("reload-inline");
+    let text = r#"
+[[profile]]
+name = "строки стратегии"
+proto = "tcp"
+hostlist-domains = ["discord.media"]
+
+[[profile.desync]]
+action = "fake"
+blob = ["!"]
+"#;
+    let strategy = Strategy::parse(text, &base, None).unwrap();
+    assert!(strategy.list_files().is_empty());
+    let fresh = strategy.reload_lists().unwrap();
+    let (before, after) = (
+        strategy.profiles[0].hostlist.as_ref().unwrap(),
+        fresh.profiles[0].hostlist.as_ref().unwrap(),
+    );
+    assert!(Arc::ptr_eq(before, after));
+    assert!(after.contains(b"discord.media"));
+}
+
+#[test]
+fn command_line_lists_are_reread_too() {
+    let base = temp_dir("reload-command-line");
+    let path = base.join("hosts.txt");
+    std::fs::write(&path, "example.com\n").unwrap();
+    let from_keys = || {
+        Strategy::from_options(
+            "ключи запуска",
+            Some(HostList::from_text("example.com\n")),
+            None,
+            vec![PortRange::single(443)],
+            false,
+            Vec::new(),
+            vec![Action::new(ActionKind::Fake)],
+        )
+    };
+    let strategy = from_keys().with_list_files(vec![path.clone()], Vec::new());
+    assert_eq!(strategy.list_files(), std::slice::from_ref(&path));
+
+    std::fs::write(&path, "other.net\n").unwrap();
+    let fresh = strategy.reload_lists().unwrap();
+    let hosts = fresh.profiles[0].hostlist.as_ref().unwrap();
+    assert!(hosts.contains(b"other.net"));
+    assert!(!hosts.contains(b"example.com"));
+
+    // Без запомненных файлов перечитывать нечего: список остаётся.
+    let plain = from_keys();
+    assert!(plain.list_files().is_empty());
+    let fresh = plain.reload_lists().unwrap();
+    assert!(
+        fresh.profiles[0]
+            .hostlist
+            .as_ref()
+            .unwrap()
+            .contains(b"example.com")
+    );
+}

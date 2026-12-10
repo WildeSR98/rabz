@@ -6,6 +6,10 @@
 #   1. the archive goes through the shared folder and is unpacked to C:\rabz-archive
 #   2. rabz test, rabz update --check, rabz run - all with the archive's rabz.toml
 #   3. the service: install, start, a request, stop, remove - from the same folder
+#   4. with -Update, while the service runs: its lists are edited by hand, the
+#      autolist too, then `rabz update` replaces a list; the service log must show
+#      a re-read after each change and no restart, and the report after the stop
+#      must count the four connections that followed the edits
 #
 # The engine writes in Russian: reports are saved on the host as UTF-8 files in
 # E:\VMs\scratch\archive and printed by whatever reads UTF-8. Needs administrator's
@@ -18,8 +22,11 @@ param(
     [int]$RunSeconds = 12,
     # Probes per target in the tester.
     [int]$Attempts = 1,
-    # Also run the real list update while the service runs.
-    [switch]$Update
+    # Also change the lists while the service runs: hand edits and the real update.
+    [switch]$Update,
+    # A site outside the archive's lists and reachable from the guest: it is added to
+    # the lists by the -Update check. It must answer steadily: www.gnu.org did not.
+    [string]$ReloadHost = 'example.com'
 )
 
 . (Join-Path $PSScriptRoot 'Guest.ps1')
@@ -105,15 +112,85 @@ $service = {
         $log += "through the service: exit $($p.Exit) $($p.Code) tls=$($p.TlsMs)ms"
     }
     $log += "service command line: " + ((Get-CimInstance Win32_Service -Filter "Name='rabz'" | ForEach-Object { $_.PathName }) -join '')
-    # The real update while the service runs: files change, the service restarts.
+    $logPath = Join-Path (Get-Location) 'rabz.log'
+    # While the service runs, its lists change three ways: a hand edit, a hand edit of
+    # the autolist and `rabz update`. The service re-reads them itself - nothing is
+    # restarted - and the connections that follow go by the new lists.
     if ($a.update) {
+        $started = (Get-Process -Name rabz).StartTime.Ticks
+        # Functions see the variables of this block; a hashtable is the one way to change one.
+        $state = @{ mark = @(Get-Content -LiteralPath $logPath -Encoding UTF8).Count }
+        # The engine's log is Russian: its lines are told apart by code points, so that
+        # this script stays ASCII.
+        $reloaded = [regex]::Unescape('\u041b\u0438\u0441\u0442\u044b \u043f\u0435\u0440\u0435\u0447\u0438\u0442\u0430\u043d\u044b')
+        $autolist = [regex]::Unescape('\u0410\u0432\u0442\u043e\u043b\u0438\u0441\u0442 \u043f\u0435\u0440\u0435\u0447\u0438\u0442\u0430\u043d')
+        # The report line "packets with actions by profiles".
+        $withActions = '\u041f\u0430\u043a\u0435\u0442\u043e\u0432 \u0441 \u0432'
+        $utf8 = New-Object Text.UTF8Encoding $false
+        function New-Lines {
+            # The service checks its files once a second and takes a change that stayed
+            # the same for two checks: four seconds is enough for the line to appear.
+            Start-Sleep -Seconds 4
+            $all = @(Get-Content -LiteralPath $logPath -Encoding UTF8)
+            $from = $state.mark
+            $state.mark = $all.Count
+            $all | Select-Object -Skip $from
+        }
+        function Host-Probes {
+            foreach ($i in 1..2) {
+                Get-WebProbe -Url "https://$($a.host)" -TimeoutSec 10
+            }
+        }
+        function Show-Probes($probes) {
+            $probes | ForEach-Object { "  https://$($a.host): exit $($_.Exit) $($_.Code) tls=$($_.TlsMs)ms ip=$($_.Ip)" }
+        }
+        $log += "list re-reading with $($a.host): the lines of the service log that say"
+        $log += "  `"$reloaded`" (lists re-read) and `"$autolist`" (the autolist re-read)"
+        $log += "--- the host is outside the lists"
+        $first = @(Host-Probes)
+        $log += Show-Probes $first
+        if (@($first | Where-Object { $_.Code -eq 0 }).Count) {
+            # So it was with www.gnu.org on 11.12.2026: it stopped answering the guest.
+            $log += "  the host gave no answer before any edit of the lists:"
+            $log += "  the connections below say nothing about the engine, the service log does"
+        }
+        # 1. A hand edit of the user list: the service re-reads it.
+        $userList = Join-Path (Get-Location) 'lists\list-general-user.txt'
+        $text = [IO.File]::ReadAllText($userList, $utf8)
+        if (-not $text.EndsWith("`n")) { $text += "`n" }
+        [IO.File]::WriteAllText($userList, $text + "$($a.host)`n", $utf8)
+        $log += "--- list-general-user.txt edited by hand, then two connections"
+        $log += New-Lines
+        $log += Show-Probes @(Host-Probes)
+        # 2. The edit is taken back.
+        [IO.File]::WriteAllText($userList, $text, $utf8)
+        $log += "--- list-general-user.txt restored"
+        $log += New-Lines
+        # 3. A hand edit of the autolist: the file is above what the engine keeps in memory.
+        $autoList = Join-Path (Get-Location) 'lists\list-auto.txt'
+        [IO.File]::WriteAllText($autoList, "$($a.host)`n", $utf8)
+        $log += "--- list-auto.txt written by hand, then two connections"
+        $log += New-Lines
+        $log += Show-Probes @(Host-Probes)
+        Remove-Item -LiteralPath $autoList
+        $log += "--- list-auto.txt removed"
+        $log += New-Lines
+        # 4. rabz update: the local copy of a list is made stale on purpose, so that
+        #    there is something to replace.
+        $general = Join-Path (Get-Location) 'lists\list-general.txt'
+        $content = [IO.File]::ReadAllLines($general, $utf8)
+        [IO.File]::WriteAllLines($general, [string[]]@($content | Select-Object -Skip 1), $utf8)
+        $log += "--- list-general.txt made stale"
+        $log += New-Lines
         $out = & .\rabz.exe update 2>&1
         $log += "update (the service running) exit $LASTEXITCODE :"
         $log += $out | ForEach-Object { "    $_" }
-        Start-Sleep -Seconds 4
+        $log += "--- rabz update: the service log"
+        $log += New-Lines
         $log += "status after update: $((& .\rabz.exe status 2>&1) -join ' ')"
+        $log += "the service process is the same one: $((Get-Process -Name rabz).StartTime.Ticks -eq $started)"
         $p = Get-WebProbe -Url https://www.youtube.com -TimeoutSec 10
-        $log += "through the restarted service: exit $($p.Exit) $($p.Code) tls=$($p.TlsMs)ms"
+        $log += "through the same service: exit $($p.Exit) $($p.Code) tls=$($p.TlsMs)ms"
         $log += "lists after update:"
         $log += Get-ChildItem -LiteralPath .\lists -File | Sort-Object Name |
             ForEach-Object { "    {0,-28} {1,8}" -f $_.Name, $_.Length }
@@ -122,10 +199,17 @@ $service = {
         $out = & .\rabz.exe $step 2>&1
         $log += "$step exit $LASTEXITCODE : $($out -join ' | ')"
     }
+    if ($a.update) {
+        # What the engine counted: the four connections made after the edits went by the
+        # re-read lists (the profile "Domain TLS"); those made before were left alone.
+        $log += "--- packets with actions by profiles: the report after the stop"
+        $log += @(Get-Content -LiteralPath $logPath -Encoding UTF8 |
+            Where-Object { $_ -match $withActions })
+    }
     $log += "status after remove: $((& .\rabz.exe status 2>&1) -join ' ')"
     $log
 }
-$lines = In-Guest $service @{ in = $in; update = [bool]$Update }
+$lines = In-Guest $service @{ in = $in; update = [bool]$Update; host = $ReloadHost }
 Save 'service' ($lines -join "`n")
 $lines | ForEach-Object { "  $_" }
 $serviceLog = In-Guest {

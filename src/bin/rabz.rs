@@ -647,7 +647,8 @@ fn load_strategy(opts: &Options) -> Result<(Strategy, Config, Setup), String> {
         opts.tcp_ipset,
         udp_ports,
         actions,
-    );
+    )
+    .with_list_files(opts.hostlists.clone(), opts.ipsets.clone());
     // Автолист ведёт профиль по хостлисту: ему подходят любые потоки на его портах.
     if let Some(path) = &opts.autolist {
         if let Some(profile) = strategy

@@ -6,8 +6,8 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
 use crate::config::Config;
@@ -31,12 +31,49 @@ pub struct Engine {
 
 struct Shared {
     cfg: Config,
-    strategy: Arc<Strategy>,
+    strategy: StrategySlot,
     autolist: Option<Arc<AutoList>>,
     on_event: EventSink,
     workers: Vec<Arc<WorkerSlot>>,
     failed: AtomicBool,
     first_error: Mutex<Option<String>>,
+}
+
+/// Текущая стратегия движка. Воркер работает со своим снимком стратегии и
+/// замечает смену по номеру поколения — горячий путь ничего не блокирует.
+pub struct StrategySlot {
+    strategy: RwLock<Arc<Strategy>>,
+    /// Растёт с каждой сменой стратегии.
+    generation: AtomicU64,
+}
+
+impl StrategySlot {
+    pub(crate) fn new(strategy: Arc<Strategy>) -> Self {
+        Self {
+            strategy: RwLock::new(strategy),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Снимок текущей стратегии.
+    pub(crate) fn get(&self) -> Arc<Strategy> {
+        let strategy = self.strategy.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&strategy)
+    }
+
+    /// Номер поколения: сменился — стратегию надо взять заново.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Ставит новую версию стратегии — ту же с перечитанными листами.
+    fn replace(&self, strategy: Arc<Strategy>) {
+        *self
+            .strategy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = strategy;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Хендл и счётчики одного воркера.
@@ -164,7 +201,7 @@ impl Engine {
         // Хендлы держат собственные ссылки на библиотеку, пока живы.
         let shared = Arc::new(Shared {
             cfg,
-            strategy,
+            strategy: StrategySlot::new(strategy),
             autolist,
             on_event,
             workers,
@@ -196,6 +233,14 @@ impl Engine {
     /// Какой-то воркер остановился из-за ошибки или паники.
     pub fn is_failed(&self) -> bool {
         self.shared.failed.load(Ordering::SeqCst)
+    }
+
+    /// Меняет стратегию на ходу — ту же с перечитанными листами.
+    ///
+    /// Воркеры берут новую версию перед обработкой следующей пачки. Номера
+    /// профилей те же, поэтому поток, уже выбравший профиль, доживает с ним.
+    pub fn replace_strategy(&self, strategy: Arc<Strategy>) {
+        self.shared.strategy.replace(strategy);
     }
 
     /// Сообщение первой ошибки, если она была.
@@ -352,5 +397,19 @@ mod tests {
         );
         let engine = Engine::start(cfg, Arc::new(strategy), None, Arc::new(|_: String| {}));
         assert!(matches!(engine, Err(StartError::Config(_))));
+    }
+
+    #[test]
+    fn slot_hands_over_a_new_strategy() {
+        let strategy = |name: &str| {
+            Strategy::from_options(name, None, None, Vec::new(), false, Vec::new(), Vec::new())
+        };
+        let slot = StrategySlot::new(Arc::new(strategy("первая")));
+        assert_eq!(slot.generation(), 0);
+        assert_eq!(slot.get().name, "первая");
+        let fresh = Arc::new(strategy("та же, листы перечитаны"));
+        slot.replace(Arc::clone(&fresh));
+        assert_eq!(slot.generation(), 1);
+        assert!(Arc::ptr_eq(&slot.get(), &fresh));
     }
 }

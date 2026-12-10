@@ -5,6 +5,7 @@
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -151,7 +152,7 @@ fn bench(c: &mut Criterion) {
     });
     // Полное решение: разбор, поток, SNI, отбор профиля — цена первого пакета соединения.
     group.bench_function("clienthello_first_packet", |b| {
-        let mut decider = Decider::new(&strategy, None);
+        let mut decider = Decider::new(Arc::new(strategy.clone()), None);
         let mut flows = FlowTable::new(12);
         let mut k = 0;
         b.iter(|| {
@@ -186,7 +187,7 @@ fn bench(c: &mut Criterion) {
                 IpAddr::V6(_) => unreachable!(),
             })
             .collect();
-        let mut decider = Decider::new(&strategy, None);
+        let mut decider = Decider::new(Arc::new(strategy.clone()), None);
         let mut flows = FlowTable::new(12);
         let mut k = 0;
         b.iter(|| {

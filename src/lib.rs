@@ -27,6 +27,7 @@
 //! | [`engine`] | Воркеры с циклом `recv_ex` / `send_ex`, запуск и остановка |
 //! | [`config`] | Настройки движка и параметры воздействия |
 //! | [`update`] | Обновление листов из репозитория запрета |
+//! | [`watch`] | Слежение за файлами листов: изменение замечается без перезапуска |
 
 #[cfg(windows)]
 pub mod app;
@@ -61,6 +62,7 @@ pub mod tlsfake;
 pub mod toml;
 #[cfg(windows)]
 pub mod update;
+pub mod watch;
 #[cfg(windows)]
 pub mod windivert;
 #[cfg(windows)]
