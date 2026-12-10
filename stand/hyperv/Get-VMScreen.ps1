@@ -1,13 +1,15 @@
 # Get-VMScreen.ps1 - save a thumbnail of a running VM's screen as PNG through Hyper-V WMI.
-# Usage: powershell -File Get-VMScreen.ps1 -VmName WinDivert-Test -OutFile E:\VMs\scripts\screen.png
+# Usage: powershell -File Get-VMScreen.ps1 -VmName WinDivert-Test -OutFile E:\VMs\scratch\screen.png
 param(
     [string]$VmName = 'WinDivert-Test',
-    [string]$OutFile = 'E:\VMs\scripts\screen.png',
+    # The stand's scratch folder: it is created when missing.
+    [string]$OutFile = 'E:\VMs\scratch\screen.png',
     [int]$Width = 640,
     [int]$Height = 480
 )
 
 $ErrorActionPreference = 'Stop'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutFile) | Out-Null
 
 $namespace = 'root\virtualization\v2'
 $system = Get-CimInstance -Namespace $namespace -ClassName Msvm_ComputerSystem -Filter "ElementName='$VmName'"
