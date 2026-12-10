@@ -91,6 +91,9 @@ Get-ChildItem -LiteralPath (Join-Path $Bundle 'lists') -Filter *.txt | Where-Obj
 } | Copy-Item -Destination (Join-Path $root 'lists')
 Copy-Item -LiteralPath (Join-Path $Bundle 'utils\targets.txt') -Destination $root
 
+# The report script: what the engine does on the user's own machine.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Get-Report.ps1') -Destination $root
+
 # Licenses and the manual.
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $root
 Get-ChildItem -LiteralPath (Join-Path $repo 'licenses') -File | Copy-Item -Destination (Join-Path $root 'licenses')
