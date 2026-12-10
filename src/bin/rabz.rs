@@ -38,7 +38,8 @@ rabz — движок обхода DPI
   rabz filters  [как run]                        напечатать фильтры шардов
   rabz lists    --hostlist ФАЙЛ [--ipset ФАЙЛ]   проверить листы и замерить поиск
   rabz test     [--strategy ФАЙЛ | как один профиль] [--targets ФАЙЛ]
-                              таблица «цель × стратегия»: стратегии по --strategy (можно повторять),
+                              таблица «цель × стратегия» — по адресу три пробы: HTTP/1.1,
+                              TLS 1.2, TLS 1.3; стратегии по --strategy (можно повторять),
                               профиль из ключей либо стратегия из rabz.toml
   rabz update   [--strategy ФАЙЛ] [--check]      обновить листы из репозитория запрета
   rabz install  [--strategy ФАЙЛ]                зарегистрировать службу Windows
@@ -104,7 +105,7 @@ rabz — движок обхода DPI
 
 Тестер:
   --targets FILE           список целей: Имя = \"https://…\" или Имя = \"PING:1.2.3.4\" (по умолчанию targets.txt)
-  --attempts N             проб на цель (по умолчанию 3)
+  --attempts N             повторов каждой из трёх проб (по умолчанию 1)
   --timeout N              секунд на пробу (по умолчанию 10)
   --curl FILE              путь к curl.exe (по умолчанию системный)
   --no-baseline            без колонки «без движка»
@@ -370,7 +371,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         log: None,
         service_name: rabz::service::DEFAULT_NAME.to_owned(),
         targets: PathBuf::from("targets.txt"),
-        attempts: 3,
+        attempts: 1,
         timeout: 10,
         curl: PathBuf::from("curl.exe"),
         baseline: true,

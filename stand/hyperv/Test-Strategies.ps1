@@ -6,8 +6,11 @@
 # Without -Strategies every strategy of the archive goes, in name order.
 #
 # A short target list keeps a run to seconds per strategy: a blocked target
-# waits the whole timeout. The provider is not constant, so the table shows
-# what worked at this minute, not what always works.
+# waits the whole timeout. The tester makes three probes per address (HTTP/1.1,
+# TLS 1.2, TLS 1.3), so one strategy takes up to nine timeouts. The provider is
+# not constant, so the table shows what worked at this minute, not what always
+# works. In the end the script repeats the tester's own count for every
+# strategy: how many targets opened by all three probes.
 
 param(
     [string]$VmName = 'WinDivert-Test',
@@ -68,11 +71,19 @@ $run = {
     $out | ForEach-Object { "$_" }
 }
 
-# The engine writes in Russian; the line it prints at the start of a check is
-# spelled with Unicode escapes so that this file stays plain ASCII.
-$check = -join ([int[]](0x43F, 0x440, 0x43E, 0x432, 0x435, 0x440, 0x43A, 0x430, 0x20) | ForEach-Object { [char]$_ })
+# The engine writes in Russian; its lines are told apart by code points so that
+# this file stays plain ASCII.
+function Read-Russian([int[]]$Codes) {
+    -join ($Codes | ForEach-Object { [char]$_ })
+}
+# The words the tester prints at the start of a check ("proverka", "check"),
+# and at the start of its count ("luchshie po chislu", "best by the number"):
+# "... of open targets: <strategies> - N of M".
+$check = Read-Russian @(0x43F, 0x440, 0x43E, 0x432, 0x435, 0x440, 0x43A, 0x430, 0x20) + ' '
+$best = Read-Russian @(0x41B, 0x443, 0x447, 0x448, 0x438, 0x435, 0x20, 0x43F, 0x43E, 0x20, 0x447, 0x438, 0x441, 0x43B, 0x443)
 
 $failed = @()
+$opened = @()
 foreach ($strategy in $Strategies) {
     if (-not (In-Guest { param($a) Test-Path -LiteralPath (Join-Path $a.folder "strategies\$($a.strategy)") } `
             @{ folder = $Folder; strategy = $strategy })) {
@@ -84,6 +95,13 @@ foreach ($strategy in $Strategies) {
     $lines = In-Guest $run @{ folder = $Folder; strategy = $strategy; targets = $Targets; attempts = $Attempts; timeout = $TimeoutSec }
     $lines | Where-Object { -not $_.StartsWith($check) } | ForEach-Object { "  $_" }
     if ($lines[0] -ne 'exit 0') { $failed += $strategy }
+    $count = @($lines | Where-Object { $_.StartsWith($best) })
+    if ($count.Count) { $opened += $count[0] }
+}
+''
+if ($opened.Count) {
+    'targets opened by all three probes, by the tester''s own count:'
+    $opened | ForEach-Object { "  $_" }
 }
 ''
 if ($failed.Count) { "FAILED: $($failed -join ', ')" } else { "RESULT: all $($Strategies.Count) strategies started and ran the tester" }
